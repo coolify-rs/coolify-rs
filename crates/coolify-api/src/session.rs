@@ -416,6 +416,70 @@ fn plain_http_request_cookies(raw: &str) -> String {
         .join("; ")
 }
 
+/// The cookie header of an HTTPS request: the plain HTTP session and guest cookies are left out.
+fn https_request_cookies(raw: &str) -> String {
+    let http_session = format!("{COOKIE}{PLAIN_HTTP_SUFFIX}");
+    let http_guest = format!("{GUEST_COOKIE}{PLAIN_HTTP_SUFFIX}");
+    raw.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(n, _)| n);
+            name != http_session && name != http_guest
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `getTerminalAuthHeaders()` of `docker/coolify-terminal` (4.7.7): the request headers a terminal
+/// websocket can authenticate with, one per scheme whose session cookie the browser sent, the
+/// scheme of the page (its `Origin`) first. Upstream's terminal server takes the scheme from the
+/// cookies, never from the connection, so the scheme the proxy forwards on the terminal route
+/// (Coolify's proxy sends it to port 6002) does not matter. The scheme of the page comes first, so
+/// a stale cookie of the other scheme cannot pick another session of the same browser. With
+/// `COOLIFY_RS_SECURE_COOKIES` the cookies have one name and the headers are used as they are.
+pub(crate) fn terminal_cookie_candidates(state: &AppState, headers: &HeaderMap) -> Vec<HeaderMap> {
+    let raw: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if state.secure_cookies || raw.is_empty() {
+        return vec![headers.clone()];
+    }
+    let raw = raw.join("; ");
+    let https_page = headers
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+        .is_some_and(|o| o.starts_with("https:"));
+    let (https, http) = (
+        https_request_cookies(&raw),
+        plain_http_request_cookies(&raw),
+    );
+    let order = if https_page {
+        [https, http]
+    } else {
+        [http, https]
+    };
+    let mut candidates: Vec<HeaderMap> = Vec::new();
+    for cookies in order {
+        let Ok(value) = HeaderValue::from_str(&cookies) else {
+            continue;
+        };
+        let mut h = headers.clone();
+        h.remove(header::COOKIE);
+        h.insert(header::COOKIE, value);
+        let id = session_cookie(&h);
+        if id.is_some() && !candidates.iter().any(|c| session_cookie(c) == id) {
+            candidates.push(h);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(headers.clone());
+    }
+    candidates
+}
+
 /// A `Set-Cookie` of a plain HTTP response with the plain HTTP name of the session and guest
 /// cookies; other cookies keep theirs.
 fn plain_http_set_cookie(raw: &str) -> Option<String> {
@@ -440,6 +504,10 @@ pub async fn secure_cookies_over_https(
     mut req: Request,
     next: Next,
 ) -> Response {
+    // The terminal websocket picks its session cookie itself (`terminal_cookie_candidates`).
+    if req.uri().path() == "/terminal/ws" {
+        return next.run(req).await;
+    }
     let origin_https = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
