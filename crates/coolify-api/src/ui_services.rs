@@ -101,6 +101,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/services/{uuid}/file-storages/{id}/convert",
             post(storage::file_convert),
         )
+        .route(
+            "/ui/services/{uuid}/file-storages/{id}/use-variable-path",
+            post(storage::file_use_variable_path),
+        )
         .route_layer(from_fn_with_state(state, crate::session::ui_guard))
 }
 
@@ -710,6 +714,15 @@ pub async fn submit(
     if !errors.is_empty() {
         return validation_toast(Err(ApiError::Validation(errors)));
     }
+    // 4.7.7 `EnvironmentVariable::saving` in `saveExtraFields()`: a value with a NUL byte rolls
+    // the transaction back (`handleError()` toasts the message).
+    if to_save.iter().any(|(_, v)| {
+        v.as_deref().is_some_and(|v| {
+            coolify_jobs::databases::env::without_edge_whitespace(v).contains('\0')
+        })
+    }) {
+        return Ok(toast(crate::validation::NUL_IN_VALUE.to_owned()));
+    }
     let compose = compose.unwrap_or_default();
     // `validateDockerComposeForInjection` before any database operation.
     if let Err(e) = coolify_jobs::services::validate_compose(&compose) {
@@ -735,6 +748,8 @@ pub async fn submit(
         .get("connect_to_docker_network")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| s.bool("connect_to_docker_network"));
+    // `$this->service->isDirty('docker_compose_raw')` (v4.7.9).
+    let is_compose_changed = s.str("docker_compose_raw") != Some(compose.as_str());
     let values: Vec<(&'static str, ColumnValue)> = vec![
         ("name", ColumnValue::Text(name)),
         ("description", ColumnValue::Text(description)),
@@ -764,6 +779,13 @@ pub async fn submit(
     let fresh = svc::find_by_id(&state.db, s.id)
         .await?
         .ok_or(ApiError::Internal)?;
+    // `ensureDockerComposeAccepted()` in the transaction (v4.7.9, 86286a03c): a changed Compose
+    // file that Docker Compose rejects is not saved.
+    if is_compose_changed && let Err(e) = jobs.ensure_docker_compose_accepted(&fresh).await {
+        svc::update(&state.db, s.id, &before, state.now()).await?;
+        save_extra_fields(&state, &s, &previous).await?;
+        return Ok(toast(e));
+    }
     // `saveComposeConfigs()` after the commit.
     let saved = match jobs.service_target(&fresh).await {
         Ok((_, target)) => jobs.save_compose_configs(&fresh, &target).await,
@@ -1162,6 +1184,8 @@ pub async fn service_templates(State(_state): State<AppState>) -> ApiResult {
             "tags": t.get("tags").cloned().unwrap_or(Value::Null),
             "amd_only": t.get("amd_only").cloned().unwrap_or(Value::Null),
             "arm_only": t.get("arm_only").cloned().unwrap_or(Value::Null),
+            // v4.7.9 (`(array) $service`): the image was not updated in the last 2 months.
+            "outdated": t.get("outdated").cloned().unwrap_or(Value::Null),
         }));
     }
     categories.sort_by_key(|c| c.to_lowercase());

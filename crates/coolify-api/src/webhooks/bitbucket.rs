@@ -32,6 +32,47 @@ impl From<String> for Failure {
     }
 }
 
+/// A branch that a `repo:push` updates (4.7.7 `bitbucketPushedBranches()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PushedBranch {
+    branch: String,
+    commit: Option<String>,
+    skip_deploy: bool,
+}
+
+/// `bitbucketPushedBranches($payload)` (4.7.7): the branches that a `repo:push` updates, in the
+/// order of the changes. A push of several branches sends one change for each branch. A deleted
+/// branch has no "new" state and is ignored. Bitbucket sends up to 5 commits for each change, so
+/// a larger push is checked for [skip ci] / [skip cd] only on those.
+fn pushed_branches(payload: &Value) -> Result<Vec<PushedBranch>, InvalidPayload> {
+    let changes: Vec<(String, &Value)> = match p::get(payload, "push.changes") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i.to_string(), c))
+            .collect(),
+        Some(Value::Object(map)) => map.iter().map(|(k, c)| (k.clone(), c)).collect(),
+        _ => Vec::new(),
+    };
+    let mut out: Vec<PushedBranch> = Vec::new();
+    for (index, change) in changes {
+        let Some(branch) = p::string_of(p::get(change, "new.name")) else {
+            continue;
+        };
+        if out.iter().any(|b| b.branch == branch) {
+            continue;
+        }
+        let commit = p::commit_sha(payload, &format!("push.changes.{index}.new.target.hash"))?;
+        let skip_deploy = p::should_skip_deploy(&p::commit_messages(change, "commits"));
+        out.push(PushedBranch {
+            branch,
+            commit,
+            skip_deploy,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn manual(
     State(state): State<AppState>,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
@@ -75,22 +116,13 @@ async fn inner(
     };
     let raw_name = p::get(&payload, "repository.full_name").cloned();
     let branch;
-    let commit;
-    let mut skip_commits = false;
+    let mut commit = None;
+    let mut pushed: Vec<PushedBranch> = Vec::new();
     let mut pull_request = None;
     if event == "repo:push" {
-        branch = p::string_of(p::get(&payload, "push.changes.0.new.name"));
-        commit = p::commit_sha(&payload, "push.changes.0.new.target.hash")?;
-        let messages: Vec<String> = p::get(&payload, "push.changes")
-            .and_then(Value::as_array)
-            .map(|changes| {
-                changes
-                    .iter()
-                    .flat_map(|c| p::commit_messages(c, "commits"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        skip_commits = p::should_skip_deploy(&messages);
+        // 4.7.7: every branch of the push deploys, not only the first one.
+        pushed = pushed_branches(&payload)?;
+        branch = pushed.first().map(|b| b.branch.clone());
     } else {
         branch = p::string_of(p::get(&payload, "pullrequest.destination.branch.name"));
         let id = p::pull_request_id(&payload, "pullrequest.id")?;
@@ -115,8 +147,16 @@ async fn inner(
     );
     let attempt = p::signed_attempt(body, &token);
     let closing = event == "pullrequest:rejected" || event == "pullrequest:fulfilled";
-    let filter = (!closing).then_some(branch.as_str());
-    let applications = manual_applications(state, filter, &full_name).await?;
+    let push = event == "repo:push";
+    let filter = (!closing && !push).then_some(branch.as_str());
+    let mut applications = manual_applications(state, filter, &full_name).await?;
+    if push {
+        // `whereIn('git_branch', $pushed_branches->pluck('branch'))`.
+        applications.retain(|a| {
+            a.str("git_branch")
+                .is_some_and(|g| pushed.iter().any(|b| b.branch == g))
+        });
+    }
     if applications.is_empty() {
         return Ok(p::unauthenticated_response(&key, &attempt));
     }
@@ -143,9 +183,16 @@ async fn inner(
             continue;
         }
         if event == "repo:push" {
+            let Some(pushed_branch) = pushed
+                .iter()
+                .find(|b| a.str("git_branch") == Some(b.branch.as_str()))
+            else {
+                continue;
+            };
+            let commit = pushed_branch.commit.clone();
             if !a.setting_bool("is_auto_deploy_enabled") {
                 out.push(json!({"application": name_of(&a), "status": "failed", "message": "Auto deployment disabled."}));
-            } else if skip_commits {
+            } else if pushed_branch.skip_deploy {
                 out.push(json!({"application": name_of(&a), "status": "skipped", "message": "All commits contain [skip cd] or [skip ci]. Skipping deployment.", "application_uuid": a.uuid, "application_name": name_of(&a)}));
                 continue;
             } else {
@@ -179,7 +226,19 @@ async fn inner(
                     out.push(json!({"application": name_of(&a), "status": "skipped", "message": "PR title contains [skip cd] or [skip ci]. Skipping preview deployment."}));
                     continue;
                 }
-                ensure_preview(state, &a, *id, html.as_deref(), "bitbucket").await?;
+                let same_repository = super::is_preview_from_same_repository(
+                    p::get(&payload, "pullrequest.source.repository.uuid"),
+                    p::get(&payload, "pullrequest.destination.repository.uuid"),
+                );
+                ensure_preview(
+                    state,
+                    &a,
+                    *id,
+                    html.as_deref(),
+                    "bitbucket",
+                    same_repository,
+                )
+                .await?;
                 let result =
                     queue_deployment(state, &a, commit.as_deref(), *id, Some("bitbucket")).await?;
                 if result.status == "queue_full" {
@@ -205,4 +264,40 @@ async fn inner(
         }
     }
     Ok(p::manual_response(out, &key, &attempt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pushed_branch_is_deployed_once() {
+        let payload = json!({"push": {"changes": [
+            {"new": {"name": "main", "target": {"hash": "aaaaaaa1"}}, "commits": [{"message": "fix"}]},
+            {"new": null, "old": {"name": "gone"}},
+            {"new": {"name": "dev", "target": {"hash": "bbbbbbb2"}}, "commits": [{"message": "wip [skip ci]"}]},
+            {"new": {"name": "main", "target": {"hash": "ccccccc3"}}, "commits": []},
+        ]}});
+        let branches = pushed_branches(&payload).unwrap_or_default();
+        assert_eq!(
+            branches,
+            vec![
+                PushedBranch {
+                    branch: "main".into(),
+                    commit: Some("aaaaaaa1".into()),
+                    skip_deploy: false,
+                },
+                PushedBranch {
+                    branch: "dev".into(),
+                    commit: Some("bbbbbbb2".into()),
+                    skip_deploy: true,
+                },
+            ]
+        );
+        assert!(
+            pushed_branches(&json!({"push": {"changes": []}}))
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
 }

@@ -46,6 +46,33 @@ pub fn docker_network_ensure_command(network: &str, overlay: bool, quiet_create:
     )
 }
 
+/// `dockerProxyNetworkEnsureCommand` (v4.7.9): creates a bridge network that the proxy receives
+/// traffic from, with IPv6 when Docker can allocate it. On an IPv4-only network, Docker forwards
+/// IPv6 clients through docker-proxy, so the proxy sees the bridge gateway instead of the client
+/// address. Falls back to IPv4 only when IPv6 is not available, or when Docker reports the IPv6
+/// gateway with a prefix length (Docker 27.0 to 28.0.0), which the Docker CLI and Compose in the
+/// helper image cannot read. An existing network is not changed.
+///
+/// It is one `sh -c` script that always exits 0, so the sudo parser only puts sudo in front. Do
+/// not add a suffix such as `|| true`: then the parser adds sudo inside the script.
+pub fn docker_proxy_network_ensure_command(network: &str) -> String {
+    let script = format!(
+        "net={}\n{}",
+        shell_arg(network),
+        r#"docker network inspect "$net" >/dev/null 2>&1 && exit 0
+if docker network create --attachable --ipv6 "$net" >/dev/null 2>&1; then
+    case "$(docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$net" 2>/dev/null)" in
+        */*) docker network rm "$net" >/dev/null 2>&1 && docker network create --attachable "$net" >/dev/null ;;
+    esac
+else
+    docker network create --attachable "$net" >/dev/null
+fi
+exit 0"#
+    );
+    // `escapeShellValue()`.
+    format!("sh -c {}", shell_arg(&script))
+}
+
 /// `dockerCommandIgnoringError`.
 fn docker_command_ignoring_error(command: &str, ignored: &str) -> String {
     let script = format!(
@@ -74,18 +101,29 @@ pub fn docker_remove_command(container: &str) -> String {
 /// `getContainerStatus($server, $container)`.
 pub async fn container_status(srv: &Srv, container: &str) -> String {
     let swarm = srv.info.is_swarm();
-    let command = if swarm {
-        format!(
-            "docker service ls --filter {} --format '{{{{json .}}}}' ",
-            shell_arg(&format!("name={container}"))
+    // v4.7.9 `buildContainerStatusCommand()`: bounded on the server, 30s local wait.
+    let command = coolify_remote::shell::with_timeout(
+        &if swarm {
+            format!(
+                "docker service ls --filter {} --format '{{{{json .}}}}' ",
+                shell_arg(&format!("name={container}"))
+            )
+        } else {
+            format!(
+                "docker inspect --format '{{{{json .}}}}' {}",
+                shell_arg(container)
+            )
+        },
+        20,
+    );
+    let Some(output) = srv
+        .run_timeout(
+            &[command],
+            "proxy.container_status",
+            std::time::Duration::from_secs(30),
         )
-    } else {
-        format!(
-            "docker inspect --format '{{{{json .}}}}' {}",
-            shell_arg(container)
-        )
-    };
-    let Some(output) = srv.run_quiet(&[command], "proxy.container_status").await else {
+        .await
+    else {
         return "exited".into();
     };
     let first: Option<Value> = output
@@ -167,11 +205,12 @@ async fn ensure_proxy_networks_exist(srv: &Srv) -> Result<Vec<String>, String> {
     for n in all_networks(srv).await? {
         let safe = shell_arg(&n);
         out.push(format!("echo 'Ensuring network {safe} exists...'"));
-        out.push(docker_network_ensure_command(
-            &n,
-            srv.info.is_swarm(),
-            false,
-        ));
+        // v4.7.9: a bridge network gets IPv6 when Docker can allocate it.
+        out.push(if srv.info.is_swarm() {
+            docker_network_ensure_command(&n, true, false)
+        } else {
+            docker_proxy_network_ensure_command(&n)
+        });
     }
     Ok(out)
 }
@@ -244,7 +283,10 @@ pub async fn start_commands(srv: &Srv) -> Result<Vec<String>, String> {
         ),
         r#"if docker ps -a --format "{{.Names}}" | grep -q "^coolify-proxy$"; then"#.to_string(),
         "    echo 'Stopping and removing existing coolify-proxy.'".to_string(),
-        "    docker stop coolify-proxy 2>/dev/null || true".to_string(),
+        format!(
+            "    {} 2>/dev/null || true",
+            docker_stop_command(30, "coolify-proxy", srv.info.docker_version())
+        ),
         "    docker rm -f coolify-proxy 2>/dev/null || true".to_string(),
         "    # Wait for container to be fully removed".to_string(),
         "    for i in {1..10}; do".to_string(),
@@ -523,44 +565,13 @@ async fn restart_inner(srv: &mut Srv) -> Result<(), RestartError> {
     srv.proxy_set("status", json!("restarting"));
     srv.proxy_set("force_stop", json!(false));
     srv.save_proxy().await?;
-    let container = if srv.info.is_swarm() {
-        "coolify-proxy_traefik"
-    } else {
-        "coolify-proxy"
-    };
     save_proxy_configuration(srv, &configuration)
         .await
         .map_err(|e: SaveError| RestartError::Other(e.to_string()))?;
     mark_configuration_applied(srv, &configuration).await?;
-    let mut commands = vec![
-        "echo 'Stopping proxy...'".to_string(),
-        format!(
-            "{} 2>/dev/null || true",
-            docker_stop_command(30, container, srv.info.docker_version())
-        ),
-        format!("docker rm -f {container} 2>/dev/null || true"),
-        "# Wait for container to be fully removed".to_string(),
-        "for i in {1..15}; do".to_string(),
-        format!(
-            "    if ! docker ps -a --format \"{{{{.Names}}}}\" | grep -q \"^{container}$\"; then"
-        ),
-        "        echo 'Container removed successfully.'".to_string(),
-        "        break".to_string(),
-        "    fi".to_string(),
-        "    echo \"Waiting for container to be removed... ($i/15)\"".to_string(),
-        "    sleep 1".to_string(),
-        "    # Force remove on each iteration in case it got stuck".to_string(),
-        format!("    docker rm -f {container} 2>/dev/null || true"),
-        "done".to_string(),
-        "# Final verification and force cleanup".to_string(),
-        format!("if docker ps -a --format \"{{{{.Names}}}}\" | grep -q \"^{container}$\"; then"),
-        "    echo 'Container still exists after wait, forcing removal...'".to_string(),
-        format!("    docker rm -f {container} 2>/dev/null || true"),
-        "    sleep 2".to_string(),
-        "fi".to_string(),
-        "echo 'Proxy stopped successfully.'".to_string(),
-    ];
-    commands.extend(start_commands(srv).await?);
+    // v4.7.9 `buildRestartCommands()`: the start commands replace the running proxy only after
+    // the image pull, so a failed pull keeps it running.
+    let commands = start_commands(srv).await?;
     let id = srv.id();
     let jobs = srv.jobs.clone();
     tokio::spawn(async move {
@@ -667,7 +678,7 @@ async fn setup_proxy_error_page_container(srv: &Srv) -> Result<(), String> {
     upload_proxy_file(srv, &format!("{path}/503.html"), html).await?;
     srv.run(
         &[
-            docker_network_ensure_command("coolify", false, false),
+            docker_proxy_network_ensure_command("coolify"),
             format!(
                 "docker start {container} >/dev/null 2>&1 || docker run -d --name {container} --network coolify --restart unless-stopped --label coolify.managed=true -v {path}:/www:ro {PROXY_ERROR_PAGE_IMAGE} httpd -f -p 80 -h /www"
             ),
@@ -1569,12 +1580,48 @@ pub async fn change_proxy(jobs: &Jobs, server_id: i64, proxy_type: &str) -> Resu
     Ok(())
 }
 
+/// `CheckProxy::blockingListenerPattern` (v4.7.9): Docker can bind a port on its host addresses
+/// when other listeners use other specific addresses. An extended regular expression (for
+/// `grep -E` and `preg_match`) that matches only the listeners that block the bind, or `None`
+/// when the proxy binds all addresses: then every listener blocks it. `host_addresses` are the
+/// normalized IPs of `ProxyPortParser::hostAddressesByPort()`.
+fn blocking_listener_pattern(port: i64, host_addresses: Option<&[String]>) -> Option<String> {
+    let host_addresses = host_addresses?;
+    let mut addresses: Vec<String> = ["0\\.0\\.0\\.0", "\\*", "\\[::\\]", "::"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    for host_address in host_addresses {
+        let address = host_address.replace('.', "\\.");
+        addresses.push(address.clone());
+        addresses.push(format!("\\[{address}\\]"));
+    }
+    // ss: 100.64.0.1:443, [::]:443, *:443; netstat: :::443; lsof: TCP *:443 (LISTEN). %eth0 is an interface.
+    Some(format!(
+        "(^|[[:space:]])({})(%[^[:space:]]+)?:{port}([[:space:]]|$)",
+        addresses.join("|")
+    ))
+}
+
+/// `CheckProxy::listenerInProcNetCommand` (v4.7.9): a shell condition that is true when a TCP
+/// socket listens on the port on any address. It reads the kernel socket table, which lists the
+/// sockets of all users and needs no tool or root.
+fn listener_in_proc_net_command(port: i64) -> String {
+    let listen_pattern = shell_arg(&format!(
+        "^ *[0-9]+: [0-9A-F]+:{port:04X} [0-9A-F]+:[0-9A-F]+ 0A "
+    ));
+    format!("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -qE {listen_pattern}")
+}
+
 /// `CheckProxy::buildPortCheckScript`.
-fn port_check_script(port: i64, container: &str) -> String {
+fn port_check_script(port: i64, container: &str, host_addresses: Option<&[String]>) -> String {
+    let blocking_listener_filter = blocking_listener_pattern(port, host_addresses)
+        .map(|p| format!(" | grep -E {}", shell_arg(&p)))
+        .unwrap_or_default();
     let docker_pattern = shell_arg(&format!("\"{port}/tcp\""));
     let socket_port = shell_arg(&format!(":{port}"));
     let suffix = shell_arg(&format!(":{port} "));
-    let port_arg = shell_arg(&port.to_string());
+    let listener_in_proc_net = listener_in_proc_net_command(port);
     let get_id = format!("docker ps -a --filter name={container} --format '{{{{.ID}}}}'");
     format!(
         r#"
@@ -1590,7 +1637,7 @@ fn port_check_script(port: i64, container: &str) -> String {
 
             # Try ss command first
             if command -v ss >/dev/null 2>&1; then
-                ss_output=$(ss -Htuln state listening sport = {socket_port} 2>/dev/null);
+                ss_output=$(ss -Htuln state listening sport = {socket_port} 2>/dev/null{blocking_listener_filter});
                 if [ -z "$ss_output" ]; then
                     echo 'port_free';
                     exit 0;
@@ -1600,18 +1647,13 @@ fn port_check_script(port: i64, container: &str) -> String {
                     echo 'port_free';
                     exit 0;
                 fi;
-                # Check for dual-stack or docker processes
-                if [ $count -le 2 ] && (echo "$ss_output" | grep -q 'docker\|coolify'); then
-                    echo 'port_free';
-                    exit 0;
-                fi;
                 echo "port_conflict|$ss_output";
                 exit 0;
             fi;
 
             # Try netstat as fallback
             if command -v netstat >/dev/null 2>&1; then
-                netstat_output=$(netstat -tuln 2>/dev/null | grep {suffix});
+                netstat_output=$(netstat -tuln 2>/dev/null | grep {suffix}{blocking_listener_filter});
                 if [ -z "$netstat_output" ]; then
                     echo 'port_free';
                     exit 0;
@@ -1621,17 +1663,13 @@ fn port_check_script(port: i64, container: &str) -> String {
                     echo 'port_free';
                     exit 0;
                 fi;
-                if [ $count -le 2 ] && (echo "$netstat_output" | grep -q 'docker\|coolify'); then
-                    echo 'port_free';
-                    exit 0;
-                fi;
                 echo "port_conflict|$netstat_output";
                 exit 0;
             fi;
 
-            # Final fallback using nc
-            if nc -z -w1 127.0.0.1 {port_arg} >/dev/null 2>&1; then
-                echo 'port_conflict|nc_detected';
+            # Final fallback without tools: the kernel socket table
+            if {listener_in_proc_net}; then
+                echo 'port_conflict|proc_net_tcp';
             else
                 echo 'port_free';
             fi;
@@ -1639,26 +1677,10 @@ fn port_check_script(port: i64, container: &str) -> String {
     )
 }
 
-/// `CheckProxy::parsePortCheckResult`.
-fn port_conflict(output: Option<&str>, port: i64) -> bool {
-    let output = output.map(str::trim).unwrap_or_default();
-    let Some(details) = output.strip_prefix("port_conflict|") else {
-        return false;
-    };
-    if details != "nc_detected" {
-        let lines = details.split('\n').count();
-        if lines <= 2 {
-            let any4 = details.contains(&format!("0.0.0.0:{port}"));
-            let any6 = details.contains(&format!(":::{port}"));
-            let star = details.contains(&format!("*:{port}"));
-            let starred = regex::Regex::new(&format!(r"\*:{port}.*IPv[46]"))
-                .is_ok_and(|r| r.is_match(details));
-            if (any4 && any6) || (star && starred) {
-                return false;
-            }
-        }
-    }
-    true
+/// `CheckProxy::parsePortCheckResult` (v4.7.9): any listener the script reports blocks the
+/// proxy. A failed check (`None`) is no conflict, to avoid false positives.
+fn port_conflict(output: Option<&str>) -> bool {
+    output.is_some_and(|o| o.trim().starts_with("port_conflict|"))
 }
 
 /// `CheckProxy::handle`: whether the proxy should be started.
@@ -1708,7 +1730,8 @@ pub async fn check_proxy(srv: &mut Srv, from_ui: bool) -> Result<bool, String> {
     }
     let mut unchecked_only = false;
     let ports = match get_proxy_configuration(srv, false).await {
-        Ok(compose) => match config::ports_from_configuration(&compose) {
+        // v4.7.9 `ProxyPortParser::hostAddressesByPort()`: the ports and their host addresses.
+        Ok(compose) => match config::host_addresses_by_port(&compose) {
             Ok(p) => {
                 if p.is_empty() {
                     unchecked_only =
@@ -1729,8 +1752,8 @@ pub async fn check_proxy(srv: &mut Srv, from_ui: bool) -> Result<bool, String> {
     if ports.is_empty() {
         return Ok(unchecked_only);
     }
-    for port in ports {
-        let script = port_check_script(port, container);
+    for (port, host_addresses) in ports {
+        let script = port_check_script(port, container, host_addresses.as_deref());
         let output = srv
             .run_timeout(
                 &[script],
@@ -1738,7 +1761,7 @@ pub async fn check_proxy(srv: &mut Srv, from_ui: bool) -> Result<bool, String> {
                 std::time::Duration::from_secs(10),
             )
             .await;
-        if port_conflict(output.as_deref(), port) {
+        if port_conflict(output.as_deref()) {
             if from_ui {
                 return Err(format!(
                     "Port {port} is in use.<br>You must stop the process using this port.<br><br>Docs: <a target='_blank' class='dark:text-white hover:underline' href='https://coolify.io/docs'>https://coolify.io/docs</a><br>Discord: <a target='_blank' class='dark:text-white hover:underline' href='https://coolify.io/discord'>https://coolify.io/discord</a>"
@@ -1750,13 +1773,12 @@ pub async fn check_proxy(srv: &mut Srv, from_ui: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `StandaloneDocker::created` hook commands.
+/// `StandaloneDocker::created` hook commands; v4.7.9 `networkCreateCommand()` is
+/// `dockerProxyNetworkEnsureCommand($this->network)`.
 pub fn destination_created_commands(network: &str) -> Vec<String> {
     let safe = shell_arg(network);
     vec![
-        format!(
-            "docker network inspect {safe} >/dev/null 2>&1 || docker network create --attachable {safe} >/dev/null"
-        ),
+        docker_proxy_network_ensure_command(network),
         format!("docker network connect {safe} coolify-proxy >/dev/null 2>&1 || true"),
     ]
 }
@@ -1802,13 +1824,81 @@ mod tests {
     }
 
     #[test]
-    fn dual_stack_is_not_a_conflict() {
-        assert!(!port_conflict(Some("port_free"), 80));
-        assert!(port_conflict(Some("port_conflict|nc_detected"), 80));
-        assert!(!port_conflict(
-            Some("port_conflict|tcp 0.0.0.0:80\ntcp :::80"),
-            80
-        ));
+    fn proxy_network_gets_ipv6_when_docker_can() {
+        let c = docker_proxy_network_ensure_command("coolify");
+        assert!(c.starts_with("sh -c 'net='\\''coolify'\\''\ndocker network inspect \"$net\" >/dev/null 2>&1 && exit 0\nif docker network create --attachable --ipv6 \"$net\""));
+        assert!(c.ends_with("\nfi\nexit 0'"));
+        assert!(c.contains("*/*) docker network rm \"$net\" >/dev/null 2>&1 && docker network create --attachable \"$net\" >/dev/null ;;"));
+    }
+
+    /// v4.7.9: every listener the script reports is a conflict; a failed check is none.
+    #[test]
+    fn any_reported_listener_is_a_conflict() {
+        assert!(!port_conflict(Some("port_free")));
+        assert!(!port_conflict(Some("proxy_using_port")));
+        assert!(!port_conflict(None));
+        assert!(port_conflict(Some("port_conflict|proc_net_tcp")));
+        assert!(port_conflict(Some(
+            "port_conflict|tcp 0.0.0.0:80\ntcp :::80"
+        )));
+    }
+
+    /// Upstream `CheckProxyListenerConflictTest`: the listeners that block a bind.
+    #[test]
+    fn blocking_listeners() {
+        assert_eq!(blocking_listener_pattern(443, None), None);
+        let matches = |hosts: &[&str], listener: &str| {
+            let hosts: Vec<String> = hosts.iter().map(|h| (*h).to_owned()).collect();
+            let pattern = blocking_listener_pattern(443, Some(&hosts)).unwrap();
+            regex::Regex::new(&pattern).unwrap().is_match(listener)
+        };
+        let ss = |address: &str| format!("tcp   0      4096   {address}   0.0.0.0:*");
+        assert!(!matches(&["203.0.113.5"], &ss("100.64.0.1:443")));
+        assert!(matches(&["203.0.113.5"], &ss("203.0.113.5:443")));
+        assert!(matches(&["203.0.113.5"], &ss("0.0.0.0:443")));
+        assert!(matches(&["203.0.113.5"], &ss("*:443")));
+        assert!(matches(&["203.0.113.5"], &ss("0.0.0.0%eth0:443")));
+        assert!(!matches(&["203.0.113.5"], &ss("0.0.0.0:4430")));
+        assert!(matches(&["2001:db8::1"], &ss("[2001:db8::1]:443")));
+        assert!(matches(&["2001:db8::1"], &ss("[::]:443")));
+        assert!(!matches(&["2001:db8::1"], &ss("[2001:db8::2]:443")));
+        let both = ["203.0.113.5", "2001:db8::1"];
+        for (listener, conflict) in [
+            (
+                "tcp6       0      0 :::443                  :::*                    LISTEN",
+                true,
+            ),
+            (
+                "tcp6       0      0 2001:db8::1:443         :::*                    LISTEN",
+                true,
+            ),
+            (
+                "tcp6       0      0 2001:db8::2:443         :::*                    LISTEN",
+                false,
+            ),
+            (
+                "tcp        0      0 100.64.0.1:443          0.0.0.0:*               LISTEN",
+                false,
+            ),
+            ("nginx 1 root 6u IPv4 1 0t0 TCP *:443 (LISTEN)", true),
+            (
+                "nginx 1 root 6u IPv4 1 0t0 TCP 100.64.0.1:443 (LISTEN)",
+                false,
+            ),
+        ] {
+            assert_eq!(matches(&both, listener), conflict, "{listener}");
+        }
+    }
+
+    #[test]
+    fn port_check_script_filters_only_for_specific_addresses() {
+        let all = port_check_script(443, "coolify-proxy", None);
+        assert!(all.contains("sport = ':443' 2>/dev/null);"));
+        assert!(all.contains("grep -qE '^ *[0-9]+: [0-9A-F]+:01BB [0-9A-F]+:[0-9A-F]+ 0A '"));
+        assert!(!all.contains("nc -z"));
+        let hosts = vec!["203.0.113.5".to_owned()];
+        let one = port_check_script(443, "coolify-proxy", Some(&hosts));
+        assert!(one.contains("2>/dev/null | grep -E '(^|[[:space:]])(0\\.0\\.0\\.0|\\*|\\[::\\]|::|203\\.0\\.113\\.5|\\[203\\.0\\.113\\.5\\])(%[^[:space:]]+)?:443([[:space:]]|$)');"));
     }
 }
 

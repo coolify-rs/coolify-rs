@@ -44,6 +44,27 @@ pub async fn recreate_personal_team(
 ) -> DbResult<TeamId> {
     db.ensure_writable()?;
     let mut tx = db.pool().begin().await?;
+    // 4.7.7: the root team always exists after install. The root user is attached to it again
+    // (as an owner) instead of getting a second team.
+    if user_id == 0 {
+        let root_team: Option<TeamId> = sqlx::query_scalar("SELECT id FROM teams WHERE id = 0")
+            .fetch_optional(&mut *tx)
+            .await?;
+        if root_team.is_some() {
+            // `updateExistingPivot`: the pivot has no timestamps.
+            let updated = sqlx::query(
+                "UPDATE team_user SET role = 'owner' WHERE team_id = 0 AND user_id = 0",
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                attach(&mut tx, 0, 0, "owner").await?;
+            }
+            tx.commit().await?;
+            return Ok(0);
+        }
+    }
     let team = personal_team(&mut tx, user_id, user_name, now).await?;
     tx.commit().await?;
     Ok(team)
@@ -85,8 +106,9 @@ async fn attach(
     Ok(())
 }
 
-/// `User::create([... 'force_password_reset' => true])` for an invitee without an account. The
-/// bool of the result is the id of the personal team, whose settings rows the caller creates.
+/// `User::forceCreate([... 'force_password_reset' => true, 'created_by_invitation' => true])` for
+/// an invitee without an account. The second value of the result is the id of the personal team,
+/// whose settings rows the caller creates.
 pub async fn create_invited_user(
     db: &Db,
     name: &str,
@@ -97,8 +119,8 @@ pub async fn create_invited_user(
     db.ensure_writable()?;
     let mut tx = db.pool().begin().await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO users (name, email, password, force_password_reset, created_at, updated_at) \
-         VALUES ($1, $2, $3, true, $4, $4) RETURNING id",
+        "INSERT INTO users (name, email, password, force_password_reset, created_by_invitation, created_at, updated_at) \
+         VALUES ($1, $2, $3, true, true, $4, $4) RETURNING id",
     )
     .bind(name)
     .bind(email)

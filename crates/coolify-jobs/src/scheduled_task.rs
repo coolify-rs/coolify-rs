@@ -440,13 +440,23 @@ impl Jobs {
             self.running_service_containers(task, resource_uuid).await?
         } else {
             // getCurrentApplicationContainerStatus($server, $application, 0), running ones only.
-            self.containers_for_pull_request(&target, server, resource_uuid, Some(0))
+            // `docker ps -a` also lists stopped containers, for example the old container of a
+            // rolling update.
+            let running: Vec<Value> = self
+                .containers_for_pull_request(&target, server, resource_uuid, Some(0))
                 .await?
-                .iter()
+                .into_iter()
                 .filter(|c| c.get("State").and_then(Value::as_str) == Some("running"))
-                .filter_map(|c| c.get("Names").and_then(Value::as_str))
-                .map(|name| name.replace('/', ""))
-                .collect()
+                .collect();
+            let build_pack = match task.application_id {
+                Some(id) => apps::find_by_id(&self.0.db, id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.str("build_pack").map(str::to_owned)),
+                None => None,
+            };
+            serving_containers(running, build_pack.as_deref(), task.container.as_deref())
         };
         if containers.is_empty() {
             return Ok(None);
@@ -593,6 +603,62 @@ fn service_status(resources: &[(String, Option<String>, bool)]) -> String {
     format!("{}:excluded", aggregate(&excluded))
 }
 
+/// v4.7.9 `handle()`: the names of the running containers of an application that a task can run
+/// in. Compose runs one container per service and the task names which one; any other build pack
+/// serves from a single container, even while a rolling update keeps two running, so the task
+/// runs in the serving one unless it names a running container exactly.
+fn serving_containers(
+    running: Vec<Value>,
+    build_pack: Option<&str>,
+    wanted: Option<&str>,
+) -> Vec<String> {
+    let name = |c: &Value| {
+        c.get("Names")
+            .and_then(Value::as_str)
+            .map(|n| n.replace('/', ""))
+    };
+    let names_exactly = wanted.is_some_and(|w| !is_php_empty(w))
+        && running.iter().any(|c| name(c).as_deref() == wanted);
+    let containers = if build_pack != Some("dockercompose") && !names_exactly {
+        select_serving_container(running).into_iter().collect()
+    } else {
+        running
+    };
+    containers.iter().filter_map(name).collect()
+}
+
+/// v4.7.9 `selectServingContainer($containers)` (docker.php): the newest running container that
+/// is not starting or unhealthy, else the newest running one.
+pub(crate) fn select_serving_container(containers: Vec<Value>) -> Option<Value> {
+    let running: Vec<Value> = containers
+        .into_iter()
+        .filter(|c| c.get("State").and_then(Value::as_str) == Some("running"))
+        .collect();
+    let is_ready = |c: &Value| {
+        let status = c.get("Status").and_then(Value::as_str).unwrap_or_default();
+        !status.contains("(health: starting)") && !status.contains("(unhealthy)")
+    };
+    let mut pool: Vec<Value> = if running.iter().any(is_ready) {
+        running.into_iter().filter(is_ready).collect()
+    } else {
+        running
+    };
+    // `sortByDesc(strtotime(CreatedAt) ?: 0)`: stable, so equal times keep the `docker ps` order.
+    pool.sort_by_key(|c| std::cmp::Reverse(created_at_timestamp(c)));
+    pool.into_iter().next()
+}
+
+/// `strtotime($container['CreatedAt']) ?: 0` of a `docker ps` line
+/// (`2026-11-03 10:15:00 +0000 UTC`).
+fn created_at_timestamp(container: &Value) -> i64 {
+    container
+        .get("CreatedAt")
+        .and_then(Value::as_str)
+        .and_then(|text| text.get(..25))
+        .and_then(|text| chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S %z").ok())
+        .map_or(0, |time| time.timestamp())
+}
+
 /// The `tasks` type of `ScheduledJobManager::TYPES`.
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduledTaskSource;
@@ -730,6 +796,52 @@ impl ScheduleSource for ScheduledTaskSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn container(name: &str, status: &str, created_at: &str) -> Value {
+        json!({"Names": format!("/{name}"), "State": "running", "Status": status, "CreatedAt": created_at})
+    }
+
+    #[test]
+    fn runs_in_the_serving_container_during_a_rolling_update() {
+        let old = container(
+            "app-old",
+            "Up 2 hours (healthy)",
+            "2026-11-03 10:15:00 +0000 UTC",
+        );
+        let new = container(
+            "app-new",
+            "Up 1 minute (healthy)",
+            "2026-11-03 12:15:00 +0000 UTC",
+        );
+        let starting = container(
+            "app-next",
+            "Up 5 seconds (health: starting)",
+            "2026-11-03 12:20:00 +0000 UTC",
+        );
+        let all = vec![old.clone(), new.clone(), starting.clone()];
+        // The newest container that is ready serves.
+        assert_eq!(
+            serving_containers(all.clone(), Some("nixpacks"), None),
+            vec!["app-new".to_owned()]
+        );
+        // A task that names a running container exactly keeps every running container, and
+        // `select_container()` picks the named one.
+        assert_eq!(
+            serving_containers(all.clone(), Some("nixpacks"), Some("app-old")).len(),
+            3
+        );
+        // Compose runs one container per service.
+        assert_eq!(
+            serving_containers(all, Some("dockercompose"), None).len(),
+            3
+        );
+        // Without a ready container, the newest running one.
+        assert_eq!(
+            select_serving_container(vec![starting.clone()]),
+            Some(starting)
+        );
+        assert_eq!(select_serving_container(Vec::new()), None);
+    }
 
     #[test]
     fn the_command_matches_upstream() {

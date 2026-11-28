@@ -53,8 +53,8 @@ static MAGIC_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\$(\{?([a-zA-Z_\x{80}-\x{10FFFF}][a-zA-Z0-9_\x{80}-\x{10FFFF}]*)\}?)")
         .unwrap_or_else(|_| unreachable!())
 });
-static SHARED_PLACEHOLDER: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\{\{(.*?)\}\}").unwrap_or_else(|_| unreachable!()));
+/// `SHARED_VARIABLE_REFERENCE_PATTERN` (v4.7.9).
+use crate::databases::env::REFERENCE as SHARED_PLACEHOLDER;
 static LONG_BIND_DEFAULT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-[^}]*\}\n?\z")
         .unwrap_or_else(|_| unreachable!())
@@ -262,16 +262,6 @@ fn overrides_map(v: Option<&PhpValue>) -> BTreeMap<String, i64> {
         }
     }
     out
-}
-
-/// The loose `==` of `$value == $networkName || $key == $networkName`.
-fn network_matches(key: &Key, value: &PhpValue, name: &Key) -> bool {
-    let to_value = |k: &Key| match k {
-        Key::Int(i) => PhpValue::Int(*i),
-        Key::Str(s) => PhpValue::Str(s.clone()),
-    };
-    let name_v = to_value(name);
-    php::loose_eq(value, &name_v) || php::loose_eq(&to_value(key), &name_v)
 }
 
 /// `str($fqdn)->contains(':') && str($fqdn)->afterLast(':')->isMatch('/^\d+$/')`.
@@ -507,7 +497,7 @@ impl<'a> ServiceRun<'a> {
         self.enc
             .decrypt_maybe_serialized(raw)
             .ok()
-            .map(|v| v.trim_matches(PHP_TRIM).to_owned())
+            .map(|v| crate::databases::env::without_edge_whitespace(&v).to_owned())
     }
 
     fn is_shared_reference(value: Option<&str>) -> bool {
@@ -647,15 +637,11 @@ impl<'a> ServiceRun<'a> {
     /// `resolveSharedEnvironmentVariables($value, $resource)` (`server` too for `real_value`).
     async fn resolve_shared(&self, value: &str, with_server: bool) -> Result<String, String> {
         let mut value = value.trim_matches(PHP_TRIM).to_owned();
-        let found: Vec<String> = SHARED_PLACEHOLDER
+        let found: Vec<(String, String, String)> = SHARED_PLACEHOLDER
             .captures_iter(&value)
-            .map(|c| c[1].to_owned())
+            .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
             .collect();
-        for shared in found {
-            let t = shared.trim();
-            let Some(p) = t.find('.') else { continue };
-            let kind = t[..p].to_owned();
-            let variable = t[p + 1..].to_owned();
+        for (reference, kind, variable) in found {
             let id = match kind.as_str() {
                 "environment" => self.service.environment.get("id").and_then(Value::as_i64),
                 "project" => self.service.project.get("id").and_then(Value::as_i64),
@@ -685,10 +671,68 @@ impl<'a> ServiceRun<'a> {
                     .as_deref()
                     .and_then(|r| self.enc.decrypt_string(r).ok())
                     .unwrap_or_default();
-                value = value.replace(&format!("{{{{{shared}}}}}"), &plain);
+                value = value.replace(&reference, &plain);
             }
         }
         Ok(value)
+    }
+
+    /// `composeVolumeSourceVariables($resource)` (v4.7.9): the plain values of the variables of the
+    /// service, for `resolveComposeVolumeSourceVariables()`. A value with a variable or vault
+    /// reference is left out, because only Docker Compose can resolve it.
+    pub(crate) async fn compose_volume_source_variables(
+        &self,
+    ) -> Result<validate::VolumeVariables, String> {
+        let rows =
+            store::compose_volume_variable_rows(self.db, MORPH, self.service.id, false, false)
+                .await
+                .map_err(db_err)?;
+        let mut out = validate::VolumeVariables::new();
+        for (key, cipher) in rows {
+            // `real_value`.
+            let value = match self.decrypt(cipher.as_deref()) {
+                Some(v) => self.resolve_shared(&v, true).await?,
+                None => String::new(),
+            };
+            if value.is_empty()
+                || value.contains('$')
+                || crate::integrations::secret_managers::contains_reference(Some(&value))
+            {
+                out.remove(&key);
+                continue;
+            }
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+
+    /// `keepSavedComposeNamedVolume($volume, $uuid, $variables, $originalResource, $resource)`
+    /// (v4.7.9) for the service application or database (`owner_morph`, `owner_id`).
+    async fn keep_saved_compose_named_volume(
+        &mut self,
+        volume: &str,
+        uuid: &str,
+        variables: &validate::VolumeVariables,
+        owner_morph: &str,
+        owner_id: i64,
+    ) -> Result<bool, String> {
+        let Some(name) = volumes::compose_short_volume_saved_name(volume, uuid) else {
+            return Ok(false);
+        };
+        if !store::persistent_volume_exists(self.db, owner_morph, owner_id, &name)
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(false);
+        }
+        if let Some(host_path) = volumes::compose_short_volume_variable_host_path(volume, variables)
+        {
+            let warning = volumes::kept_named_volume_warning(&name, &host_path);
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        Ok(true)
     }
 
     /// `resolveComposeLongBindSource($source, $resource)`.
@@ -743,7 +787,39 @@ impl<'a> ServiceRun<'a> {
             .map_err(db_err)
     }
 
-    /// The model the second and third loops work with.
+    /// `resolveServicePart($resource, $serviceName, $isDatabaseImage)` (v4.7.9, 63ce4ed64): the
+    /// service application or database that a Compose service uses, created when it does not
+    /// exist. A part that the user converted wins. Then the part type that the image detection
+    /// gives, and then the other part type. An image change does not replace an existing part, so
+    /// its settings and backups stay.
+    async fn resolve_service_part(
+        &self,
+        name: &str,
+        is_database_image: bool,
+    ) -> Result<SubRow, String> {
+        if let Some(migrated) = self.migrated(name).await? {
+            return Ok(migrated);
+        }
+        let (first, second) = if is_database_image {
+            (SubKind::Database, SubKind::Application)
+        } else {
+            (SubKind::Application, SubKind::Database)
+        };
+        for kind in [first, second] {
+            if let Some(row) = svc::sub_by_name(self.db, kind, self.service.id, name)
+                .await
+                .map_err(db_err)?
+            {
+                return Ok(row);
+            }
+        }
+        svc::sub_create(self.db, first, self.service.id, name, self.now)
+            .await
+            .map_err(db_err)
+    }
+
+    /// The model the second and third loops work with (before v4.7.9).
+    #[allow(dead_code)]
     async fn resolve_sub(&self, name: &str, is_database: bool) -> Result<SubRow, String> {
         if is_database {
             if let Some(app) =
@@ -1231,6 +1307,9 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         let Some((variable, default)) = validate::compose_network_name_variable(name) else {
             continue;
         };
+        if env::is_coolify_provided_compose_variable(&variable) {
+            continue;
+        }
         if let Some(d) = &default
             && !validate::is_valid_docker_network(d)
         {
@@ -1260,6 +1339,8 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
     let service_name_environments = env::generate_docker_compose_service_name(&services, 0);
 
     // Presave services
+    let mut used_application_ids: Vec<i64> = Vec::new();
+    let mut used_database_ids: Vec<i64> = Vec::new();
     for (name_key, service) in &services {
         let service_name = name_key.as_string();
         validate::validate_shell_safe_path(&service_name, "service name").map_err(|e| {
@@ -1268,25 +1349,24 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         validate::validate_compose_service_name(&service_name)?;
         validate::validate_compose_service_scale(&service_name, service)?;
         let image = php::data_get_str(service, "image", "");
-        let mut saved = match run.migrated(&service_name).await? {
-            Some(s) => s,
-            None => {
-                let kind = if service_helpers::is_database_image(&image, service) {
-                    SubKind::Database
-                } else {
-                    SubKind::Application
-                };
-                run.first_or_create(kind, &service_name).await?
-            }
-        };
+        let mut saved = run
+            .resolve_service_part(
+                &service_name,
+                service_helpers::is_database_image(&image, service),
+            )
+            .await?;
         run.set_image(&mut saved, &image).await?;
+        match saved.kind {
+            SubKind::Application => used_application_ids.push(saved.id),
+            SubKind::Database => used_database_ids.push(saved.id),
+        }
     }
-    // markServicePartsRemovedFromCompose($resource, $services)
-    let compose_service_names: Vec<String> = services.iter().map(|(k, _)| k.as_string()).collect();
-    coolify_db::service_parts::mark_removed_from_compose(
+    // markServicePartsRemovedFromCompose($resource, $usedServiceParts)
+    coolify_db::service_parts::mark_removed_from_compose_by_ids(
         run.db,
         run.service.id,
-        &compose_service_names,
+        &used_application_ids,
+        &used_database_ids,
         run.now,
     )
     .await
@@ -1297,14 +1377,18 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
     for (name_key, service) in &services {
         let service_name = name_key.as_string();
         let image = php::data_get_str(service, "image", "");
-        let migrated = run.migrated(&service_name).await?;
-        let is_database = match &migrated {
-            Some(m) => m.kind == SubKind::Database,
-            None => service_helpers::is_database_image(&image, service),
-        };
-        let mut saved = match migrated {
-            Some(m) => m,
-            None => run.resolve_sub(&service_name, is_database).await?,
+        let mut saved = run
+            .resolve_service_part(
+                &service_name,
+                service_helpers::is_database_image(&image, service),
+            )
+            .await?;
+        // A part that the user converted keeps its type, ignoring image detection. Upstream's
+        // serviceParser() computes `$isDatabase` here too and never reads it.
+        let _is_database = if saved.bool("is_migrated") {
+            saved.kind == SubKind::Database
+        } else {
+            service_helpers::is_database_image(&image, service)
         };
         run.set_image(&mut saved, &image).await?;
         // Pocketbase does not need gzip for SSE.
@@ -1500,16 +1584,19 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         }
     }
 
-    let log_drain_map: Vec<(String, bool)> =
-        svc::subs(run.db, SubKind::Application, run.service.id)
+    // v4.7.9 (89424496a): the databases of the service drain their logs too; `keyBy('name')` keeps
+    // the database of a name that an application also has.
+    let mut log_drain_map: Vec<(String, bool)> = Vec::new();
+    for kind in [SubKind::Application, SubKind::Database] {
+        for part in svc::subs(run.db, kind, run.service.id)
             .await
             .map_err(db_err)?
-            .into_iter()
-            .map(|a| {
-                let v = a.bool("is_log_drain_enabled");
-                (a.name, v)
-            })
-            .collect();
+        {
+            let enabled = part.bool("is_log_drain_enabled");
+            log_drain_map.retain(|(n, _)| *n != part.name);
+            log_drain_map.push((part.name, enabled));
+        }
+    }
 
     let service_project = run
         .service
@@ -1532,6 +1619,8 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
     let destination_network = destination_network(run).await?;
 
     let mut parsed_services: Arr = Vec::new();
+    // `$volumeSourceVariables ??= composeVolumeSourceVariables($resource)`.
+    let mut volume_source_variables: Option<validate::VolumeVariables> = None;
     for (name_key, service_value) in &services {
         let service_name = name_key.as_string();
         let mut service = service_value.clone();
@@ -1544,7 +1633,7 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
             logging = service_helpers::generate_log_drain_configuration(&run.server.settings);
         }
         let volumes_list = php::collect(php::get(&service, "volumes"));
-        let mut networks = php::collect(php::get(&service, "networks"));
+        let networks = php::collect(php::get(&service, "networks"));
         let use_network_mode =
             php::get(&service, "network_mode").is_some_and(|v| *v != PhpValue::Null);
         let depends_on = php::collect(php::get(&service, "depends_on"));
@@ -1560,16 +1649,19 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         let mut environment = declarations(&service);
         let mut coolify_environments: Arr = Vec::new();
 
-        let migrated = run.migrated(&service_name).await?;
-        let is_database = match &migrated {
-            Some(m) => m.kind == SubKind::Database,
-            None => service_helpers::is_database_image(&image, &service),
+        let mut saved = run
+            .resolve_service_part(
+                &service_name,
+                service_helpers::is_database_image(&image, &service),
+            )
+            .await?;
+        // A part that the user converted keeps its type, ignoring image detection.
+        let is_database = if saved.bool("is_migrated") {
+            saved.kind == SubKind::Database
+        } else {
+            service_helpers::is_database_image(&image, &service)
         };
         let container_name = format!("{service_name}-{uuid}");
-        let mut saved = match migrated {
-            Some(m) => m,
-            None => run.resolve_sub(&service_name, is_database).await?,
-        };
         run.set_image(&mut saved, &image).await?;
 
         let mut volumes_parsed: Arr = Vec::new();
@@ -1579,15 +1671,53 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
             let mut source: String;
             let target: String;
             let mut content: Option<String> = None;
-            let mut is_directory: bool;
+            let is_directory: bool;
             let mut mode: Option<String> = None;
             let found;
             match &volume {
                 PhpValue::Str(s) => {
-                    let parsed = validate::parse_docker_volume_string(s)?;
+                    // v4.7.9: a short-syntax source resolves the variables that the service sets,
+                    // unless the volume that older versions saved stays in use.
+                    let volume_variables = if s.contains("${") {
+                        if volume_source_variables.is_none() {
+                            volume_source_variables =
+                                Some(run.compose_volume_source_variables().await?);
+                        }
+                        volume_source_variables.clone()
+                    } else {
+                        None
+                    };
+                    let keeps_saved_volume = match &volume_variables {
+                        Some(v) => {
+                            run.keep_saved_compose_named_volume(
+                                s,
+                                &uuid,
+                                v,
+                                saved.kind.morph(),
+                                saved.id,
+                            )
+                            .await?
+                        }
+                        None => false,
+                    };
+                    let parsed = validate::parse_docker_volume_string_with(
+                        s,
+                        if keeps_saved_volume {
+                            None
+                        } else {
+                            volume_variables.as_ref()
+                        },
+                    )?;
                     source = parsed.source.unwrap_or_default();
                     target = parsed.target.unwrap_or_default();
                     mode = parsed.mode;
+                    if keeps_saved_volume {
+                        // An earlier parse of this version mounted the host path. That bind is not
+                        // mounted anymore.
+                        store::forget_file_volumes(run.db, saved.kind.morph(), saved.id, &target)
+                            .await
+                            .map_err(db_err)?;
+                    }
                     found =
                         store::file_volume_by_mount(run.db, saved.kind.morph(), saved.id, &target)
                             .await
@@ -1616,8 +1746,12 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                         None | Some(PhpValue::Null) => None,
                         Some(c) => Some(php::to_string(c)),
                     };
-                    is_directory = php::get(&volume, "isDirectory").is_some_and(php::truthy)
-                        || php::get(&volume, "is_directory").is_some_and(php::truthy);
+                    // `data_get($volume, 'is_directory') ?? data_get($volume, 'isDirectory')` (v4.7.9).
+                    let explicit_directory = php::get(&volume, "is_directory")
+                        .filter(|v| **v != PhpValue::Null)
+                        .or_else(|| php::get(&volume, "isDirectory"))
+                        .filter(|v| **v != PhpValue::Null)
+                        .map(php::truthy);
                     if !php::empty_str(&source) {
                         validate::validate_compose_array_volume_source(&source)?;
                         if kind == "bind" {
@@ -1640,8 +1774,10 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                             .as_deref()
                             .and_then(|c| run.enc.decrypt_string(c).ok());
                         is_directory = f.is_directory;
-                    } else if !is_directory && content.is_none() {
-                        is_directory = true;
+                    } else {
+                        // Without is_directory, a bind without content is a directory. An explicit
+                        // `is_directory: false` stays a file (v4.7.9, 7ee0a6b22).
+                        is_directory = explicit_directory.unwrap_or(content.is_none());
                     }
                 }
                 _ => return Err("Call to a member function value() on null".into()),
@@ -1677,6 +1813,27 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                         &main_directory,
                         found.as_ref().map(|f| f.fs_path.as_str()),
                     )?;
+                    let (kept_source, variable_source, warning) =
+                        volumes::keep_saved_compose_bind_source(
+                            &source,
+                            match &volume {
+                                PhpValue::Str(v) => Some(v.as_str()),
+                                _ => None,
+                            },
+                            &main_directory,
+                            found.as_ref().map(|f| {
+                                (
+                                    f.fs_path.as_str(),
+                                    f.mount_path.as_deref().unwrap_or_default(),
+                                )
+                            }),
+                        );
+                    source = kept_source;
+                    if let Some(w) = warning
+                        && !run.warnings.contains(&w)
+                    {
+                        run.warnings.push(w);
+                    }
                     if !volumes::compose_bind_keeps_missing_host_path(&volume) {
                         let content_enc = content.as_deref().map(|c| run.enc.encrypt_string(c));
                         match &found {
@@ -1691,6 +1848,7 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                                     run.db,
                                     f.id,
                                     &source,
+                                    variable_source.as_deref(),
                                     &target,
                                     content_change,
                                     is_directory,
@@ -1705,6 +1863,7 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                                     saved.kind.morph(),
                                     saved.id,
                                     &source,
+                                    variable_source.as_deref(),
                                     &target,
                                     content_enc.as_deref(),
                                     is_directory,
@@ -1790,22 +1949,7 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         }
 
         if !use_network_mode {
-            if !top_networks.is_empty() {
-                for (network_name, network) in top_networks.clone() {
-                    if network_name == Key::Str("default".into()) {
-                        continue;
-                    }
-                    if php::get(&network, "aliases").is_some_and(php::truthy) {
-                        continue;
-                    }
-                    let exists = networks
-                        .iter()
-                        .any(|(k, v)| network_matches(k, v, &network_name));
-                    if !exists {
-                        php::put(&mut networks, network_name.clone(), PhpValue::Null);
-                    }
-                }
-            }
+            // v4.7.9 (e7454c0fa): services attach only to the networks they declare.
             // `$value == $baseNetwork` compares with a collection: never equal.
             php::put_str(
                 &mut top_networks,
@@ -1851,7 +1995,8 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
             for (key, network) in &networks {
                 match network {
                     PhpValue::Str(s) => php::put_str(&mut networks_temp, s, PhpValue::Null),
-                    PhpValue::Array(_) => {
+                    // v4.7.9 (0f473e8f6): `internal: null` stays too.
+                    PhpValue::Array(_) | PhpValue::Null => {
                         php::put(&mut networks_temp, key.clone(), network.clone());
                     }
                     _ => {}
@@ -1873,7 +2018,11 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
             let value = php::to_string(&value);
             let parsed_value = env::replace_variables(&value);
             let comment = run.comment(&key);
-            if value.is_empty() && passthrough.contains(&key) {
+            // v4.7.9 (cabf01cc2): a variable that Coolify sets creates no resource variable.
+            if value.is_empty()
+                && passthrough.contains(&key)
+                && !env::is_coolify_provided_compose_variable(&key)
+            {
                 run.env_first_or_create(&key, None, None, comment).await?;
                 continue;
             }
@@ -1887,7 +2036,9 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                 {
                     continue;
                 }
-                if reference.starts_with("SERVICE_") {
+                if reference.starts_with("SERVICE_")
+                    || env::is_coolify_provided_compose_variable(&reference)
+                {
                     continue;
                 }
                 let row = run
@@ -1906,7 +2057,9 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                     .await?;
                 continue;
             }
-            if !value.starts_with('$') {
+            if !value.starts_with('$')
+                || env::compose_value_references_coolify_provided_variable(&value)
+            {
                 continue;
             }
             if key == parsed_value {
@@ -2276,9 +2429,14 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
         }
         if !ports.is_empty() {
             php::put_str(&mut payload, "ports", PhpValue::Array(ports.clone()));
+        } else {
+            // Yaml::dump writes an empty list as a mapping ({}), which docker compose rejects.
+            php::forget(&mut payload, "ports");
         }
         if !volumes_parsed.is_empty() {
             php::put_str(&mut payload, "volumes", PhpValue::Array(volumes_parsed));
+        } else {
+            php::forget(&mut payload, "volumes");
         }
         if !environment.is_empty() || !coolify_environments.is_empty() {
             let environment = preserve_legacy_null_assignments(environment, &legacy_null_variables);
@@ -2298,22 +2456,13 @@ pub async fn service_parser(run: &mut ServiceRun<'_>) -> Result<ParsedCompose, S
                 PhpValue::Array(depends_on.clone()),
             );
         }
-        let mut env_files: Vec<PhpValue> = match php::get(&service, "env_file") {
-            None | Some(PhpValue::Null) => Vec::new(),
-            Some(PhpValue::Array(items)) => items.iter().map(|(_, v)| v.clone()).collect(),
-            Some(other) => vec![other.clone()],
-        };
-        env_files.push(PhpValue::Str(concat!(".", "env").into()));
-        let mut unique: Vec<PhpValue> = Vec::new();
-        for f in env_files {
-            if !unique
-                .iter()
-                .any(|u| php::loose_eq(u, &f) && php::to_string(u) == php::to_string(&f))
-            {
-                unique.push(f);
-            }
-        }
-        php::put_str(&mut payload, "env_file", PhpValue::list(unique));
+        php::put_str(
+            &mut payload,
+            "env_file",
+            PhpValue::list(super::env::compose_env_files_with_coolify_env(php::get(
+                &service, "env_file",
+            ))),
+        );
         php::put_str(
             &mut parsed_services,
             &service_name,
@@ -2445,26 +2594,28 @@ pub async fn update_compose(
         .and_then(|s| php::get(s, &name))
         .map(|s| php::data_get_str(s, "image", ""))
         .unwrap_or_default();
-    // `$currentImage !== $updatedImage` compares two different Stringable objects: always true, so
-    // the raw file is always dumped again and the image is always saved.
-    let _ = current_image;
-    if let Some(PhpValue::Array(svcs)) = compose.get_mut("services")
-        && let Some((_, PhpValue::Array(fields))) =
-            svcs.iter_mut().find(|(k, _)| k.as_string() == name)
-    {
-        php::put_str(fields, "image", PhpValue::Str(updated_image.clone()));
+    // v4.7.9: `$updatedImage->isNotEmpty() && $currentImage->value() !== $updatedImage->value()`
+    // (v4.7.6 compared two Stringable objects, so it always dumped the raw file again). An empty
+    // image keeps the image of the Compose file.
+    if !updated_image.is_empty() && current_image != updated_image {
+        if let Some(PhpValue::Array(svcs)) = compose.get_mut("services")
+            && let Some((_, PhpValue::Array(fields))) =
+                svcs.iter_mut().find(|(k, _)| k.as_string() == name)
+        {
+            php::put_str(fields, "image", PhpValue::Str(updated_image.clone()));
+        }
+        run.docker_compose_raw = coolify_compat::yaml::dump_with_indent(&compose, 10, 2);
+        run.save().await?;
+        svc::sub_update(
+            run.db,
+            kind,
+            sub.id,
+            &[("image", ColumnValue::Text(Some(updated_image)))],
+            now,
+        )
+        .await
+        .map_err(db_err)?;
     }
-    run.docker_compose_raw = coolify_compat::yaml::dump_with_indent(&compose, 10, 2);
-    run.save().await?;
-    svc::sub_update(
-        run.db,
-        kind,
-        sub.id,
-        &[("image", ColumnValue::Text(Some(updated_image)))],
-        now,
-    )
-    .await
-    .map_err(db_err)?;
 
     let services: Arr = match php::get(&compose, "services") {
         Some(PhpValue::Array(items)) => items.clone(),

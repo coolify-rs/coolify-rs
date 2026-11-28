@@ -214,7 +214,18 @@ const MYSQL_NAMED_CLIENT_COMMAND_PATTERN: &str =
 /// or uses a file is refused, and the client runs with its client commands off where it can
 /// (`--sandbox` on MariaDB, `--commands=FALSE` on MySQL).
 fn mysql_script(binary: &str, prefix: &str, dump_all: bool, restore_users: bool) -> String {
-    let mut preflight = format!(
+    // v4.7.9: MariaDB images also read the MYSQL_ variables, and some service images (for
+    // example linuxserver.io) set only those.
+    let variables: String = if prefix == "MYSQL" {
+        String::new()
+    } else {
+        ["USER", "PASSWORD", "DATABASE", "ROOT_PASSWORD"]
+            .iter()
+            .map(|name| format!(": \"${{{prefix}_{name}:=${{MYSQL_{name}:-}}}}\"\n"))
+            .collect()
+    };
+    let mut preflight = variables;
+    preflight += &format!(
         "if is_tar; then\n  extract_tar\n  use_single_tar_member || fail 'A tar backup must contain exactly one SQL dump. Nothing was changed.'\nfi\nis_text || fail 'Unsupported backup format. Use an SQL dump. Nothing was changed.'\nif stream | LC_ALL=C grep -Eq {} || stream | LC_ALL=C grep -Eiq {}; then\n  fail 'Blocked restore: the backup contains a {binary} client command (system, tee, pager, edit or source). If you trust this dump, restore it from the database container terminal. Nothing was changed.'\nfi\n",
         quote(MYSQL_CLIENT_COMMAND_PATTERN),
         quote(MYSQL_NAMED_CLIENT_COMMAND_PATTERN)
@@ -227,7 +238,13 @@ fn mysql_script(binary: &str, prefix: &str, dump_all: bool, restore_users: bool)
             "{preflight}{client_safety}if [ \"$(stream | grep -c '^USE `')\" -gt 1 ]; then\n  fail 'This backup contains more than one database. Select \"Backup contains all databases\" to restore it. Nothing was changed.'\nfi\nstream | {binary} $client_safety -u ${prefix}_USER -p${prefix}_PASSWORD ${prefix}_DATABASE"
         );
     }
-    let root = format!("{binary} -u root -p${{{prefix}_ROOT_PASSWORD}}");
+    // v4.7.9: linuxserver.io images keep root@localhost without a password next to root@% with
+    // the root password, so root without a password is used when only that login works.
+    let root_login = r#"-u root ${root_password:+"-p$root_password"}"#;
+    let root = format!("{binary} {root_login}");
+    let select_root_login = format!(
+        "root_password=${{{prefix}_ROOT_PASSWORD:-}}\nif ! {root} -N -e 'SELECT 1' >/dev/null 2>&1 && {binary} -u root -N -e 'SELECT 1' >/dev/null 2>&1; then\n  root_password=\nfi\n"
+    );
     let database = format!("${{{prefix}_DATABASE:-default}}");
     let source = if restore_users {
         "stream".to_owned()
@@ -239,7 +256,7 @@ fn mysql_script(binary: &str, prefix: &str, dump_all: bool, restore_users: bool)
         )
     };
     format!(
-        "{preflight}{client_safety}for pid in $({root} -N -e \"SELECT id FROM information_schema.processlist WHERE user != 'root';\"); do {root} -e \"KILL $pid\" 2>/dev/null || true; done\n{root} -N -e \"SELECT CONCAT('DROP DATABASE IF EXISTS \\`',schema_name,'\\`;') FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys');\" | {root} || exit 1\n{root} -e \"CREATE DATABASE IF NOT EXISTS \\`{database}\\`;\" || exit 1\n{source} | {binary} $client_safety -u root -p${{{prefix}_ROOT_PASSWORD}} {database}"
+        "{preflight}{client_safety}{select_root_login}for pid in $({root} -N -e \"SELECT id FROM information_schema.processlist WHERE user != 'root';\"); do {root} -e \"KILL $pid\" 2>/dev/null || true; done\n{root} -N -e \"SELECT CONCAT('DROP DATABASE IF EXISTS \\`',schema_name,'\\`;') FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys');\" | {root} || exit 1\n{root} -e \"CREATE DATABASE IF NOT EXISTS \\`{database}\\`;\" || exit 1\n{source} | {binary} $client_safety {root_login} {database}"
     )
 }
 
@@ -285,7 +302,13 @@ pub fn build_restore_command(
             } else {
                 postgres_single(s.replace_existing, s.keep_owners)
             };
-            format!("pg_user={PG_USER_EXPRESSION}{POSTGRES_PRELUDE}{body}")
+            // v4.7.9 `postgresqlPrelude($resource)`: Supabase images over 127.0.0.1
+            // (`PostgresUser::clientHost($resource->image)`).
+            let host_export =
+                coolify_db::databases::postgres_client_host(d.str("image").unwrap_or_default())
+                    .map(|host| format!("export PGHOST={}\n", quote(host)))
+                    .unwrap_or_default();
+            format!("{host_export}pg_user={PG_USER_EXPRESSION}{POSTGRES_PRELUDE}{body}")
         }
         Kind::Mysql => mysql_script("mysql", "MYSQL", s.dump_all, s.restore_mysql_users),
         Kind::Mariadb => mysql_script("mariadb", "MARIADB", s.dump_all, s.restore_mysql_users),
@@ -1282,8 +1305,19 @@ mod tests {
         let all = mysql_script("mysql", "MYSQL", true, false);
         assert!(all.contains("fi\ncommand -v awk >/dev/null 2>&1 || fail 'awk is required to skip the system databases of the backup. Nothing was changed.'\nclient_safety=\n"));
         assert!(all.ends_with(
-            "|| echo 'Coolify could not filter the system databases of the backup;'; } | mysql $client_safety -u root -p${MYSQL_ROOT_PASSWORD} ${MYSQL_DATABASE:-default}"
+            r#"|| echo 'Coolify could not filter the system databases of the backup;'; } | mysql $client_safety -u root ${root_password:+"-p$root_password"} ${MYSQL_DATABASE:-default}"#
         ));
+        // v4.7.9: root without a password when only that login works (linuxserver.io images).
+        assert!(all.contains(
+            "fi\nroot_password=${MYSQL_ROOT_PASSWORD:-}\nif ! mysql -u root ${root_password:+\"-p$root_password\"} -N -e 'SELECT 1' >/dev/null 2>&1 && mysql -u root -N -e 'SELECT 1' >/dev/null 2>&1; then\n  root_password=\nfi\nfor pid in $(mysql -u root ${root_password:+\"-p$root_password\"} -N -e"
+        ));
+        assert!(!all.starts_with(": "));
+        // MariaDB falls back to the MYSQL_ variables.
+        let mariadb = mysql_script("mariadb", "MARIADB", true, true);
+        assert!(mariadb.starts_with(
+            ": \"${MARIADB_USER:=${MYSQL_USER:-}}\"\n: \"${MARIADB_PASSWORD:=${MYSQL_PASSWORD:-}}\"\n: \"${MARIADB_DATABASE:=${MYSQL_DATABASE:-}}\"\n: \"${MARIADB_ROOT_PASSWORD:=${MYSQL_ROOT_PASSWORD:-}}\"\nif is_tar; then\n"
+        ));
+        assert!(mariadb.contains("root_password=${MARIADB_ROOT_PASSWORD:-}\n"));
         // The patterns as grep -E sees them.
         let matches = |pattern: &str, flags: &str, text: &str| {
             std::process::Command::new("grep")

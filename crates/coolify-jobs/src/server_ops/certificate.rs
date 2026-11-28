@@ -396,17 +396,22 @@ fn rand_core_rng() -> p521::elliptic_curve::rand_core::OsRng {
     p521::elliptic_curve::rand_core::OsRng
 }
 
-/// `SslHelper::caCertificateFileCommands`.
+/// `SslHelper::caCertificateFileCommands` (v4.7.9): the file is rewritten in place: containers
+/// bind-mount it, and a deleted or replaced file leaves them with the old inode, which they cannot
+/// read. Only a directory that Docker created at this path for a missing mount source is removed.
 pub fn ca_certificate_file_commands(certificate: &str) -> Vec<String> {
-    let dir = format!("{BASE_CONFIG_DIR}/ssl/");
+    let dir = format!("{BASE_CONFIG_DIR}/ssl");
+    let file = format!("{dir}/coolify-ca.crt");
     let encoded = base64::engine::general_purpose::STANDARD.encode(certificate);
     vec![
         format!("mkdir -p {dir}"),
-        format!("chown -R 9999:root {dir}"),
-        format!("chmod -R 700 {dir}"),
-        format!("rm -rf {dir}/coolify-ca.crt"),
-        format!("echo '{encoded}' | base64 -d | tee {dir}/coolify-ca.crt > /dev/null"),
-        format!("chmod 644 {dir}/coolify-ca.crt"),
+        format!("chown 9999:root {dir}"),
+        format!("chmod 700 {dir}"),
+        format!(
+            "find {dir} -mindepth 1 -maxdepth 1 -name coolify-ca.crt -type d -exec rm -rf {{}} +"
+        ),
+        format!("echo '{encoded}' | base64 -d | tee {file} > /dev/null"),
+        format!("chmod 644 {file}"),
     ]
 }
 

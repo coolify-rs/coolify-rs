@@ -157,7 +157,19 @@ pub fn pick_least_busy<R: rand::Rng + ?Sized>(
 /// application, so a build server must build it. Docker image applications build nothing, and
 /// Compose applications do not use build servers.
 pub fn must_build_on_build_server(a: &ApplicationRow, server: &ServerInfo) -> bool {
-    !server.can_build() && !matches!(a.str("build_pack"), Some("dockerimage" | "dockercompose"))
+    !server.can_build() && supports_build_server(a)
+}
+
+/// `Application::supportsBuildServer()` (v4.7.9): Docker image applications build nothing, and
+/// Compose applications do not support build servers.
+pub fn supports_build_server(a: &ApplicationRow) -> bool {
+    !matches!(a.str("build_pack"), Some("dockerimage" | "dockercompose"))
+}
+
+/// `Application::isBuildServerEnabled()` (v4.7.9, 66f78fa62): the build server setting stays saved
+/// when the build pack changes, so it only counts for build packs that support it.
+pub fn is_build_server_enabled(a: &ApplicationRow) -> bool {
+    supports_build_server(a) && a.setting_bool("is_build_server_enabled")
 }
 
 /// `scan_gate_result` of a new deployment: `['repo_digest' => $scan_gate_pinned_image]` when
@@ -192,6 +204,97 @@ pub fn validate_git_ref(commit: &str, context: &str) -> Result<String, String> {
 
 impl Jobs {
     /// `queue_application_deployment($application, $deployment_uuid, ...)`.
+    /// `ProcessGithubPullRequestWebhook::recordSkippedDeployment()` (v4.7.9, 17590a84f): the
+    /// webhook already answered "queued", so a skip leaves a deployment row with the reason. The
+    /// reason is the message of the row, so the deployment list and the API show it without the
+    /// logs; the reason and the details are its log lines.
+    pub async fn record_skipped_deployment(
+        &self,
+        a: &ApplicationRow,
+        pull_request_id: i64,
+        commit: &str,
+        git_type: &str,
+        reason: &str,
+        details: &[String],
+    ) -> Result<(), String> {
+        let db = &self.0.db;
+        let server = match a.server_id() {
+            Some(id) => servers::find_by_id(db, id)
+                .await
+                .map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let deployment_uuid = coolify_domain::new_public_id();
+        let uuid_of = |v: &serde_json::Map<String, Value>| {
+            v.get("uuid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let new = NewDeployment {
+            application_id: a.id,
+            application_name: a.str("name").unwrap_or_default().to_owned(),
+            server_id: server.as_ref().map_or(0, |s| s.id),
+            server_name: server
+                .as_ref()
+                .and_then(|s| s.record.get("name").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_owned(),
+            destination_id: a.int("destination_id").unwrap_or_default(),
+            deployment_uuid: deployment_uuid.clone(),
+            // `Url::fromString($application->link()."/deployment/{$uuid}")->getPath()`.
+            deployment_url: format!(
+                "/project/{}/environment/{}/application/{}/deployment/{deployment_uuid}",
+                uuid_of(&a.project),
+                uuid_of(&a.environment),
+                a.uuid
+            ),
+            pull_request_id,
+            force_rebuild: false,
+            commit: commit.to_owned(),
+            status: "skipped".into(),
+            is_webhook: true,
+            is_api: false,
+            restart_only: false,
+            rollback: false,
+            only_this_server: false,
+            git_type: Some(git_type.to_owned()),
+            commit_message: Some(reason.to_owned()),
+            docker_registry_image_tag: None,
+            build_server_id: None,
+            parent_deployment_uuid: None,
+            is_mcp: false,
+            scan_gate_bypassed_by: None,
+            scan_gate_result: None,
+        };
+        let now = Utc::now().naive_utc();
+        let id = apps::insert_deployment(db, &new, now)
+            .await
+            .map_err(|e| e.to_string())?;
+        apps::update_deployment(
+            db,
+            id,
+            &[("finished_at", servers::ColumnValue::Time(now))],
+            now,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let entries: Vec<apps::LogEntry> = std::iter::once(reason.to_owned())
+            .chain(details.iter().cloned())
+            .map(|line| apps::LogEntry {
+                command: None,
+                output: line,
+                kind: "stdout",
+                timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+                hidden: false,
+                batch: 1,
+            })
+            .collect();
+        apps::append_log(db, id, &entries, now)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn queue_application_deployment(
         &self,
         a: &ApplicationRow,
@@ -440,7 +543,7 @@ impl Jobs {
         if pulls_image {
             return Vec::new();
         }
-        if !must_build_on_build_server(a, server) && !a.setting_bool("is_build_server_enabled") {
+        if !must_build_on_build_server(a, server) && !is_build_server_enabled(a) {
             return Vec::new();
         }
         apps::build_server_ids(db, a.team_id, server.id)

@@ -42,6 +42,10 @@ pub(crate) async fn notify_missed_occurrence(
     notification: Notification,
 ) {
     let db = &jobs.0.db;
+    // v4.7.9: a notification without enabled channels does not count toward the hour.
+    if !notifications::has_channels(db, jobs.0.encrypter.as_ref(), team_id, &notification).await {
+        return;
+    }
     let before =
         Utc::now() - chrono::Duration::minutes(MISSED_OCCURRENCE_NOTIFICATION_INTERVAL_MINUTES);
     match notifications::claim_throttle(

@@ -27,9 +27,15 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route_layer(from_fn_with_state(state, crate::session::ui_guard))
 }
 
+/// `TagPolicy::create`, `update` and `delete` (4.7.7): tags are team-wide, so they need team-wide
+/// write (`AccessResolver::allowsTeamWide($user, AccessLevel::Write, $teamId)`), not an admin.
+pub(crate) fn tag_writes(ctx: &AuthCtx) -> bool {
+    ctx.allows_team_wide(coolify_domain::AccessLevel::Write)
+}
+
 async fn index(State(state): State<AppState>, Extension(ctx): Extension<AuthCtx>) -> ApiResult {
     let tags = tag_pages::tags_with_counts(&state.db, ctx.team_id).await?;
-    Ok(ok(json!({"tags": tags, "can_create": ctx.is_team_admin()})).into_response())
+    Ok(ok(json!({"tags": tags, "can_create": tag_writes(&ctx)})).into_response())
 }
 
 /// `createTag` in `Concerns\CreatesTags`.
@@ -39,7 +45,7 @@ async fn create(
     meta: Meta,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    if !ctx.is_team_admin() {
+    if !tag_writes(&ctx) {
         return Ok(unauthorized());
     }
     let field = |m: &str| {
@@ -134,7 +140,7 @@ async fn show(
         "applications": applications,
         "services": services,
         "deployments": deployments,
-        "can_delete": ctx.is_team_admin(),
+        "can_delete": tag_writes(&ctx),
     }))
     .into_response())
 }
@@ -149,7 +155,7 @@ async fn destroy(
     let Some(tag) = find(&state, &ctx, &name).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Tag not found."));
     };
-    if !ctx.is_team_admin() {
+    if !tag_writes(&ctx) {
         return Ok(unauthorized());
     }
     sv::delete_tag(&state.db, id_of(&tag)).await?;

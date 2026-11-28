@@ -895,9 +895,71 @@ impl Jobs {
                     .await;
             }
         }
+        // v4.7.9 (5c987814e): the own folder of the preview (`deploymentWorkdir()`), the Compose
+        // file that older versions wrote to the folder of the application, and the `-pr-<id>`
+        // copies of the file mounts.
+        if pull_request_id != 0 {
+            let cmds = self
+                .preview_folder_cleanup_commands(a, pull_request_id)
+                .await;
+            let refs: Vec<&str> = cmds.iter().map(String::as_str).collect();
+            let _ = self
+                .remote()
+                .run_quiet(t, &refs, RunOptions::op("preview.delete"))
+                .await;
+        }
         if let Err(e) = ops::force_delete_preview(db, preview_id, a.id, &compose_volumes).await {
             tracing::warn!(error = %e, preview = preview_id, "preview could not be deleted");
         }
+    }
+
+    /// The folder cleanup of `DeleteResourceJob::deleteApplicationPreview()` (v4.7.9).
+    async fn preview_folder_cleanup_commands(
+        &self,
+        a: &ApplicationRow,
+        pull_request_id: i64,
+    ) -> Vec<String> {
+        use crate::compose_parser::php::escapeshellarg;
+        use crate::compose_parser::volumes::add_preview_deployment_suffix;
+        let workdir = format!("/data/coolify/applications/{}", a.uuid);
+        let legacy_compose_file = format!(
+            "{workdir}/{}.yaml",
+            add_preview_deployment_suffix("docker-compose", pull_request_id)
+        );
+        let mut cmds = vec![
+            format!(
+                "rm -rf {}",
+                escapeshellarg(&add_preview_deployment_suffix(&workdir, pull_request_id))
+            ),
+            format!("rm -f {}", escapeshellarg(&legacy_compose_file)),
+        ];
+        let rows = coolify_db::storages::list(
+            &self.0.db,
+            coolify_db::storages::StorageKind::File,
+            apps::MORPH,
+            a.id,
+        )
+        .await
+        .unwrap_or_default();
+        if let Some(enc) = self.0.encrypter.as_ref() {
+            for row in &rows {
+                let Ok(storage) = crate::storages::FileStorage::from_record(row, enc) else {
+                    continue;
+                };
+                if storage.is_host_file {
+                    continue;
+                }
+                let storage = storage.for_pull_request(pull_request_id);
+                if storage.preview_pull_request_id == 0 {
+                    continue;
+                }
+                let path = storage.resolved_path(&workdir);
+                if path.starts_with(&format!("{workdir}/")) {
+                    cmds.push(format!("rm -rf {}", escapeshellarg(&path)));
+                }
+            }
+        }
+        cmds
     }
 
     /// `removeComposePreviewNetwork()`.

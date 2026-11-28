@@ -177,8 +177,9 @@ fn scan_commands_with(
         str::to_owned,
     );
     Ok(vec![
-        format!("rm -rf /tmp/{uuid}"),
-        format!("mkdir -p /tmp/{uuid}"),
+        // v4.7.7: no `-p` and no `rm -rf` first: mkdir fails when the folder exists, so another
+        // user of the server cannot plant the folder or a symbolic link at the path before the clone.
+        format!("mkdir /tmp/{uuid}"),
         format!("cd /tmp/{uuid}"),
         format!("sh -c {}", quote(&checkout)),
         format!("cd {checkout_dir}"),
@@ -349,11 +350,11 @@ impl Jobs {
                 let scheme = html.split_once("://").map_or("https", |(s, _)| s);
                 let rest = html.split_once("://").map_or(html, |(_, r)| r);
                 let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
-                let option = format!(
-                    "-c {}",
-                    quote(&format!(
-                        "url.{scheme}://x-access-token:{encoded}@{host}/.insteadOf={scheme}://{host}/"
-                    ))
+                let option = crate::git_http::git_token_url_rewrite_options(
+                    &format!("{scheme}://x-access-token:{encoded}@{host}/"),
+                    &format!("{scheme}://{host}/"),
+                    host,
+                    source.get("custom_user").and_then(Value::as_str),
                 );
                 let url = format!("{scheme}://x-access-token:{encoded}@{host}/{repository}");
                 format!(
@@ -374,11 +375,11 @@ impl Jobs {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let (scheme, host, prefix) = crate::git_http::oauth_url_parts(html);
-                let option = format!(
-                    "-c {}",
-                    quote(&format!(
-                        "url.{scheme}://oauth2:{encoded}@{host}{prefix}/.insteadOf={scheme}://{host}{prefix}/"
-                    ))
+                let option = crate::git_http::git_token_url_rewrite_options(
+                    &format!("{scheme}://oauth2:{encoded}@{host}{prefix}/"),
+                    &format!("{scheme}://{host}{prefix}/"),
+                    crate::git_http::host_without_port(&host),
+                    source.get("custom_user").and_then(Value::as_str),
                 );
                 let url = format!("{scheme}://oauth2:{encoded}@{host}{prefix}/{repository}.git");
                 format!(
@@ -617,11 +618,13 @@ mod tests {
     fn commands() {
         assert!(scan_commands("u", "https://github.com/a/b", "main", "/../x").is_err());
         let c = scan_commands("u", "https://github.com/a/b", "main", "/static").unwrap_or_default();
+        // v4.7.7 `scanCommands()`: `mkdir /tmp/<uuid>` without `rm -rf` first.
+        assert_eq!(c[0], "mkdir /tmp/u");
         assert_eq!(
-            c[3],
+            c[2],
             "sh -c 'exec >&2 && export GIT_LFS_SKIP_SMUDGE=1 && git clone --quiet --depth=1 --no-checkout -b '\\''main'\\'' -- '\\''https://github.com/a/b'\\'' '\\''/tmp/u/checkout'\\'''"
         );
-        assert!(c[5].contains("'\\''HEAD:static'\\''"));
+        assert!(c[4].contains("'\\''HEAD:static'\\''"));
         assert_eq!(urlencode("feat/a b"), "feat%2Fa+b");
     }
 

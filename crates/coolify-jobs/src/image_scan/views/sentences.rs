@@ -248,7 +248,7 @@ fn built_by_coolify(scan: Option<ScanRef<'_>>) -> bool {
 
 /// `SecuritySentences::noFixState()`: what a no_fix image row says about a fix.
 fn no_fix_state(scan: Option<ScanRef<'_>>, security: &ResourceSecurity) -> String {
-    let none = "No fixed version exists yet, and Coolify checks every day.".to_owned();
+    let none = "No fixed version exists yet.".to_owned();
     let Some((scan, _)) = scan else {
         return none;
     };
@@ -259,20 +259,15 @@ fn no_fix_state(scan: Option<ScanRef<'_>>, security: &ResourceSecurity) -> Strin
     }
     let many = security.problem_count > 1;
     if with_fix < findings.len() {
-        return "Some of them have a fix that the image does not include yet. Coolify checks every day.".to_owned();
+        return "The image does not include some of the fixes yet.".to_owned();
     }
     match newest_image_without(scan, &findings) {
         Some(newest) => format!(
-            "{} not in the newest {newest} image yet. Coolify checks every day.",
+            "{} not in the newest {newest} image yet.",
             if many { "The fixes are" } else { "The fix is" }
         ),
-        None if many => {
-            "A fix exists for each, but the image does not include them yet. Coolify checks every day.".to_owned()
-        }
-        None => {
-            "A fix exists, but the image does not include it yet. Coolify checks every day."
-                .to_owned()
-        }
+        None if many => "The image does not include the fixes yet.".to_owned(),
+        None => "The image does not include the fix yet.".to_owned(),
     }
 }
 
@@ -352,12 +347,10 @@ pub fn no_fix_advice(security: &ResourceSecurity, resource_noun: &str) -> Option
         return None;
     }
     Some(if security.problem_count > 1 {
-        format!(
-            "Until then, limit who can reach {resource_noun}, or ignore the problems if the affected parts are not used."
-        )
+        format!("Until then, limit access to {resource_noun}, or ignore problems in unused parts.")
     } else {
         format!(
-            "Until then, limit who can reach {resource_noun}, or ignore the problem if the affected part is not used."
+            "Until then, limit access to {resource_noun}, or ignore the problem if the part is not used."
         )
     })
 }
@@ -1088,7 +1081,7 @@ mod tests {
         );
         assert_eq!(
             image_sentence(&security, "mysql:8.0", None, now()),
-            "mysql:8.0 has a security problem that attackers are likely to use. No fixed version exists yet, and Coolify checks every day."
+            "mysql:8.0 has a security problem that attackers are likely to use. No fixed version exists yet."
         );
         assert_eq!(
             no_fix_action(&security),
@@ -1097,7 +1090,7 @@ mod tests {
         assert_eq!(
             no_fix_advice(&security, "this database").as_deref(),
             Some(
-                "Until then, limit who can reach this database, or ignore the problem if the affected part is not used."
+                "Until then, limit access to this database, or ignore the problem if the part is not used."
             )
         );
 

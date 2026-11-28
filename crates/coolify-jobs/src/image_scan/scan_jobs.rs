@@ -208,7 +208,7 @@ impl ScanResourceImages {
     /// results per application and database.
     async fn scan_targets(
         &self,
-        db: &Db,
+        jobs: &Jobs,
         resource: &ScanOwner,
     ) -> Result<Vec<(ScanOwner, String)>, String> {
         let targets: Vec<(ScanOwner, String)> = if !self.image_refs.is_empty() {
@@ -217,13 +217,13 @@ impl ScanResourceImages {
                 .map(|image_ref| (resource.clone(), image_ref.clone()))
                 .collect()
         } else if resource.is_application() {
-            image_refs_for(db, resource)
+            image_refs_for(jobs, resource)
                 .await?
                 .into_iter()
                 .map(|image_ref| (resource.clone(), image_ref))
                 .collect()
         } else {
-            resource_scans::scan_targets(db, resource).await?
+            resource_scans::scan_targets(jobs, resource).await?
         };
         Ok(unique_targets(targets))
     }
@@ -244,7 +244,7 @@ impl ScanResourceImages {
         let mut done = done_targets(job_uuid);
         let mut missing = false;
         let last_attempt = attempt >= MAX_ATTEMPTS;
-        for (owner, image_ref) in self.scan_targets(db, &resource).await? {
+        for (owner, image_ref) in self.scan_targets(jobs, &resource).await? {
             let key = target_key(&owner, &image_ref);
             if done.contains(&key) {
                 continue;
@@ -333,14 +333,14 @@ async fn derived_image_count(db: &Db, resource: &ScanOwner) -> usize {
 /// `ScanResourceImagesJob::imageRefsFor($resource)`: the images a resource runs. Applications:
 /// the images of their latest completed scans. Services: the images of their applications and
 /// databases. Standalone databases: their image.
-pub async fn image_refs_for(db: &Db, resource: &ScanOwner) -> Result<Vec<String>, String> {
+pub async fn image_refs_for(jobs: &Jobs, resource: &ScanOwner) -> Result<Vec<String>, String> {
     if resource.is_application() {
-        let refs = job_queries::completed_image_refs(db, resource.morph, resource.id)
+        let refs = job_queries::completed_image_refs(&jobs.0.db, resource.morph, resource.id)
             .await
             .map_err(err)?;
         return Ok(derived_image_refs(refs));
     }
-    Ok(resource_scans::scan_targets(db, resource)
+    Ok(resource_scans::scan_targets(jobs, resource)
         .await?
         .into_iter()
         .map(|(_, image_ref)| image_ref)
@@ -419,11 +419,7 @@ async fn marked_owners(
             vec![resource.clone()]
         });
     }
-    Ok(resource_scans::scan_targets(db, resource)
-        .await?
-        .into_iter()
-        .map(|(owner, _)| owner)
-        .collect())
+    resource_scans::scan_target_owners(db, resource).await
 }
 
 /// `Carbon::toIso8601String()` of now.

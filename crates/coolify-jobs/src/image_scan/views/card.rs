@@ -307,7 +307,7 @@ pub async fn images(
         });
     }
 
-    let compose_services = resource_scans::compose_service_names(resource);
+    let compose_services = resource_scans::compose_service_names(jobs, resource).await?;
     let mut entries: Vec<RowEntry<'_>> = Vec::new();
     for owned in scans {
         if is_service && !is_status_owner(&owned.owner) {
@@ -352,14 +352,15 @@ pub async fn images(
                 key: format!("owner-{}", owner.uuid),
                 scan: None,
                 owner: (*owner).clone(),
-                reference: owner.string("image").trim().to_owned(),
+                // v4.7.9: the image with the Coolify variable of the service resolved.
+                reference: resource_scans::configured_image(jobs, owner).await?,
                 name: Some(owner_name(owner)),
                 security: not_checked.clone(),
             });
         }
     }
     let scan_rows: Vec<ImageScanRow> = scans.iter().map(|s| s.scan.clone()).collect();
-    for image in resource_scans::unchecked_compose_refs(db, resource, &scan_rows, None).await? {
+    for image in resource_scans::unchecked_compose_refs(jobs, resource, &scan_rows, None).await? {
         let digest = md5::Md5::digest(image.name.as_deref().unwrap_or(&image.image_ref).as_bytes());
         entries.push(RowEntry {
             key: format!("compose-{}", hex(&digest)),
@@ -935,9 +936,10 @@ fn eol_line(security: &ResourceSecurity) -> Vec<String> {
     if said {
         return Vec::new();
     }
+    // v4.7.9: `trim(ucfirst($name).' '.$version).' no longer gets security fixes.'`.
     vec![format!(
-        "{}, which no longer gets security fixes.",
-        format!("This image uses {} {}", ucfirst(&eol.name), eol.version).trim()
+        "{} no longer gets security fixes.",
+        format!("{} {}", ucfirst(&eol.name), eol.version).trim()
     )]
 }
 

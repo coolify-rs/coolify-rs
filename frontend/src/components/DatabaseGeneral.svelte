@@ -428,6 +428,7 @@
           label="Initial database arguments"
           id="postgresInitdbArgs"
           placeholder="Leave empty to use the image default."
+          helper="Used only on the first start, when PostgreSQL creates the data directory. To apply a change later, delete the data volume or edit the files in the database."
           disabled={!canUpdate}
           bind:value={form.creds.postgres_initdb_args}
           error={err('postgres_initdb_args')}
@@ -436,6 +437,7 @@
           label="Host authentication method"
           id="postgresHostAuthMethod"
           placeholder="Leave empty to use the image default."
+          helper="Used only on the first start, when PostgreSQL creates the data directory. To apply a change later, delete the data volume or edit the files in the database."
           disabled={!canUpdate}
           bind:value={form.creds.postgres_host_auth_method}
           error={err('postgres_host_auth_method')}

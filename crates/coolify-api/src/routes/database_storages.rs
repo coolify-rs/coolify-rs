@@ -54,8 +54,9 @@ async fn find(state: &AppState, ctx: &AuthCtx, uuid: &str) -> Result<DatabaseRow
         .ok_or(NOT_FOUND)
 }
 
-/// A file volume's `toArray()`: `is_binary`, `is_too_large`, `content` for sensitive tokens.
-fn present_file(state: &AppState, ctx: &AuthCtx, row: &Record) -> Value {
+/// A file volume's `toArray()`: `is_binary`, `is_too_large`, `content` for sensitive tokens
+/// (`secrets`: `canReadResourceSecretsFromApi($storage->resource)`, 4.7.7).
+fn present_file(state: &AppState, secrets: bool, row: &Record) -> Value {
     let mut r = LOCAL_FILE_VOLUME.present(row.clone());
     let plain = parts::str_of(row, "content").and_then(|c| {
         state
@@ -63,7 +64,7 @@ fn present_file(state: &AppState, ctx: &AuthCtx, row: &Record) -> Value {
             .as_ref()
             .and_then(|e| e.decrypt_string(c).ok())
     });
-    if ctx.can_read_sensitive {
+    if secrets {
         r.insert(
             "content".into(),
             plain.clone().map_or(Value::Null, Value::String),
@@ -104,11 +105,12 @@ pub async fn list(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
+    let secrets = ctx.can_read_db_secrets(&d);
     let persistent = parts::persistent_storages(&state.db, d.kind.morph(), d.id).await?;
     let files = parts::file_storages(&state.db, d.kind.morph(), d.id).await?;
     Ok(ok(json!({
         "persistent_storages": persistent.iter().map(present_persistent).collect::<Vec<_>>(),
-        "file_storages": files.iter().map(|f| present_file(&state, &ctx, f)).collect::<Vec<_>>(),
+        "file_storages": files.iter().map(|f| present_file(&state, secrets, f)).collect::<Vec<_>>(),
     }))
     .into_response())
 }
@@ -136,6 +138,7 @@ pub async fn create(
 ) -> ApiResult {
     let input = validated_json(&headers, &uri, &body)?;
     let d = find(&state, &ctx, &uuid).await?;
+    let secrets = ctx.can_read_db_secrets(&d);
     if !ctx.can_db(AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
     }
@@ -351,7 +354,7 @@ pub async fn create(
         jobs.spawn_file_storage_save(row.clone(), d.clone());
     }
     tracing::info!(target: "audit", event = "api.database.storage_created", team_id = ctx.team_id, database_uuid = %d.uuid, storage_type = "file", mount_path = %new.mount_path, "database storage created");
-    let Value::Object(mut full) = present_file(&state, &ctx, &row) else {
+    let Value::Object(mut full) = present_file(&state, secrets, &row) else {
         return Err(ApiError::Internal);
     };
     // Only what `LocalFileVolume::create([...])` assigned is on the model.
@@ -393,6 +396,7 @@ pub async fn update(
 ) -> ApiResult {
     let input = validated_json(&headers, &uri, &body)?;
     let d = find(&state, &ctx, &uuid).await?;
+    let secrets = ctx.can_read_db_secrets(&d);
     if !ctx.can_db(AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
     }
@@ -559,7 +563,7 @@ pub async fn update(
     Ok(if persistent {
         ok(present_persistent(&fresh)).into_response()
     } else {
-        ok(present_file(&state, &ctx, &fresh)).into_response()
+        ok(present_file(&state, secrets, &fresh)).into_response()
     })
 }
 

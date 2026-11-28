@@ -278,6 +278,10 @@ pub struct Execution {
     pub server_id: Option<i64>,
     pub status: String,
     pub trigger_workflow_job_id: Option<i64>,
+    /// `workflow_job_id`: the job the runner took (v4.7.9 `CleanupGithubRunnerJob::jobMayStillRun()`).
+    pub workflow_job_id: Option<i64>,
+    /// `repository_full_name`.
+    pub repository_full_name: Option<String>,
     pub runner_id: Option<i64>,
     pub labels: Vec<String>,
     pub is_pull_request: bool,
@@ -310,6 +314,11 @@ fn execution_of(v: &Value) -> Execution {
             .unwrap_or_default()
             .to_owned(),
         trigger_workflow_job_id: int("trigger_workflow_job_id"),
+        workflow_job_id: int("workflow_job_id"),
+        repository_full_name: v
+            .get("repository_full_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         runner_id: int("runner_id"),
         labels: strings(v.get("labels")),
         is_pull_request: v
@@ -567,15 +576,19 @@ pub async fn queued_by_app(db: &Db) -> DbResult<Vec<(i64, Vec<(i64, NaiveDateTim
     Ok(out)
 }
 
-/// `->max('capacity_wait_timeout') ?? 0`.
+/// `ReconcileGithubRunnersJob::DEFAULT_CAPACITY_WAIT_TIMEOUT_MINUTES` (v4.7.9).
+pub const DEFAULT_CAPACITY_WAIT_TIMEOUT_MINUTES: i64 = 60;
+
+/// v4.7.9 `->max('capacity_wait_timeout') ?? self::DEFAULT_CAPACITY_WAIT_TIMEOUT_MINUTES`.
+/// Disabled configurations count too: disabling pauses admission, it does not drop the queue.
 pub async fn max_capacity_wait(db: &Db, app_id: i64) -> DbResult<i64> {
     let v: Option<i64> = sqlx::query_scalar(
-        "SELECT max(capacity_wait_timeout)::bigint FROM github_runner_configs WHERE github_app_id = $1 AND is_enabled = true",
+        "SELECT max(capacity_wait_timeout)::bigint FROM github_runner_configs WHERE github_app_id = $1",
     )
     .bind(app_id)
     .fetch_one(db.pool())
     .await?;
-    Ok(v.unwrap_or(0))
+    Ok(v.unwrap_or(DEFAULT_CAPACITY_WAIT_TIMEOUT_MINUTES))
 }
 
 pub async fn occupying_on_server(db: &Db, server_id: i64) -> DbResult<Vec<Execution>> {

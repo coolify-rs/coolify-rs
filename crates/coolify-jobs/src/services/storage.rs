@@ -558,7 +558,9 @@ pub async fn save_storage_on_server(
             }
             None => commands.push(format!("touch {escaped}")),
         }
-        commands.push(format!("chmod +x {escaped}"));
+        // `chmod a+rx` (v4.7.9, 7c0134edf): `+x` follows the server umask, so a strict umask
+        // leaves the file unreadable for a non-root container user.
+        commands.push(format!("chmod a+rx {escaped}"));
         if let Some(chown) = f.chown.as_deref().filter(|c| !c.is_empty()) {
             commands.push(format!("chown -- {} {escaped}", quote(chown)));
         }
@@ -777,8 +779,15 @@ async fn sync_file_volumes(
                 .encode(f.content.as_deref().unwrap_or_default());
             let mkdir = format!("mkdir -p -- \"$(dirname -- {escaped})\"");
             let write = format!("echo '{encoded}' | base64 -d | tee -- {escaped}");
+            // Same mode as `saveStorageOnServer()` (v4.7.9): readable for a non-root container user
+            // with any umask.
+            let chmod = format!("chmod a+rx -- {escaped}");
             jobs.remote()
-                .run(t, &[mkdir.as_str(), write.as_str()], RunOptions::op(op))
+                .run(
+                    t,
+                    &[mkdir.as_str(), write.as_str(), chmod.as_str()],
+                    RunOptions::op(op),
+                )
                 .await
                 .map_err(|e| e.message)?;
         } else if state == "missing" && is_init && (f.is_directory || f.content.is_none()) {

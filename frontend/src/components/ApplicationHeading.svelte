@@ -39,6 +39,12 @@
   // stoppedAfterRestartLimit()
   /** `Heading::imageScanGate()`: the gate of the latest deployment. */
   const imageScanGate = $derived(appState?.image_scan_gate ?? null);
+  /** `Heading::restartPlan()` (v4.7.9): whether the Restart button builds, and why. */
+  const restartPlan = $derived(appState?.restart_plan ?? { builds: false, reasons: [] });
+  const restartReasonText = $derived(
+    restartPlan.reasons.slice(0, 3).join(', ') +
+      (restartPlan.reasons.length > 3 ? ` and ${restartPlan.reasons.length - 3} more` : ''),
+  );
   const restartLimit = $derived.by(() => {
     if (!exited || record.container_present !== true || record.restart_limit_reached !== true) return null;
     return Math.max(Number(record.restart_count ?? 0), Number(record.max_restart_count ?? 0));
@@ -399,7 +405,19 @@
 {#if confirmRestart}
   <ConfirmModal
     title="Confirm Application Restart?"
-    actions={['This application will be restarted without rebuilding.']}
+    warningMessage={restartPlan.builds
+      ? `This restart builds a new image, because a build setting changed: ${restartReasonText}.`
+      : 'This restart does not build. It recreates the container from the current image.'}
+    actions={restartPlan.builds
+      ? [
+          'Build a new image. A restart cannot reuse the current image, because the build output can change.',
+          'Recreate the container with the new image and the current runtime settings.',
+        ]
+      : [
+          'Recreate the container from the current image.',
+          'Apply the current runtime environment variables, ports, mounts, and labels.',
+          'Build only if the image is no longer on the server.',
+        ]}
     confirmWithText={false}
     confirmWithPassword={false}
     step2ButtonText="Confirm"

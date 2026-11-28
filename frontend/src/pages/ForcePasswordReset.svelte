@@ -4,7 +4,7 @@
   import AuthShell from '../components/AuthShell.svelte';
   import FormInput from '../components/FormInput.svelte';
   import Reicon from '../components/Reicon.svelte';
-  import { ApiError } from '../lib/api';
+  import { ApiError, sessionApi } from '../lib/api';
   import { authUi } from '../lib/authApi';
   import { router } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
@@ -36,9 +36,17 @@
       busy = false;
     }
   }
+
+  // 4.7.7: "Not your account?" A magic link can arrive in a browser where someone else is signed in.
+  async function logout(e: SubmitEvent) {
+    e.preventDefault();
+    await sessionApi.logout();
+    session.set(null);
+    router.go('/login', true);
+  }
 </script>
 
-<AuthShell title="Set a new password" description="Your password must be updated before you can continue to the dashboard.">
+<AuthShell title="Set a new password" description="Your password must be updated before you can continue to the dashboard." {footer}>
   <form class="flex flex-col gap-4" onsubmit={submit}>
     <FormInput id="email" type="email" readonly label="Email" value={email} />
     <FormInput id="password" type="password" copyable={false} autocomplete="new-password" label="New password" required bind:value={password} />
@@ -52,3 +60,10 @@
     <button class="button w-full justify-center" type="submit" disabled={busy} {...highlighted}>Reset password</button>
   </form>
 </AuthShell>
+
+{#snippet footer()}
+  <span>Not your account?</span>
+  <form onsubmit={logout}>
+    <button type="submit" class="auth-text-link">Log out</button>
+  </form>
+{/snippet}

@@ -143,6 +143,8 @@ fn check_references(
     stored: Option<&str>,
     value: Option<&str>,
 ) -> Result<(), ApiError> {
+    // 4.7.7 `EnvironmentVariable::saving`: no value with a NUL byte is saved.
+    crate::validation::reject_nul_byte_in_env_value(value)?;
     crate::shared_refs::authorize_added(
         ctx,
         d.raw.get("environment_id").and_then(Value::as_i64),
@@ -192,16 +194,19 @@ async fn present(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let server_id = d.server_id();
-    if ctx.can_read_sensitive && !shown_once {
+    // 4.7.7: `canReadResourceSecretsFromApi($env)`: `viewSensitive` on the database.
+    if ctx.can_read_db_secrets(d) && !shown_once {
         let display = jobvars::display_real_value(
             &state.db,
             enc,
             d,
             server_id,
             plain.as_deref(),
+            // v4.7.9: a single-line value with edge whitespace uses exact escaping.
             row.get("uses_legacy_escaping")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(false)
+                && !coolify_jobs::databases::env::has_single_line_edge_whitespace(plain.as_deref()),
             row.get("is_literal")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),

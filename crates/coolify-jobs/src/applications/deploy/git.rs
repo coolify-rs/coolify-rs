@@ -70,6 +70,31 @@ pub(super) fn deployment_type(a: &ApplicationRow, source: Option<&Source>) -> De
     }
 }
 
+/// `Application::ensureGitSourceExists()` (v4.7.9, 2ffa934f8): stops git commands when the
+/// application points to a Git source row that does not exist (for example after an incomplete
+/// database restore). Without this check, git gets only the repository path and fails with "does
+/// not appear to be a git repository". `deployment_type_is_other`: `deploymentType() === 'other'`.
+pub(crate) fn missing_git_source_error(
+    deployment_type_is_other: bool,
+    source_type: Option<&str>,
+    source_id: Option<i64>,
+) -> Option<String> {
+    let source_type = source_type.filter(|t| !t.trim().is_empty())?;
+    let source_id = source_id?;
+    if !deployment_type_is_other {
+        return None;
+    }
+    let name = match source_type {
+        GITHUB_APP => "GitHub App",
+        GITLAB_APP => "GitLab App",
+        GITEA_APP => "Gitea App",
+        other => other.rsplit('\\').next().unwrap_or(other),
+    };
+    Some(format!(
+        "The Git source of this application ({name} with ID {source_id}) does not exist. Select a Git source on the Source page of the application, then deploy again."
+    ))
+}
+
 /// `parse_url($this->git_repository)` reduced to `scheme://host[:port]/` for an http(s) URL with a
 /// host (`gitHttpsCredentialOrigin()`).
 pub(crate) fn git_https_credential_origin(repository: &str) -> Option<String> {
@@ -581,11 +606,11 @@ pub(super) fn generate_git_import_commands(i: &ImportInput<'_>) -> Result<GitImp
             let html = source.html_url();
             let scheme = html.split_once("://").map_or("https", |(s, _)| s);
             let host = url_host(html).unwrap_or_default();
-            let option = format!(
-                "-c {}",
-                quote(&format!(
-                    "url.{scheme}://x-access-token:{encoded}@{host}/.insteadOf={scheme}://{host}/"
-                ))
+            let option = crate::git_http::git_token_url_rewrite_options(
+                &format!("{scheme}://x-access-token:{encoded}@{host}/"),
+                &format!("{scheme}://{host}/"),
+                &host,
+                source.row.get("custom_user").and_then(Value::as_str),
             );
             clone = clone.replacen("git clone", &format!("git {option} clone"), 1);
             let repo_url = format!(
@@ -690,11 +715,11 @@ fn oauth_import(
         let token = i.oauth_token.ok_or("No access token for the git source.")?;
         let encoded = urlencoding_raw(token);
         let (scheme, host, prefix) = crate::git_http::oauth_url_parts(source.html_url());
-        let option = format!(
-            "-c {}",
-            quote(&format!(
-                "url.{scheme}://oauth2:{encoded}@{host}{prefix}/.insteadOf={scheme}://{host}{prefix}/"
-            ))
+        let option = crate::git_http::git_token_url_rewrite_options(
+            &format!("{scheme}://oauth2:{encoded}@{host}{prefix}/"),
+            &format!("{scheme}://{host}{prefix}/"),
+            crate::git_http::host_without_port(&host),
+            source.row.get("custom_user").and_then(Value::as_str),
         );
         let clone = clone.replacen("git clone", &format!("git {option} clone"), 1);
         let repo_url = format!(
@@ -966,6 +991,23 @@ pub(super) fn dockerfile_instructions(lines: &[String]) -> Vec<(String, usize, u
 mod tests {
     use super::*;
 
+    /// `ensureGitSourceExists()` (v4.7.9).
+    #[test]
+    fn a_missing_git_source_stops_the_git_commands() {
+        assert_eq!(
+            missing_git_source_error(true, Some(GITHUB_APP), Some(7)).as_deref(),
+            Some(
+                "The Git source of this application (GitHub App with ID 7) does not exist. Select a Git source on the Source page of the application, then deploy again."
+            )
+        );
+        assert_eq!(
+            missing_git_source_error(false, Some(GITHUB_APP), Some(7)),
+            None
+        );
+        assert_eq!(missing_git_source_error(true, None, Some(7)), None);
+        assert_eq!(missing_git_source_error(true, Some(GITLAB_APP), None), None);
+    }
+
     /// `gitHttpsCredentialOrigin()` and `gitHttpsCredentialConfigOption()` (v4.6.0).
     #[test]
     fn https_credential_option() {
@@ -1204,6 +1246,15 @@ mod tests {
         );
         assert!(g.commands[0].command.contains(
             "url.http://oauth2:t%2Bk@git.example:8080/sub/.insteadOf=http://git.example:8080/sub/"
+        ));
+        // v4.7.9: SSH submodule URLs of the same host get the token too.
+        assert!(
+            g.commands[0].command.contains(
+                "url.http://oauth2:t%2Bk@git.example:8080/sub/.insteadOf=git@git.example:"
+            )
+        );
+        assert!(g.commands[0].command.contains(
+            "url.http://oauth2:t%2Bk@git.example:8080/sub/.insteadOf=ssh://git@git.example/"
         ));
     }
 

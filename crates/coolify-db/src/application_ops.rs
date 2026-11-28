@@ -34,6 +34,20 @@ pub async fn previews(db: &Db, application_id: i64) -> DbResult<Vec<Record>> {
     rows.iter().map(|t| decode(t)).collect()
 }
 
+/// `$application->previews()->withTrashed()->pluck('pull_request_id')`.
+pub async fn preview_pull_request_ids_with_trashed(
+    db: &Db,
+    application_id: i64,
+) -> DbResult<Vec<i64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT pull_request_id::bigint FROM application_previews WHERE application_id = $1 ORDER BY id",
+    )
+    .bind(application_id)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(ids)
+}
+
 /// `ApplicationPreview::where('application_id', ...)->where('pull_request_id', ...)->first()`.
 pub async fn preview(
     db: &Db,
@@ -474,7 +488,7 @@ fn quoted(columns: &[String]) -> String {
 }
 
 /// A copy of one row: every column but `drop`, with the `set` values. The timestamps are `now`.
-async fn replicate(
+pub(crate) async fn replicate(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
     source_id: i64,

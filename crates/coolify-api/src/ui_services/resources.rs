@@ -291,7 +291,9 @@ async fn submit_application(
         }))
         .into_response());
     }
-    if text(body, "image").is_none() {
+    // v4.7.9 `rulesFor($persistedPart)`: a Compose service with only `build` has no image, so the
+    // image is required only when the saved part has one.
+    if part.str("image").is_some_and(|i| !i.trim().is_empty()) && text(body, "image").is_none() {
         return Err(errors_one("image", "The image field is required.".into()));
     }
     let max_restart = body.get("max_restart_count").and_then(as_int).unwrap_or(0);
@@ -376,7 +378,9 @@ async fn submit_database(
     part: &SubRow,
     body: &Value,
 ) -> ApiResult {
-    if text(body, "image").is_none() {
+    // v4.7.9 `rulesFor($persistedPart)`: a Compose service with only `build` has no image, so the
+    // image is required only when the saved part has one.
+    if part.str("image").is_some_and(|i| !i.trim().is_empty()) && text(body, "image").is_none() {
         return Err(errors_one("image", "The image field is required.".into()));
     }
     let port = body.get("public_port").and_then(as_int);

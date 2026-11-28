@@ -881,6 +881,123 @@ impl Disk {
         }
     }
 
+    /// `$disk->getDriver()->write($path, $contents)` (v4.7.9 `assertWritable()`): writes a small
+    /// file. SFTP adds the status of the server to the error, as `SftpFilesystemAdapter::write()`
+    /// does.
+    pub async fn write(&mut self, jobs: &Jobs, path: &str, contents: &[u8]) -> Result<(), String> {
+        let path = normalize(path).to_owned();
+        let unwritable = |reason: String| {
+            format!("Unable to write file at location: {path}. {reason}")
+                .trim_end()
+                .to_owned()
+        };
+        match self.storage.kind {
+            BackupStorageType::Sftp => {
+                let full = sftp_path(&self.storage.base_path, &path);
+                let session = self.sftp(jobs).await.map_err(unwritable)?;
+                session.write_file(&full, contents).await.map_err(|e| {
+                    unwritable(
+                        e.last_sftp_error()
+                            .unwrap_or_else(|| "not able to write the file".to_owned()),
+                    )
+                })
+            }
+            BackupStorageType::Ftps => self
+                .ftps_upload(&path, contents)
+                .await
+                .map_err(|e| unwritable(e.to_string())),
+            BackupStorageType::Webdav => {
+                let url = self.webdav_url(&path, false).map_err(unwritable)?;
+                let response = self
+                    .http()
+                    .map_err(unwritable)?
+                    .put(url)
+                    .basic_auth(&self.storage.user, Some(&self.storage.password))
+                    .body(contents.to_vec())
+                    .send()
+                    .await
+                    .map_err(|e| unwritable(reqwest_message(&e)))?;
+                Self::expect_success(&response).map_err(unwritable)
+            }
+            BackupStorageType::S3 => Err("S3 storages use the S3 API.".to_owned()),
+        }
+    }
+
+    /// `SftpFilesystemAdapter::createRootDirectory($root)` (v4.7.9): creates the base directory
+    /// with its parents, as rclone does before the first upload.
+    pub async fn create_root_directory(&mut self, jobs: &Jobs, root: &str) -> Result<(), String> {
+        if root.is_empty() {
+            return Ok(());
+        }
+        let session = self.sftp(jobs).await?;
+        if session.is_dir(root).await {
+            return Ok(());
+        }
+        let created = session.mkdir_all(root).await;
+        if created.is_ok() || session.is_dir(root).await {
+            return Ok(());
+        }
+        let error = created
+            .err()
+            .and_then(|e| e.last_sftp_error())
+            .unwrap_or_default();
+        Err(format!("Unable to create a directory at {root}. {error}")
+            .trim_end()
+            .to_owned())
+    }
+
+    /// `FtpsFilesystemAdapter::writeStream()`: an upload with `CURLOPT_FTP_CREATE_MISSING_DIRS`.
+    /// The curl tool reads its config on standard input, so the contents go through a temporary
+    /// file.
+    async fn ftps_upload(&self, path: &str, contents: &[u8]) -> Result<(), FtpsRequestFailed> {
+        let fail = |message: String| FtpsRequestFailed { code: -1, message };
+        let url = ftps_url(&self.storage, path, false).map_err(fail)?;
+        let local = std::env::temp_dir().join(format!(
+            "coolify-ftps-upload-{}",
+            coolify_domain::new_public_id()
+        ));
+        tokio::fs::write(&local, contents)
+            .await
+            .map_err(|e| fail(format!("Failed to write the upload: {e}")))?;
+        let options = [
+            format!(
+                "upload-file = {}",
+                st::curl_config_value(&local.to_string_lossy())
+            ),
+            "ftp-create-dirs".to_owned(),
+        ];
+        let config = ftps_config(&self.storage, &url, &options, true);
+        let result = async {
+            let mut child = curl_command()
+                .spawn()
+                .map_err(|e| fail(format!("Failed to start curl: {e}")))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(config.as_bytes()).await;
+            }
+            let output = tokio::time::timeout(
+                Duration::from_secs(STALL_SECONDS + FTPS_REQUEST_TIMEOUT_SECONDS),
+                child.wait_with_output(),
+            )
+            .await
+            .map_err(|_| FtpsRequestFailed {
+                code: 28,
+                message: "Operation timed out".to_owned(),
+            })?
+            .map_err(|e| fail(format!("Failed to run curl: {e}")))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(FtpsRequestFailed {
+                    code: output.status.code().unwrap_or(-1),
+                    message: curl_error_message(&String::from_utf8_lossy(&output.stderr)),
+                })
+            }
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&local).await;
+        result
+    }
+
     /// Whether the adapter implements `DeletesEmptyDirectories` (SFTP and FTPS).
     pub fn deletes_empty_directories(&self) -> bool {
         matches!(
@@ -973,6 +1090,48 @@ impl Disk {
             BackupStorageType::S3 => Err("S3 storages use the S3 API.".to_owned()),
         }
     }
+}
+
+/// `S3Storage::assertWritable()` (v4.7.9): creates the base directory, then writes and deletes a
+/// small file, as a backup upload does. Listing alone passes on a directory that the user cannot
+/// create or write, for example "/backups" on a Hetzner Storage Box.
+async fn assert_writable(
+    jobs: &Jobs,
+    disk: &mut Disk,
+    kind: BackupStorageType,
+    endpoint: &str,
+) -> Result<(), String> {
+    let base_path = st::base_path(endpoint)?;
+    let file = format!(
+        ".coolify-write-test-{}",
+        coolify_domain::new_public_id()
+            .chars()
+            .take(12)
+            .collect::<String>()
+    );
+    let written = async {
+        if kind == BackupStorageType::Sftp {
+            disk.create_root_directory(jobs, &base_path).await?;
+        }
+        disk.write(jobs, &file, b"coolify").await
+    }
+    .await;
+    if let Err(e) = written {
+        return Err(cannot_write_message(&base_path, &e));
+    }
+    // Some servers allow uploads but not deletes. Backups still work there.
+    let _ = disk.delete(jobs, &file).await;
+    Ok(())
+}
+
+/// The error of `assertWritable()`.
+fn cannot_write_message(base_path: &str, error: &str) -> String {
+    let directory = if base_path.is_empty() {
+        "the login directory".to_owned()
+    } else {
+        format!("\"{base_path}\"")
+    };
+    format!("Coolify cannot write to {directory} on the storage: {error}")
 }
 
 /// The curl process of one FTPS request: no local shell, a cleared environment, and the request
@@ -1176,7 +1335,7 @@ impl Jobs {
             }
             *new_host_key = Some(presented);
         }
-        Ok(())
+        assert_writable(self, &mut disk, kind, endpoint).await
     }
 
     /// `S3Storage::pinSftpHostKey($hostKey, shouldSave: true)`: saves the host key of the first
@@ -1317,6 +1476,21 @@ mod tests {
             address: "203.0.113.7".into(),
             ips: Vec::new(),
         }
+    }
+
+    #[test]
+    fn write_errors_name_the_base_directory() {
+        assert_eq!(
+            cannot_write_message(
+                "/backups",
+                "Unable to write file at location: .coolify-write-test-abc. SSH_FX_PERMISSION_DENIED: Permission denied"
+            ),
+            "Coolify cannot write to \"/backups\" on the storage: Unable to write file at location: .coolify-write-test-abc. SSH_FX_PERMISSION_DENIED: Permission denied"
+        );
+        assert!(
+            cannot_write_message("", "x")
+                .starts_with("Coolify cannot write to the login directory on the storage: ")
+        );
     }
 
     #[test]

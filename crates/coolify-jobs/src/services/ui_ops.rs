@@ -7,7 +7,7 @@ use coolify_remote::{RunOptions, Target, shell::quote};
 use serde_json::Value;
 
 use crate::Jobs;
-use crate::compose_parser::{php, validate};
+use crate::compose_parser::validate;
 use crate::databases::common::b64;
 use crate::databases::proxy;
 use crate::services::storage::{is_admin_controlled, normalize_unix_path, resolved_fs_path};
@@ -56,35 +56,76 @@ fn strip_custom_fields(yaml: &mut PhpValue) {
 }
 
 impl Jobs {
-    /// `validateComposeFile($compose, $server_id)`.
+    /// `checkComposeFileOnServer($compose, $server, $projectDirectory)` (v4.7.9, 86286a03c): checks
+    /// a Compose file with `docker compose config` on the server. The file goes to the command on
+    /// its input (here through `base64 -d`), so no temporary file is written. Relative paths (such
+    /// as `extends.file`) resolve in `project_directory`, as in the deployment. The error carries
+    /// the exit code of the check (255: SSH failure).
+    pub async fn check_compose_file_on_server(
+        &self,
+        compose: &str,
+        target: &Target,
+        project_directory: Option<&str>,
+    ) -> Result<(), coolify_remote::RemoteError> {
+        let mut yaml = validate::parse_docker_compose_yaml(compose).map_err(|e| {
+            coolify_remote::RemoteError {
+                message: e.message(),
+                code: None,
+            }
+        })?;
+        strip_custom_fields(&mut yaml);
+        let encoded = b64(&coolify_compat::yaml::dump_with_indent(&yaml, 10, 2));
+        let project = project_directory
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| format!("--project-directory {} ", quote(d)))
+            .unwrap_or_default();
+        let sudo = if target.is_non_root() { "sudo " } else { "" };
+        let command = format!(
+            "echo {encoded} | base64 -d | {sudo}docker compose {project}-f - config --no-interpolate --no-path-resolution -q"
+        );
+        self.remote()
+            .run(
+                target,
+                &[command.as_str()],
+                RunOptions::op("service.validate").no_sudo(),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// `validateComposeFile($compose, $server, $projectDirectory)` (v4.7.9): `Ok`, or the error of
+    /// `checkComposeFileOnServer()`.
     pub async fn validate_compose_file(&self, s: &ServiceRow, compose: &str) -> Result<(), String> {
         let (_, target) = self.service_target(s).await?;
-        let mut yaml = validate::parse_docker_compose_yaml(compose).map_err(|e| e.to_string())?;
-        strip_custom_fields(&mut yaml);
-        let encoded = b64(&coolify_compat::yaml::dump(&yaml, 2));
-        let uuid = php::str_random(18);
-        let commands = [
-            format!("echo {encoded} | base64 -d | tee /tmp/{uuid}.yml > /dev/null"),
-            format!("chmod 600 /tmp/{uuid}.yml"),
-            format!(
-                "docker compose -f /tmp/{uuid}.yml config --no-interpolate --no-path-resolution -q"
-            ),
-            format!("rm /tmp/{uuid}.yml"),
-        ];
-        let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
-        let result = self
-            .remote()
-            .run(&target, &refs, RunOptions::op("service.validate"))
-            .await;
-        let cleanup = format!("rm /tmp/{uuid}.yml");
-        self.remote()
-            .run_quiet(
-                &target,
-                &[cleanup.as_str()],
-                RunOptions::op("service.validate"),
-            )
-            .await;
-        result.map(|_| ()).map_err(|e| e.message)
+        self.check_compose_file_on_server(compose, &target, Some(&workdir(&s.uuid)))
+            .await
+            .map_err(|e| e.message)
+    }
+
+    /// `Service::ensureDockerComposeAccepted()` (v4.7.9, 86286a03c): Docker Compose must accept the
+    /// generated file, or the next deployment fails with the old containers still running. The
+    /// check is best effort: it is skipped when the server is not reachable or the SSH connection
+    /// fails, so the file can still be edited. `Err` is the `ComposeRejectedException` message.
+    pub async fn ensure_docker_compose_accepted(&self, s: &ServiceRow) -> Result<(), String> {
+        let Ok((server, target)) = self.service_target(s).await else {
+            return Ok(());
+        };
+        if !server.is_functional() {
+            return Ok(());
+        }
+        let compose = s.str("docker_compose").unwrap_or_default();
+        match self
+            .check_compose_file_on_server(compose, &target, Some(&workdir(&s.uuid)))
+            .await
+        {
+            // Only an exit code of the remote command is a rejection: 255 is an SSH failure, 124 a
+            // timeout.
+            Err(e) if e.code.is_some_and(|c| ![0, 124, 255].contains(&c)) => Err(format!(
+                "Docker Compose rejected the file, so Coolify did not save it.\n{}",
+                e.message
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// `LocalFileVolume::loadStorageOnServer()` for a mount of a service part.

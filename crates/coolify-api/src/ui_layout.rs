@@ -256,6 +256,13 @@ fn services() -> Vec<Value> {
             if service.get("arm_only") == Some(&json!(true)) {
                 item["arm_only"] = json!(true);
             }
+            // 4.7.7: `'outdated' => data_get($service, 'outdated') ? true : null`.
+            if service
+                .get("outdated")
+                .is_some_and(crate::serialize::php_truthy)
+            {
+                item["outdated"] = json!(true);
+            }
             item
         })
         .collect()

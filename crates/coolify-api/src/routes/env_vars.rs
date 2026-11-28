@@ -35,9 +35,8 @@ static SHARED_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^\{\{\s*(?:team|project|environment|server)\..*\}\}\n?\z")
         .unwrap_or_else(|_| unreachable!())
 });
-/// `get_real_environment_variables_internal`: `/{{(.*?)}}/`.
-static SHARED_PLACEHOLDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{(.*?)\}\}").unwrap_or_else(|_| unreachable!()));
+/// `get_real_environment_variables_internal`: `SHARED_VARIABLE_REFERENCE_PATTERN` (v4.7.9).
+use coolify_jobs::databases::env::REFERENCE as SHARED_PLACEHOLDER;
 
 const ALLOWED: &[&str] = &[
     "key",
@@ -92,15 +91,15 @@ impl ResourceScope {
         &self,
         key: &str,
         quoted: bool,
+        stored: Option<&str>,
         resolved: Option<&str>,
     ) -> bool {
-        let unreadable = quoted
-            && resolved.is_some_and(|v| {
-                v.contains('\'')
-                    && !((v.starts_with('{') || v.starts_with('['))
-                        && serde_json::from_str::<Value>(v).is_ok())
-            });
-        unreadable
+        // v4.7.9 `hasSingleLineEdgeWhitespace()` and `legacyEnvFileLineIsUnreadable()` (an
+        // unquoted value with a line break that is not trailing, a JSON value with a line break).
+        let unreadable = resolved
+            .is_some_and(|v| coolify_jobs::databases::env::legacy_line_is_unreadable(v, quoted));
+        coolify_jobs::databases::env::has_single_line_edge_whitespace(stored)
+            || unreadable
             || (self.parses_compose
                 && coolify_jobs::compose_parser::legacy_escaping::variables_with_stored_value_before_exact_escaping(
                     self.compose_raw.as_deref(),
@@ -140,16 +139,13 @@ pub async fn resolve_real_value(
         return Ok(value.map(str::to_owned));
     };
     let mut out = without_edge_whitespace(value).to_owned();
-    let found: Vec<String> = SHARED_PLACEHOLDER
+    let found: Vec<(String, String, String)> = SHARED_PLACEHOLDER
         .captures_iter(&out)
-        .map(|c| c[1].to_owned())
+        .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
         .collect();
     let enc = state.encrypter.as_ref().ok_or(ApiError::Internal)?;
-    for shared in found {
-        let trimmed = shared.trim();
-        let Some((kind, variable)) = trimmed.split_once('.') else {
-            continue;
-        };
+    for (reference, kind, variable) in found {
+        let (kind, variable) = (kind.as_str(), variable.as_str());
         let id = match kind {
             "environment" => scope.environment_id,
             "project" => scope.project_id,
@@ -166,7 +162,7 @@ pub async fn resolve_real_value(
                 Some(c) => enc.decrypt_string(c).map_err(|_| ApiError::Internal)?,
                 None => String::new(),
             };
-            out = out.replace(&format!("{{{{{shared}}}}}"), &plain);
+            out = out.replace(&reference, &plain);
         }
     }
     Ok(Some(out))
@@ -215,6 +211,21 @@ pub enum Loaded {
     Fresh,
 }
 
+/// `canReadResourceSecretsFromApi($env)` (4.7.7): `EnvironmentVariablePolicy::viewSensitive`, the
+/// `read:sensitive` grant on the variable's resource. The instance database keeps the rule of
+/// `DatabasePolicy` (the root team's admins).
+fn can_read_secrets(ctx: &AuthCtx, scope: &ResourceScope) -> bool {
+    if scope.id == 0
+        && scope.team_id == coolify_domain::ROOT_TEAM_ID
+        && scope.morph.starts_with("App\\Models\\Standalone")
+    {
+        return ctx.can_read_sensitive
+            || (ctx.has_read_sensitive_ability()
+                && ctx.can_instance_database(coolify_domain::grants::AccessLevel::ReadSensitive));
+    }
+    ctx.can_read_secrets_of(scope.environment_id, &scope.uuid)
+}
+
 /// `removeSensitiveData($env)` + `serializeApiResponse`. `request` carries the attributes without
 /// a cast, which the saved model still holds as they were sent.
 pub async fn present_variable(
@@ -235,7 +246,12 @@ pub async fn present_variable(
     let resolved = resolve_real_value(state, scope, value.as_deref(), true).await?;
     // `getRealValue`: the old escaping only where the resource does not use exact escaping.
     let legacy = flag(&row, "uses_legacy_escaping")
-        && !scope.legacy_variable_uses_exact_escaping(&key, quoted, resolved.as_deref());
+        && !scope.legacy_variable_uses_exact_escaping(
+            &key,
+            quoted,
+            value.as_deref(),
+            resolved.as_deref(),
+        );
     let finish = |v: Option<String>| match v {
         Some(v) if legacy => Some(legacy_escaped_value(&v, quoted)),
         other => other,
@@ -276,7 +292,7 @@ pub async fn present_variable(
         Value::Bool(key.starts_with("SERVICE_")),
     );
     let shown_once = m.get("is_shown_once").is_some_and(php_truthy);
-    if ctx.can_read_sensitive && !shown_once {
+    if can_read_secrets(ctx, scope) && !shown_once {
         // `apiEnvironmentVariableDisplayValue`: locked shared variables keep their reference.
         let display = finish(resolve_real_value(state, scope, value.as_deref(), false).await?);
         m.insert("value".into(), json!(value));
@@ -400,7 +416,10 @@ pub async fn create_variable(
             "Environment variable already exists. Use PATCH request to update it.",
         ));
     }
-    // The model's `saving` hook.
+    // The model's `saving` hook (4.7.7: no value with a NUL byte).
+    crate::validation::reject_nul_byte_in_env_value(
+        input.str("value").map(without_edge_whitespace),
+    )?;
     crate::shared_refs::authorize_added(
         ctx,
         scope.environment_id,
@@ -445,7 +464,9 @@ async fn save_variable(
     let mut dirty: Vec<(&'static str, ColumnValue)> = Vec::new();
     let value_dirty = old.as_deref() != new;
     if value_dirty {
-        // The model's `saving` hook: new shared variable references need read access to them.
+        // The model's `saving` hook: no value with a NUL byte (4.7.7), and new shared variable
+        // references need read access to them.
+        crate::validation::reject_nul_byte_in_env_value(new)?;
         crate::shared_refs::authorize_added(
             ctx,
             scope.environment_id,
@@ -555,6 +576,9 @@ pub async fn bulk_upsert_variables(
                 present_variable(state, ctx, scope, saved, Loaded::Row, Some(item)).await?
             }
             None => {
+                crate::validation::reject_nul_byte_in_env_value(
+                    item.str("value").map(without_edge_whitespace),
+                )?;
                 crate::shared_refs::authorize_added(
                     ctx,
                     scope.environment_id,

@@ -37,6 +37,13 @@ pub async fn own_volume_names(db: &Db, application_id: i64) -> DbResult<Vec<Stri
 
 /// `volumeBackupSchedules()` of `DeleteResourceJob` for an application.
 pub async fn volume_backup_schedules(db: &Db, application_id: i64) -> DbResult<Vec<Record>> {
+    volume_backup_schedules_of(db, MORPH, application_id).await
+}
+
+/// `$resource->persistentStorages()->concat($resource->fileStorages())->flatMap->scheduledBackups`
+/// for any resource (v4.7.9 `DeleteResourceJob::volumeBackupSchedules()`): an application, a
+/// database, or a part of a service.
+pub async fn volume_backup_schedules_of(db: &Db, morph: &str, id: i64) -> DbResult<Vec<Record>> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(b)::text FROM scheduled_volume_backups b WHERE \
          (b.backupable_type = 'App\\Models\\LocalPersistentVolume' AND b.backupable_id IN \
@@ -44,8 +51,8 @@ pub async fn volume_backup_schedules(db: &Db, application_id: i64) -> DbResult<V
          OR (b.backupable_type = 'App\\Models\\LocalFileVolume' AND b.backupable_id IN \
             (SELECT id FROM local_file_volumes WHERE resource_type = $1 AND resource_id = $2)) ORDER BY b.id",
     )
-    .bind(MORPH)
-    .bind(application_id)
+    .bind(morph)
+    .bind(id)
     .fetch_all(db.pool())
     .await?;
     rows.iter().map(|t| decode(t)).collect()

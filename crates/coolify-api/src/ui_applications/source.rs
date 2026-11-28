@@ -51,6 +51,28 @@ async fn source_row(state: &AppState, morph: &str, id: i64) -> Result<Option<Val
     Ok(row)
 }
 
+/// `GithubApp::accountName()` (v4.7.9): the account that installed the App, or the organization
+/// that owns it while the installation account is not known; `None` when it is not `filled()`.
+pub(crate) fn github_account_name(row: &Value) -> Option<String> {
+    github_account_name_of(
+        row.get("installation_account").and_then(Value::as_str),
+        row.get("organization").and_then(Value::as_str),
+    )
+}
+
+/// [`github_account_name`] from the `installation_account` and `organization` columns.
+pub(crate) fn github_account_name_of(
+    installation_account: Option<&str>,
+    organization: Option<&str>,
+) -> Option<String> {
+    // `$this->installation_account ?: normalizeGithubOrganization($this->organization)`.
+    let name = match installation_account.filter(|a| !a.is_empty() && *a != "0") {
+        Some(a) => Some(a.to_owned()),
+        None => coolify_jobs::github::normalize_organization(organization),
+    };
+    name.filter(|n| !n.trim().is_empty())
+}
+
 /// The card subtitle of `source.blade.php` (`$currentSourceSubtitle` / `$sourceSubtitle`).
 fn subtitle(morph: &str, row: &Value, current: bool) -> String {
     let public = row
@@ -58,7 +80,8 @@ fn subtitle(morph: &str, row: &Value, current: bool) -> String {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     match morph {
-        GITHUB => match str_of(row, "organization") {
+        // v4.7.9 `filled($source->accountName())`.
+        GITHUB => match github_account_name(row) {
             Some(o) => format!("GitHub · {o}"),
             None if public => "Public GitHub".into(),
             None => "GitHub · Personal account".into(),
@@ -143,23 +166,23 @@ fn links(a: &ApplicationRow, source: Option<(&str, &Value)>) -> (Option<String>,
     if let (Some((morph, row)), Some(repo), Some(branch)) = (source, repo, branch)
         && let Some(html) = row.get("html_url").and_then(Value::as_str)
     {
+        // `sourceRepositoryUrl()` (v4.7.9).
+        let url = git_urls::source_repository_url(html, repo);
         let location = if morph == GITEA {
-            format!("{html}/{repo}/src/branch/{branch}{base}")
+            format!("{url}/src/branch/{branch}{base}")
         } else if repo.contains("bitbucket") {
-            format!("{html}/{repo}/src/{branch}{base}")
+            format!("{url}/src/{branch}{base}")
         } else {
-            format!("{html}/{repo}/tree/{branch}{base}")
+            format!("{url}/tree/{branch}{base}")
         };
         let commits = if morph == GITEA {
-            format!("{html}/{repo}/commits/branch/{branch}")
+            format!("{url}/commits/branch/{branch}")
         } else {
-            format!("{html}/{repo}/commits/{branch}")
+            format!("{url}/commits/{branch}")
         };
         return (Some(location), Some(commits));
     }
-    let https = repo
-        .and_then(git_urls::ssh_git_url_to_https)
-        .map(|u| u.strip_suffix(".git").map(str::to_owned).unwrap_or(u));
+    let https = repo.and_then(git_urls::https_url_from_ssh_git_repository);
     match https {
         Some(h) => {
             let branch = branch.unwrap_or_default();
@@ -170,7 +193,11 @@ fn links(a: &ApplicationRow, source: Option<(&str, &Value)>) -> (Option<String>,
             };
             (Some(location), Some(format!("{h}/commits/{branch}")))
         }
-        None => (repo.map(str::to_owned), repo.map(str::to_owned)),
+        // `httpGitRepositoryUrl()` (v4.7.9): only an http(s) URL is a link.
+        None => (
+            git_urls::http_git_repository_url(repo),
+            git_urls::http_git_repository_url(repo),
+        ),
     }
 }
 

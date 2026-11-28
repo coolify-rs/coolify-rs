@@ -388,7 +388,7 @@
                           </div>
                           <div>
                             {#if b.database.link && b.database.uuid}
-                              <a use:link class="text-neutral-500 hover:underline dark:text-fg-dim" href="{b.database.link}/{b.uuid}">{b.frequency}</a>
+                              <a use:link class="text-neutral-500 hover:underline dark:text-fg-dim" href="{b.database.link}?schedule={b.uuid}">{b.frequency}</a>
                             {:else}
                               <span class="text-neutral-500 dark:text-fg-dim">{b.frequency}</span>
                             {/if}

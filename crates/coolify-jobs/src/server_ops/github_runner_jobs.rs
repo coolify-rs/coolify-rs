@@ -448,6 +448,84 @@ async fn delete_runner(
     Ok(())
 }
 
+/// `GithubRunnerApi::cancelUnfinishedWorkflowRun()` (v4.7.9): cancels the workflow run of a job
+/// that has not completed, so GitHub does not keep it in progress on a runner that is gone.
+/// GitHub has no API to cancel one job. A normal cancel (not force-cancel) still runs the
+/// `always()` steps of the other jobs. Needs the repository permission "Actions": write.
+/// Returns whether Coolify asked GitHub to cancel the run.
+async fn cancel_unfinished_workflow_run(
+    db: &Db,
+    enc: &Encrypter,
+    app: &Record,
+    repository_full_name: &str,
+    workflow_job_id: i64,
+) -> Result<bool, String> {
+    let repository = repository_full_name
+        .splitn(2, '/')
+        .map(crate::gitea::raw_url_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    let (status, job) = github::api(
+        db,
+        enc,
+        app,
+        Method::GET,
+        &format!("/repos/{repository}/actions/jobs/{workflow_job_id}"),
+        None,
+    )
+    .await?;
+    if status == 404 || job.get("status").and_then(Value::as_str) == Some("completed") {
+        return Ok(false);
+    }
+    let run_id = job.get("run_id").and_then(Value::as_i64);
+    let Some(run_id) = run_id.filter(|_| (200..300).contains(&status)) else {
+        return Err(format!(
+            "Could not read the workflow job: {}",
+            api_error(status, &job)
+        ));
+    };
+    let (status, body) = github::api(
+        db,
+        enc,
+        app,
+        Method::POST,
+        &format!("/repos/{repository}/actions/runs/{run_id}/cancel"),
+        None,
+    )
+    .await?;
+    match status {
+        409 => Ok(false),
+        403 => Err(format!(
+            "Could not cancel the workflow run: the GitHub App needs the repository permission \"Actions\": write ({}).",
+            api_error(status, &body)
+        )),
+        s if (200..300).contains(&s) => Ok(true),
+        _ => Err(format!(
+            "Could not cancel the workflow run: {}",
+            api_error(status, &body)
+        )),
+    }
+}
+
+/// `CleanupGithubRunnerJob::jobMayStillRun()` (v4.7.9): a job was assigned to the runner and
+/// GitHub did not report its result, so the job stays in progress on GitHub after Coolify removes
+/// the runner (failed container, timeout, or cancel).
+fn job_may_still_run(execution: &Execution) -> bool {
+    execution.status != "completed"
+        && execution.started_at.is_some()
+        && execution.workflow_job_id.is_some()
+        && execution
+            .repository_full_name
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty())
+}
+
+/// `DeregisterGithubRunnerJob::RETRY_DELAY_SECONDS` (v4.7.9).
+const DEREGISTER_RETRY_DELAY_SECONDS: u64 = 60;
+/// `DeregisterGithubRunnerJob::$tries` (v4.7.9): GitHub refuses to remove a runner that still has
+/// a job, so a failed removal is retried a few times.
+const DEREGISTER_TRIES: u64 = 5;
+
 /// `remove_iip`.
 fn remove_iip(text: &str) -> String {
     coolify_compat::redact::redact_text(text, &[], &[])
@@ -702,27 +780,76 @@ impl Jobs {
             )
             .await;
         }
-        if let (Some(runner), Ok(enc)) = (execution.runner_id.filter(|r| *r != 0), encrypter(self))
-            && let Ok(Some(app)) =
-                coolify_db::git_sources::github_app(db, execution.github_app_id).await
-            && let Err(e) = delete_runner(db, enc, &app, runner).await
+        let app = match encrypter(self) {
+            Ok(enc) => coolify_db::git_sources::github_app(db, execution.github_app_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|app| (enc, app)),
+            Err(_) => None,
+        };
+        // v4.7.9: the workflow run of a job that the runner did not finish is cancelled.
+        if let Some((enc, app)) = &app
+            && job_may_still_run(&execution)
+            && let (Some(repository), Some(job_id)) = (
+                execution.repository_full_name.as_deref(),
+                execution.workflow_job_id,
+            )
+            && let Err(e) = cancel_unfinished_workflow_run(db, enc, app, repository, job_id).await
         {
-            tracing::warn!(execution = %execution.uuid, error = %e, "Could not remove GitHub runner");
+            tracing::warn!(execution = %execution.uuid, error = %e, "Could not cancel the workflow run of a stopped GitHub runner");
+        }
+        if let (Some(runner), Some((enc, app))) = (execution.runner_id.filter(|r| *r != 0), &app)
+            && delete_runner(db, enc, app, runner).await.is_err()
+        {
+            // v4.7.9: GitHub refuses to remove a runner while it has a job, for example until a
+            // cancelled run ends.
+            self.spawn_deregister_runner_after(
+                execution.github_app_id,
+                runner,
+                Some(Duration::from_secs(DEREGISTER_RETRY_DELAY_SECONDS)),
+            );
         }
         Box::pin(self.dispatch_queued_runners(execution.github_app_id)).await;
     }
 
     /// `DeregisterGithubRunnerJob::dispatch`.
     pub fn spawn_deregister_runner(&self, github_app_id: i64, runner_id: i64) {
+        self.spawn_deregister_runner_after(github_app_id, runner_id, None);
+    }
+
+    /// `DeregisterGithubRunnerJob::dispatch(...)->delay($delay)`. v4.7.9: a failed removal is
+    /// released `RETRY_DELAY_SECONDS * attempts` seconds, up to five attempts in all.
+    fn spawn_deregister_runner_after(
+        &self,
+        github_app_id: i64,
+        runner_id: i64,
+        delay: Option<Duration>,
+    ) {
         let jobs = self.clone();
         tokio::spawn(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
             let db = &jobs.0.db;
             let Ok(enc) = encrypter(&jobs) else {
                 return;
             };
-            if let Ok(Some(app)) = coolify_db::git_sources::github_app(db, github_app_id).await
-                && let Err(e) = delete_runner(db, enc, &app, runner_id).await
-            {
+            for attempt in 1..=DEREGISTER_TRIES {
+                let Ok(Some(app)) = coolify_db::git_sources::github_app(db, github_app_id).await
+                else {
+                    return;
+                };
+                let Err(e) = delete_runner(db, enc, &app, runner_id).await else {
+                    return;
+                };
+                if attempt < DEREGISTER_TRIES {
+                    tokio::time::sleep(Duration::from_secs(
+                        DEREGISTER_RETRY_DELAY_SECONDS * attempt,
+                    ))
+                    .await;
+                    continue;
+                }
                 tracing::warn!(github_app_id, runner_id, error = %e, "Could not remove GitHub runner");
             }
         });
@@ -824,19 +951,28 @@ impl Jobs {
                 .ok()
                 .flatten()
         };
-        if other.as_ref().is_some_and(|o| is_active(&o.status)) {
+        // v4.7.9 `GithubRunnerStatus::occupying()`: only an execution with a runner container
+        // keeps its job.
+        if other
+            .as_ref()
+            .is_some_and(|o| matches!(o.status.as_str(), "provisioning" | "idle" | "running"))
+        {
             store::mark_running(db, fresh.id, job_id, None, details, now)
                 .await
                 .ok()?;
             return None;
         }
+        // v4.7.9: a queued execution of the job is waiting for a runner that does not exist yet.
+        // That wait now belongs to the original job, so it moves there instead of being dropped
+        // by the attempt limit.
+        let moves_queued_execution = other.as_ref().is_some_and(|o| o.status == "queued");
         if let Some(o) = &other {
             store::delete_execution(db, o.id).await.ok()?;
         }
         store::mark_running(db, fresh.id, job_id, Some(job_id), details, now)
             .await
             .ok()?;
-        if fresh.provision_attempts >= MAX_ATTEMPTS {
+        if !moves_queued_execution && fresh.provision_attempts >= MAX_ATTEMPTS {
             tracing::warn!(
                 github_app_id = fresh.github_app_id,
                 "GitHub runner taken by another job too often; no new runner is started."

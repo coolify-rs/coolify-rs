@@ -234,12 +234,25 @@ fn backup_head(name: &str, database: Option<&str>, frequency: &str) -> String {
     )
 }
 
-pub fn backup_success(app: &str, name: &str, database: Option<&str>, frequency: &str) -> String {
+/// `@isset($trigger)` of the backup mails (v4.7.9): the `BackupTrigger` label.
+fn backup_trigger(trigger: Option<&str>) -> String {
+    trigger.map_or_else(String::new, |t| format!("Trigger: {}\n", e(t)))
+}
+
+/// `backup-success`. `trigger` is the `BackupTrigger` label (v4.7.9).
+pub fn backup_success(
+    app: &str,
+    name: &str,
+    database: Option<&str>,
+    frequency: &str,
+    trigger: Option<&str>,
+) -> String {
     layout(
         app,
         &format!(
-            "{} was successful.\n",
-            backup_head(name, database, frequency)
+            "{} was successful.\n\n{}",
+            backup_head(name, database, frequency),
+            backup_trigger(trigger)
         ),
     )
 }
@@ -251,12 +264,14 @@ pub fn backup_failed(
     name: &str,
     database: Option<&str>,
     frequency: &str,
+    trigger: Option<&str>,
     output: &str,
     reminder: Option<&str>,
 ) -> String {
     let mut slot = format!(
-        "{} was FAILED.\n\n### Reason\n\n{}\n\n",
+        "{} was FAILED.\n\n{}\n### Reason\n\n{}\n\n",
         backup_head(name, database, frequency),
+        backup_trigger(trigger),
         e(output)
     );
     if let Some(r) = reminder {
@@ -270,12 +285,14 @@ pub fn backup_success_with_s3_warning(
     name: &str,
     database: Option<&str>,
     frequency: &str,
+    trigger: Option<&str>,
     s3_error: &str,
     s3_url: Option<&str>,
 ) -> String {
     let mut slot = format!(
-        "{} succeeded locally but failed to upload to the backup storage.\n\nStorage Error: {}\n\n",
+        "{} succeeded locally but failed to upload to the backup storage.\n\n{}\nStorage Error: {}\n\n",
         backup_head(name, database, frequency),
+        backup_trigger(trigger),
         e(s3_error)
     );
     if truthy(s3_url) {

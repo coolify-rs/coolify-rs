@@ -169,11 +169,13 @@ async fn connection_check(srv: &Srv) -> Result<(), String> {
     // learn the key now.
     host_key::learn_now(&srv.jobs, &srv.info).await;
     let docker = |command: &'static str| async move {
+        // v4.7.9: the command is bounded on the server too, 5s below the local wait.
+        let bounded = coolify_remote::shell::with_timeout(command, DOCKER_TIMEOUT_SECONDS - 5);
         srv.jobs
             .remote()
             .run(
                 target,
-                &[command],
+                &[bounded.as_str()],
                 RunOptions::op("server.connection_check")
                     .attempts(1)
                     .timeout(std::time::Duration::from_secs(DOCKER_TIMEOUT_SECONDS)),
@@ -382,10 +384,18 @@ fn traefik_versions() -> Vec<(String, String)> {
 
 /// `getExactTraefikVersionFromContainer` then `getTraefikVersionFromDockerCompose`.
 async fn detect_traefik_version(srv: &Srv) -> Option<String> {
+    // v4.7.9: the `docker exec` is bounded by `remoteCommandWithTimeout()`, the local wait is 30s.
     let exact = srv
-        .run_quiet(
-            &[r"docker exec coolify-proxy traefik version 2>/dev/null | grep -oP 'Version:\s+\K\d+\.\d+\.\d+'".to_string()],
+        .run_timeout(
+            &[format!(
+                r"{} 2>/dev/null | grep -oP 'Version:\s+\K\d+\.\d+\.\d+'",
+                coolify_remote::shell::with_timeout(
+                    "docker exec coolify-proxy traefik version",
+                    20
+                )
+            )],
             "proxy.traefik_version",
+            std::time::Duration::from_secs(30),
         )
         .await;
     if let Some(v) = exact.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -473,10 +483,18 @@ pub async fn check_traefik_version(jobs: &Jobs, server_id: i64) -> Result<(), St
     let Some(current_version) = current_version else {
         return Ok(());
     };
+    // v4.7.9 `CheckTraefikVersionForServerJob`: bounded, with a 30s local wait.
     let image = srv
-        .run_quiet(
-            &["docker inspect coolify-proxy --format '{{.Config.Image}}' 2>/dev/null".to_string()],
+        .run_timeout(
+            &[format!(
+                "{} 2>/dev/null",
+                coolify_remote::shell::with_timeout(
+                    "docker inspect coolify-proxy --format '{{.Config.Image}}'",
+                    20
+                )
+            )],
             "proxy.traefik_version",
+            std::time::Duration::from_secs(30),
         )
         .await
         .unwrap_or_default();

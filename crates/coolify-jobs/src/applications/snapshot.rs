@@ -916,6 +916,30 @@ impl ConfigurationDiff {
                 .any(|c| c.get("impact").and_then(Value::as_str) == Some("build"))
     }
 
+    /// `buildReasons()` (v4.7.9, 2b2421b1d): why the next deployment or restart must build the
+    /// image, one short reason per change.
+    pub fn build_reasons(&self) -> Vec<String> {
+        if self.legacy_fallback {
+            return vec!["The last deployment stored no configuration snapshot".to_owned()];
+        }
+        self.changes
+            .iter()
+            .filter(|c| c.get("impact").and_then(Value::as_str) == Some("build"))
+            .map(|c| {
+                let label = match c.get("label") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
+                if c.get("section").and_then(Value::as_str) == Some("environment") {
+                    format!("{label} (build-time variable)")
+                } else {
+                    label
+                }
+            })
+            .collect()
+    }
+
     /// `requiresRedeploy()`.
     pub fn requires_redeploy(&self) -> bool {
         self.is_changed()
@@ -932,6 +956,7 @@ impl ConfigurationDiff {
             "changed": self.is_changed(),
             "count": self.count(),
             "requires_build": self.requires_build(),
+            "build_reasons": self.build_reasons(),
             "requires_redeploy": self.requires_redeploy(),
             "legacy_fallback": self.is_legacy_fallback(),
             "changes": self.changes,
@@ -1876,7 +1901,7 @@ mod tests {
         assert!(d.requires_build() && d.is_legacy_fallback() && !d.is_changed());
         assert_eq!(
             php_json(&d.to_array()),
-            r#"{"changed":false,"count":0,"requires_build":true,"requires_redeploy":false,"legacy_fallback":true,"changes":[]}"#
+            r#"{"changed":false,"count":0,"requires_build":true,"build_reasons":["The last deployment stored no configuration snapshot"],"requires_redeploy":false,"legacy_fallback":true,"changes":[]}"#
         );
     }
 }

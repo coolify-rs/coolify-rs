@@ -114,6 +114,18 @@ pub(crate) fn server_docker_config_prefix(server: &ServerInfo) -> &'static str {
     }
 }
 
+/// `dockerReadOnlyFileMountOption($source, $target)` (v4.7.9): a read-only bind mount of one host
+/// file. `-v` creates a missing host path as an empty directory, so a missing backup file would
+/// be uploaded as a folder; `--mount` fails instead.
+pub(crate) fn docker_read_only_file_mount_option(source: &str, target: &str) -> String {
+    format!(
+        "--mount {}",
+        coolify_remote::shell::quote(&format!(
+            "type=bind,source={source},target={target},readonly"
+        ))
+    )
+}
+
 /// `escapeDollarSign`.
 pub(crate) fn escape_dollar(v: &str) -> String {
     v.replace('$', "$$")
@@ -184,6 +196,29 @@ pub(crate) fn healthcheck(
             PhpValue::from(format!("{}s", int("health_check_start_period", 5))),
         ),
     ])
+}
+
+/// `healthCheckPortArguments($configuration, $option)` (HasDatabaseHealthCheck, v4.7.9): the
+/// last `port` line of a custom configuration (`port 6380`, `port = 5433`, `port: 27018`), as
+/// `[$option, port]` for the healthcheck client, or nothing.
+pub(crate) fn health_check_port_arguments(
+    configuration: Option<&str>,
+    option: &str,
+) -> Vec<String> {
+    static PORT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?mi)^[ \t\n\x0B\x0C\r]*port[ \t\n\x0B\x0C\r]*[=: \t\n\x0B\x0C\r][ \t\n\x0B\x0C\r]*["']?([0-9]+)"#).ok()
+    });
+    let Some(re) = PORT.as_ref() else {
+        return Vec::new();
+    };
+    match re
+        .captures_iter(configuration.unwrap_or_default())
+        .filter_map(|c| c.get(1))
+        .last()
+    {
+        Some(port) => vec![option.to_owned(), port.as_str().to_owned()],
+        None => Vec::new(),
+    }
 }
 
 /// `defaultDatabaseLabels($database)`.
@@ -289,9 +324,10 @@ pub(crate) fn finish_commands(
         pins,
     ));
     commands.extend(extra.iter().cloned());
+    // v4.7.9: 30 seconds for the database to shut down cleanly.
     commands.push(format!(
         "{} 2>/dev/null || true",
-        docker_stop_command(10, name, server.docker_version())
+        docker_stop_command(30, name, server.docker_version())
     ));
     commands.push(format!("docker rm -f {name} 2>/dev/null || true"));
     commands.push(format!("docker compose -f {dir}/docker-compose.yml up -d"));
@@ -320,5 +356,37 @@ pub(crate) fn cpuset(
             Some(coolify_compat::yaml::PhpValue::from(c.as_str()))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::health_check_port_arguments as port;
+
+    #[test]
+    fn read_only_file_mounts_use_mount() {
+        assert_eq!(
+            super::docker_read_only_file_mount_option("/data/a b.dmp", "/data/a b.dmp"),
+            "--mount 'type=bind,source=/data/a b.dmp,target=/data/a b.dmp,readonly'"
+        );
+    }
+
+    #[test]
+    fn the_last_port_line_of_a_configuration() {
+        assert_eq!(port(None, "-p"), Vec::<String>::new());
+        assert_eq!(port(Some("maxmemory 1gb"), "-p"), Vec::<String>::new());
+        assert_eq!(port(Some("port 6380"), "-p"), ["-p", "6380"]);
+        assert_eq!(
+            port(Some("listen_addresses = '*'\nport = 5433\n"), "-p"),
+            ["-p", "5433"]
+        );
+        assert_eq!(
+            port(Some("net:\n  port: 27018\n  bindIp: 0.0.0.0"), "--port"),
+            ["--port", "27018"]
+        );
+        assert_eq!(port(Some("PORT=\"7000\"\nport 7001"), "-p"), ["-p", "7001"]);
+        // Not a `port` line.
+        assert_eq!(port(Some("tls-port 6380"), "-p"), Vec::<String>::new());
+        assert_eq!(port(Some("# port 6380"), "-p"), Vec::<String>::new());
     }
 }

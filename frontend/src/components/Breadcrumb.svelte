@@ -66,12 +66,12 @@
   {#each switchers as s, i (s.heading)}
     <span class="shrink-0 text-neutral-300 dark:text-fg-faint px-0.5">/</span>
     <div class="relative min-w-0 shrink">
-      <div class="flex h-8 min-w-0 items-center rounded-md opacity-70 transition-opacity hover:opacity-100">
+      <div class="flex h-8 min-w-0 items-center rounded-md opacity-70 transition-[background-color,opacity] hover:bg-neutral-100 hover:opacity-100 dark:hover:bg-white/[0.05]">
         <a
           href={s.items.find((item) => item.active)?.href}
           use:link
           title={s.goTitle ?? goTitle(s.heading)}
-          class="flex h-8 min-w-0 items-center rounded-l-md pr-1 pl-2 transition-colors hover:bg-neutral-100 dark:hover:bg-white/[0.05]"
+          class="flex h-8 min-w-0 items-center pr-1 pl-2"
         >
           <span class="min-w-0 truncate font-semibold text-black dark:text-fg">{page.nameOf(s.uuid, s.label)}</span>
         </a>
@@ -79,7 +79,7 @@
           type="button"
           onclick={() => (openIndex = openIndex === i ? -1 : i)}
           title={s.title}
-          class="flex h-8 shrink-0 items-center rounded-r-md px-0.5 transition-colors hover:bg-neutral-100 dark:hover:bg-white/[0.05]"
+          class="flex h-8 shrink-0 items-center px-0.5"
         >
           <svg class="size-4 shrink-0 text-neutral-400 dark:text-fg-faint" viewBox="0 0 24 24" fill="none">
             <path d="M8 9l4-4 4 4M8 15l4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />

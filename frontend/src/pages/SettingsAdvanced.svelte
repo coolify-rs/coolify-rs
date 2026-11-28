@@ -128,11 +128,11 @@
           </div>
           <SettingsSubsection id="api-section" title="API and MCP">
             <div class="grid gap-4 lg:grid-cols-2">
-              <Listbox id="is_api_enabled" label="API access" helper="Allow authenticated requests to the coolify-rs REST API." bind:value={form.is_api_enabled} onchange={instant} options={onOff} />
+              <Listbox id="is_api_enabled" label="API access" helper="Allow authenticated requests to the coolify-rs REST API. This setting does not control the MCP server." bind:value={form.is_api_enabled} onchange={instant} options={onOff} />
               <Listbox
                 id="is_mcp_server_enabled"
                 label="MCP server"
-                helper="Expose the authenticated Streamable HTTP endpoint at /mcp."
+                helper="Expose the authenticated Streamable HTTP endpoint at /mcp. MCP can read and change resources while API access is disabled. Disable this to remove MCP access."
                 bind:value={form.is_mcp_server_enabled}
                 onchange={instant}
                 options={onOff}

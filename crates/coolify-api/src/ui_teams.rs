@@ -1059,6 +1059,7 @@ async fn show_link(State(state): State<AppState>, Query(q): Query<LinkQuery>) ->
 async fn accept_link(
     State(state): State<AppState>,
     meta: Meta,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult {
     let token = body_str(&body, "token");
@@ -1093,6 +1094,8 @@ async fn accept_link(
     }
     tp::delete_invitation(&state.db, invitation.id).await?;
     state.sessions.remove_user(user.id);
+    // 4.7.7: start a new session; the browser can hold the session of another user.
+    crate::session::end_browser_session(&state, &headers);
     let (cookie, _) = crate::session::start_session(&state, user.id, invitation.team_id, &hash);
     audit_accepted(&state, &meta, user.id, &invitation, member).await;
     let mut res = ok(json!({"message": "ok"})).into_response();

@@ -273,6 +273,10 @@ async fn normal_inner(
                     mr.pull_request_id,
                     mr.html_url.as_deref(),
                     "gitlab",
+                    super::is_preview_from_same_repository(
+                        p::get(&payload, "object_attributes.source_project_id"),
+                        p::get(&payload, "object_attributes.target_project_id"),
+                    ),
                 )
                 .await?;
                 let result = queue_deployment(
@@ -461,6 +465,10 @@ async fn manual_inner(
                     m.pull_request_id,
                     m.html_url.as_deref(),
                     "gitlab",
+                    super::is_preview_from_same_repository(
+                        p::get(&payload, "object_attributes.source_project_id"),
+                        p::get(&payload, "object_attributes.target_project_id"),
+                    ),
                 )
                 .await?;
                 let result = queue_deployment(

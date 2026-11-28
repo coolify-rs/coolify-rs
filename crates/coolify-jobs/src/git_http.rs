@@ -120,6 +120,43 @@ pub fn path_value<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 /// `$url['scheme']`, `urlHostWithPort($url)` and `rtrim($url['path'] ?? '', '/')`.
+/// `Application::gitTokenUrlRewriteOptions()` (v4.7.9, 01b965c9c): `git -c` options that send the
+/// token of the source with the git commands, also to submodules on the same host. Submodule URLs
+/// in SSH form (`git@host:org/repo.git`, `ssh://git@host/org/repo.git`) are changed to HTTPS too,
+/// because the token works only over HTTPS. Git does not save `-c` options in .git/config.
+pub fn git_token_url_rewrite_options(
+    token_base_url: &str,
+    https_base_url: &str,
+    ssh_host: &str,
+    ssh_user: Option<&str>,
+) -> String {
+    let user = ssh_user.filter(|u| !u.trim().is_empty()).unwrap_or("git");
+    [
+        https_base_url.to_owned(),
+        format!("{user}@{ssh_host}:"),
+        format!("ssh://{user}@{ssh_host}/"),
+    ]
+    .iter()
+    .map(|prefix| {
+        format!(
+            "-c {}",
+            crate::compose_parser::php::escapeshellarg(&format!(
+                "url.{token_base_url}.insteadOf={prefix}"
+            ))
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// The host of `parse_url($html, PHP_URL_HOST)` from the authority of [`oauth_url_parts`].
+pub fn host_without_port(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        return authority.find(']').map_or(authority, |i| &authority[..=i]);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
 pub fn oauth_url_parts(html: &str) -> (String, String, String) {
     let (scheme, rest) = html.split_once("://").unwrap_or(("https", html));
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));

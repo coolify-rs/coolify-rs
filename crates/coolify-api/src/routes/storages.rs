@@ -52,6 +52,8 @@ pub struct StorageResource {
     pub morph: &'static str,
     pub id: i64,
     pub uuid: String,
+    /// The environment of the resource, for `canReadResourceSecretsFromApi($storage->resource)`.
+    pub environment_id: Option<i64>,
     /// The name of the resource in audit events (`application`).
     pub label: &'static str,
     pub owner: StorageOwner,
@@ -75,6 +77,7 @@ impl StorageResource {
             morph: apps::MORPH,
             id: a.id,
             uuid: a.uuid.clone(),
+            environment_id: a.int("environment_id"),
             label: "application",
             owner: StorageOwner::for_application(&state.db, a).await?,
             server_id: a.server_id(),
@@ -138,6 +141,7 @@ pub fn file_storage(state: &AppState, r: &Record) -> Result<FileStorage, ApiErro
 fn present_file(
     state: &AppState,
     ctx: &AuthCtx,
+    resource: &StorageResource,
     row: Record,
     order: Option<&[&str]>,
 ) -> Result<Value, ApiError> {
@@ -158,7 +162,8 @@ fn present_file(
         m = fresh;
     }
     if m.contains_key("content") {
-        if ctx.can_read_sensitive {
+        // 4.7.7: `canReadResourceSecretsFromApi($storage->resource)`.
+        if ctx.can_read_secrets_of(resource.environment_id, &resource.uuid) {
             m.insert("content".into(), json!(content));
         } else {
             m.shift_remove("content");
@@ -228,7 +233,7 @@ pub async fn list_storages(
     .collect();
     let mut files = Vec::new();
     for r in store::list(&state.db, StorageKind::File, resource.morph, resource.id).await? {
-        files.push(present_file(state, ctx, r, None)?);
+        files.push(present_file(state, ctx, resource, r, None)?);
     }
     Ok(json!({"persistent_storages": Value::Array(persistent), "file_storages": files}))
 }
@@ -403,7 +408,7 @@ pub async fn update_storage(
         m.insert("resource".into(), resource.model_array.clone());
         Ok(Value::Object(m))
     } else {
-        let mut v = present_file(state, ctx, saved, None)?;
+        let mut v = present_file(state, ctx, resource, saved, None)?;
         if let Value::Object(m) = &mut v {
             m.insert("service".into(), resource.model_array.clone());
         }
@@ -612,7 +617,7 @@ pub async fn create_storage(
         jobs.spawn_storage_save(resource.owner.clone(), file_storage(state, &row)?);
     }
     tracing::info!(target: "audit", event = %format!("api.{}.storage_created", resource.label), team_id = ctx.team_id, resource_uuid = %resource.uuid, storage_id = id_of(&row), "storage created");
-    let mut v = present_file(state, ctx, row, Some(order))?;
+    let mut v = present_file(state, ctx, resource, row, Some(order))?;
     if !is_host_file && let Value::Object(m) = &mut v {
         let mut model = resource.model_array.clone();
         if remote_check_ran {

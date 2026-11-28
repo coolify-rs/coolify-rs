@@ -365,7 +365,7 @@
                   {#if status === 'queued'}
                     <button type="button" class="button logs-viewer-deployment-btn" onclick={forceStart}>Force start</button>
                   {/if}
-                  <button type="button" class="button button-error logs-viewer-deployment-btn logs-viewer-cancel-btn" onclick={cancel}>Cancel deployment</button>
+                  <button type="button" class="button button-error logs-viewer-deployment-btn logs-viewer-cancel-btn" onclick={cancel}><span class="sm:hidden">Cancel</span><span class="hidden sm:inline">Cancel deployment</span></button>
                 </div>
               {/if}
             </div>

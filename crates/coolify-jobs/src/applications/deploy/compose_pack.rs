@@ -148,6 +148,243 @@ fn arg_injection_skipped_message(service: &str, build: &PhpValue, keys: &[String
     }
 }
 
+/// `Application::previewSharedNetworkHostnameWarnings()` (v4.7.9, 4ef73d26a): warnings for a
+/// preview that shares a network with production: an environment value that uses the name of a
+/// Compose service as a hostname (`db`, `db:5432`, `postgres://user@db/app`) can reach the
+/// container of production on that network. `preview_values`: the preview variables (key, value).
+pub fn preview_shared_network_hostname_warnings(
+    parsing_version: i64,
+    connect_to_docker_network: bool,
+    compose_raw: Option<&str>,
+    preview_values: &[(String, String)],
+) -> Vec<String> {
+    if parsing_version < 3
+        || !compose_parser::env::renames_preview_compose_services_in(
+            parsing_version,
+            connect_to_docker_network,
+            compose_raw,
+        )
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) =
+        compose_parser::validate::parse_docker_compose_yaml(compose_raw.unwrap_or_default())
+    else {
+        return Vec::new();
+    };
+    let services = match get(&parsed, "services") {
+        Some(PhpValue::Array(items)) if !items.is_empty() => items.clone(),
+        _ => return Vec::new(),
+    };
+    // `mapWithKeys()` then `put()`: a later value of a key replaces the earlier one in its place.
+    let mut values: Vec<(String, String)> = Vec::new();
+    let mut put = |key: String, value: String| match values.iter_mut().find(|(k, _)| *k == key) {
+        Some(slot) => slot.1 = value,
+        None => values.push((key, value)),
+    };
+    for (k, v) in preview_values {
+        put(k.clone(), v.clone());
+    }
+    for (_, service) in &services {
+        let Some(PhpValue::Array(environment)) = get(service, "environment") else {
+            continue;
+        };
+        for (key, value) in environment {
+            let (key, value) = match (key, value) {
+                (Key::Int(_), PhpValue::Str(line)) if line.contains('=') => {
+                    let (k, v) = line.split_once('=').unwrap_or_default();
+                    (k.to_owned(), PhpValue::Str(v.to_owned()))
+                }
+                (Key::Str(k), v) => (k.clone(), v.clone()),
+                _ => continue,
+            };
+            if matches!(value, PhpValue::Null | PhpValue::Array(_)) {
+                continue;
+            }
+            put(key, compose_parser::php::to_string(&value));
+        }
+    }
+    let mut warnings = Vec::new();
+    for (key, value) in &values {
+        for (service_key, _) in &services {
+            let service_name = service_key.as_string();
+            if !uses_service_hostname(value, &service_name) {
+                continue;
+            }
+            let variable = format!(
+                "SERVICE_NAME_{}",
+                service_name.replace(['-', '.'], "_").to_uppercase()
+            );
+            warnings.push(format!(
+                "This preview shares a network with production. The variable {key} uses the service name \"{service_name}\" as a hostname, which can reach the production container. Use ${{{variable}}} as the hostname instead."
+            ));
+        }
+    }
+    warnings
+}
+
+/// `preg_match('/^name(:\d+)?$|(\/\/|@)name(?=[:\/?]|$)/', $value)`: the whole value (`db`,
+/// `db:5432`), or the host of a URL (`http://db/`, `postgres://user@db:5432/app`).
+fn uses_service_hostname(value: &str, name: &str) -> bool {
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    if let Some(rest) = value.strip_prefix(name)
+        && (rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return true;
+    }
+    for prefix in ["//", "@"] {
+        let needle = format!("{prefix}{name}");
+        for (i, _) in value.match_indices(&needle) {
+            let after = &value[i + needle.len()..];
+            if after.is_empty() || after.starts_with([':', '/', '?']) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `preg_match('/(?:^|\s)--no-cache(?=[\s=]|$)/', $build_command)`.
+fn has_no_cache_flag(command: &str) -> bool {
+    command.match_indices("--no-cache").any(|(i, _)| {
+        let before = command[..i].chars().next_back();
+        let after = command[i + "--no-cache".len()..].chars().next();
+        before.is_none_or(char::is_whitespace)
+            && after.is_none_or(|c| c.is_whitespace() || c == '=')
+    })
+}
+
+/// `composeBuildContextOutsideRepository($build, $baseDirectory)` (v4.7.9): the build context of
+/// a Compose service when it points outside the cloned repository. Docker Compose runs in the
+/// base directory, so a relative context resolves from there, not from the directory of the
+/// Compose file. Remote, variable, and absolute contexts are not checked.
+fn compose_build_context_outside_repository(
+    build: &PhpValue,
+    base_directory: &str,
+) -> Option<String> {
+    static REMOTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^[a-z][a-z0-9+.-]*://|^git@").unwrap_or_else(|_| unreachable!())
+    });
+    let context = match build {
+        PhpValue::Str(s) => s.as_str(),
+        PhpValue::Array(_) => match get(build, "context") {
+            Some(PhpValue::Str(s)) => s.as_str(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if context.is_empty()
+        || context.starts_with('/')
+        || context.contains('$')
+        || REMOTE.is_match(context)
+    {
+        return None;
+    }
+    let mut depth: i64 = 0;
+    for segment in format!("{}/{context}", base_directory.trim_matches('/')).split('/') {
+        if segment == ".." {
+            depth -= 1;
+            if depth < 0 {
+                return Some(context.to_owned());
+            }
+        } else if !segment.is_empty() && segment != "." {
+            depth += 1;
+        }
+    }
+    None
+}
+
+/// `ensure_compose_build_contexts_inside_repository($composeFile)` (v4.7.9, 16f68d80d): the
+/// message that stops the deployment before the build when a build context points outside the
+/// cloned repository. Such a build always fails, and Docker only reports an unclear `lstat`
+/// error. A custom build command with its own project directory resolves the contexts from there.
+fn compose_build_context_error(
+    services: &[(Key, PhpValue)],
+    base_directory: &str,
+    compose_location: &str,
+    custom_build_command: Option<&str>,
+) -> Option<String> {
+    if custom_build_command.is_some_and(|c| c.contains("--project-directory")) {
+        return None;
+    }
+    let base = format!("/{}", base_directory.trim_matches('/'));
+    for (name, service) in services {
+        let Some(context) =
+            get(service, "build").and_then(|b| compose_build_context_outside_repository(b, &base))
+        else {
+            continue;
+        };
+        let service_name = name.as_string();
+        let mut message = format!(
+            "The build context \"{context}\" of service \"{service_name}\" is outside the repository. Coolify runs Docker Compose in the base directory ({base}), not in the directory of the Compose file, so relative paths resolve from the base directory."
+        );
+        // `trim(dirname($this->docker_compose_location), '/')`.
+        let directory = compose_location
+            .rfind('/')
+            .map_or("", |i| &compose_location[..i])
+            .trim_matches('/');
+        if directory.is_empty() {
+            message.push_str(" Change the build context so that it stays inside the repository.");
+        } else {
+            let file = compose_location
+                .rsplit('/')
+                .next()
+                .unwrap_or(compose_location);
+            message.push_str(&format!(
+                " If the paths in the file are relative to the Compose file, set Base Directory to {}/{directory} and Docker Compose Location to /{file}.",
+                base.trim_end_matches('/')
+            ));
+        }
+        return Some(message);
+    }
+    None
+}
+
+/// `Application::MAX_DOCKER_COMPOSE_SIZE_BYTES`.
+const MAX_DOCKER_COMPOSE_SIZE_BYTES: usize = 5 * 1024 * 1024;
+
+/// `ApplicationDeploymentJob::pullRequestComposeFileReadCommand($path, $repositoryRoot)`
+/// (v4.7.9): prints the content of a regular file inside the repository, or a marker when the
+/// file is missing, a symbolic link (also through a linked directory), or larger than the size
+/// limit.
+fn pull_request_compose_file_read_command(path: &str, repository_root: &str) -> String {
+    [
+        format!(
+            "file={}; root={};",
+            quote(path),
+            quote(repository_root.trim_end_matches('/'))
+        ),
+        "if [ -L \"$file\" ]; then echo __COOLIFY_COMPOSE_SYMLINK__;".to_owned(),
+        "elif [ ! -f \"$file\" ]; then echo __COOLIFY_COMPOSE_NOT_FOUND__;".to_owned(),
+        "else case \"$(realpath \"$file\")\" in".to_owned(),
+        format!(
+            "\"$root\"/*) if [ \"$(stat -c %s \"$file\")\" -gt {MAX_DOCKER_COMPOSE_SIZE_BYTES} ]; then echo __COOLIFY_COMPOSE_TOO_LARGE__; else cat \"$file\"; fi ;;"
+        ),
+        "*) echo __COOLIFY_COMPOSE_SYMLINK__ ;;".to_owned(),
+        "esac; fi".to_owned(),
+    ]
+    .join(" ")
+}
+
+/// The `match ($compose)` of `loadPullRequestComposeFile()`: why the file that the read command
+/// printed cannot be used.
+fn pull_request_compose_file_problem(compose: &str) -> Option<&'static str> {
+    match compose {
+        "" => Some("is empty. Check that the file in the pull request has content."),
+        "__COOLIFY_COMPOSE_NOT_FOUND__" => Some(
+            "does not exist. Check if you used the right extension (.yaml or .yml) in the compose file name.",
+        ),
+        "__COOLIFY_COMPOSE_SYMLINK__" => Some(
+            "is a symbolic link. Coolify reads only regular files from the repository. Commit the file itself instead of a link to it.",
+        ),
+        "__COOLIFY_COMPOSE_TOO_LARGE__" => Some("exceeds the 5 MiB size limit."),
+        _ => None,
+    }
+}
+
 impl Run {
     /// `deploy_docker_compose_buildpack()`.
     pub(super) async fn deploy_docker_compose(&mut self) -> Step {
@@ -196,29 +433,16 @@ impl Run {
         self.prepare_builder_image().await?;
         self.check_git_if_build_needed().await?;
         self.clone_repository().await?;
-        if preserve {
-            self.sync_file_storages_with_repository().await?;
-        }
         self.generate_image_names();
         self.cleanup_git().await?;
         self.generate_build_env_variables().await?;
 
         // loadComposeFileForDeployment()
-        if let Err(e) = compose_parser::load_compose_file(&self.jobs, self.app.id, false).await {
-            return Err(match e {
-                LoadError::Deployment(message) => {
-                    let line = format!("Deployment stopped: {}", lcfirst(&html_decode(&message)));
-                    self.log(&line, "stderr", false).await;
-                    Fail::Error {
-                        message: line,
-                        code: 0,
-                        logged: true,
-                    }
-                }
-                other => Fail::new(other.message().to_owned()),
-            });
+        if self.uses_pull_request_compose_file() {
+            self.load_pull_request_compose_file().await?;
+        } else {
+            self.load_base_branch_compose_file().await?;
         }
-        self.reload_app().await?;
         self.image_scan_forget_stale_compose_image_overrides().await;
 
         let raw_mode = self.app.setting_bool("is_raw_compose_deployment_enabled");
@@ -236,14 +460,27 @@ impl Run {
             }
             (raw, None)
         } else {
-            let mut parsed = compose_parser::application_parser(
-                &self.jobs,
-                self.app.id,
-                self.b.pull_request_id,
-                Some(&self.commit),
-            )
-            .await
-            .map_err(Fail::new)?;
+            let mut parsed = match self.b.pull_request_compose.clone() {
+                // `$this->application->usesPullRequestComposeFile`: the parser reads the rows of
+                // the application and does not change them.
+                Some(compose) => compose_parser::application_parser_with_pull_request_compose(
+                    &self.jobs,
+                    self.app.id,
+                    self.b.pull_request_id,
+                    Some(&self.commit),
+                    compose,
+                )
+                .await
+                .map_err(Fail::new)?,
+                None => compose_parser::application_parser(
+                    &self.jobs,
+                    self.app.id,
+                    self.b.pull_request_id,
+                    Some(&self.commit),
+                )
+                .await
+                .map_err(Fail::new)?,
+            };
             // `parseComposeFileForDeployment()`: no services means the file could not be parsed; an
             // empty file would fail later with Docker's unclear "no service selected".
             if parsed.services().is_empty() {
@@ -260,13 +497,29 @@ impl Run {
             for w in parsed.warnings.clone() {
                 self.log(&format!("Warning: {w}"), "stderr", false).await;
             }
-            self.reload_app().await?;
-            // Always add .env file to services
-            if let Some(services) = parsed.services_mut() {
-                for (_, service) in services.iter_mut() {
-                    service.set("env_file", PhpValue::strings([ENV_FILE]));
+            // `previewSharedNetworkHostnameWarnings()` (v4.7.9, 4ef73d26a).
+            if self.b.is_preview() {
+                let preview_values: Vec<(String, String)> = self
+                    .variables()
+                    .await?
+                    .into_iter()
+                    .filter(|v| v.is_preview)
+                    .map(|v| (v.key, v.value.unwrap_or_default()))
+                    .collect();
+                for w in preview_shared_network_hostname_warnings(
+                    self.app
+                        .str("compose_parsing_version")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    self.app.setting_bool("connect_to_docker_network"),
+                    self.app.str("docker_compose_raw"),
+                    &preview_values,
+                ) {
+                    self.log(&format!("Warning: {w}"), "stderr", false).await;
                 }
             }
+            self.reload_app().await?;
+            self.with_repository_env_files(&mut parsed).await?;
             // Add build secrets to compose file if enabled and BuildKit is supported
             if self.b.secrets_supported && !self.b.build_secrets.is_empty() {
                 self.add_build_secrets_to_compose(&mut parsed).await?;
@@ -278,6 +531,7 @@ impl Run {
             self.b.compose_build_env = Some(build_env);
             (parsed.to_yaml(4), Some(parsed))
         };
+        self.sync_preserved_storage_types_with_repository().await?;
         self.generated_compose = Some(yaml.clone());
         let (dep, w, loc) = (
             self.dep.clone(),
@@ -299,6 +553,9 @@ impl Run {
         if reuse {
             self.b.skip_build = true;
         } else {
+            // v4.7.9: a restart keeps the cache on to reuse the images, so set it again for the
+            // build.
+            self.b.force_rebuild = self.b.force_rebuild || self.b.disable_build_cache;
             self.build_compose_images(compose_file.as_ref()).await?;
         }
 
@@ -330,14 +587,26 @@ impl Run {
         Ok(())
     }
 
-    /// The loop over `fileStorages` after the clone: a file storage follows what the path is in
-    /// the repository.
-    async fn sync_file_storages_with_repository(&mut self) -> Step {
+    /// `syncPreservedStorageTypesWithRepository()` (v4.7.9): with a preserved repository, a file
+    /// storage that is a directory in the checkout becomes a directory storage, and the other way
+    /// around. It runs after the Compose parse, so it also sees the storages that the first
+    /// deployment creates. A preview checks out the code of its pull request, so it changes only
+    /// its own copy on the server and never saves the row of the application. A preview without
+    /// its own path shares the production files and skips this.
+    async fn sync_preserved_storage_types_with_repository(&mut self) -> Step {
         use coolify_db::servers::ColumnValue;
         use coolify_db::storages::{StorageKind, save_dirty};
+        if !self.app.setting_bool("is_preserve_repository_enabled") {
+            return Ok(());
+        }
+        let is_preview = self.b.is_preview();
+        let app_workdir = self.app_workdir();
         let (files, owner) = self.file_storages().await?;
         for mut file in files {
-            let real_path = file.fs_path.replace(&self.cfg, &self.workdir);
+            if is_preview && file.preview_pull_request_id == 0 {
+                continue;
+            }
+            let real_path = file.fs_path.replace(&app_workdir, &self.workdir);
             let key = format!("file_stat_{}", file.id);
             self.exec(vec![
                 Cmd::new(in_docker(
@@ -371,15 +640,17 @@ impl Run {
             } else {
                 continue;
             };
-            save_dirty(
-                &self.jobs.0.db,
-                StorageKind::File,
-                file.id,
-                &dirty,
-                super::now(),
-            )
-            .await
-            .map_err(|e| Fail::new(e.to_string()))?;
+            if !is_preview {
+                save_dirty(
+                    &self.jobs.0.db,
+                    StorageKind::File,
+                    file.id,
+                    &dirty,
+                    super::now(),
+                )
+                .await
+                .map_err(|e| Fail::new(e.to_string()))?;
+            }
             // On the server the application runs on (`$this->mainServer`), at the paths of this
             // deployment (`forPullRequest()`).
             self.jobs
@@ -394,12 +665,171 @@ impl Run {
         Ok(())
     }
 
-    /// `$this->application->refresh()` after the parser wrote its columns.
+    /// `loadComposeFileForDeployment()` without the Compose file of the pull request: the file of
+    /// the base branch (`Application::loadComposeFile(isInit: false)`), with the reason when this
+    /// is a preview.
+    async fn load_base_branch_compose_file(&mut self) -> Step {
+        if self.b.is_preview() {
+            let reason = if self.app.setting_bool("is_raw_compose_deployment_enabled") {
+                "raw Compose deployments are on"
+            } else if self.has_public_pr_deployments() {
+                "public PR deployments are on, and a pull request from a fork could add host mounts to it"
+            } else {
+                "Coolify does not know that the branch of the pull request is in this repository. A pull request from a fork could add host mounts to it"
+            };
+            let branch = self.app.str("git_branch").unwrap_or_default().to_owned();
+            self.info(&format!(
+                "This preview uses the Docker Compose file of the {branch} branch, because {reason}."
+            ))
+            .await;
+        }
+        if let Err(e) = compose_parser::load_compose_file(&self.jobs, self.app.id, false).await {
+            return Err(match e {
+                LoadError::Deployment(message) => {
+                    // Deployment logs escape HTML themselves, so undo the escaping that error
+                    // toasts need.
+                    self.stop_compose_deployment(&lcfirst(&html_decode(&message)))
+                        .await
+                }
+                other => Fail::new(other.message().to_owned()),
+            });
+        }
+        self.reload_app().await
+    }
+
+    /// `usesPullRequestComposeFile()` (v4.7.9): the branch of a pull request in the repository
+    /// itself is as trusted as the base branch, so its Compose file can deploy. A fork could add
+    /// host mounts or privileged services. Only the webhooks and the pull request list know where
+    /// the branch is (`ApplicationPreview::$is_same_repository`); a preview added by hand or
+    /// through the API, and every public preview, use the file of the base branch.
+    fn uses_pull_request_compose_file(&self) -> bool {
+        self.b.is_preview()
+            && self
+                .b
+                .preview
+                .as_ref()
+                .and_then(|p| p.get("is_same_repository"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && !self.has_public_pr_deployments()
+            && !self.app.setting_bool("is_raw_compose_deployment_enabled")
+    }
+
+    /// `loadPullRequestComposeFile()` (v4.7.9): reads the Compose file from the checkout of the
+    /// pull request. The file is used only by this deployment: it is set on the model of the job
+    /// and not saved, so the application keeps the file of the base branch, and the parser does
+    /// not write the Compose fields, variables, or file storages of the application.
+    async fn load_pull_request_compose_file(&mut self) -> Step {
+        let display_path = format!(
+            "{}{}",
+            self.app
+                .str("base_directory")
+                .unwrap_or_default()
+                .trim_end_matches('/'),
+            self.b.compose_location
+        );
+        let basedir = format!("/artifacts/{}", self.dep);
+        let read = pull_request_compose_file_read_command(
+            &format!("{}{}", self.workdir, self.b.compose_location),
+            &basedir,
+        );
+        self.saved.remove("pull_request_compose_file");
+        self.exec(vec![
+            Cmd::new(in_docker(&self.dep, &read))
+                .hidden()
+                .save("pull_request_compose_file", true),
+        ])
+        .await?;
+        let mut compose = self
+            .saved
+            .get("pull_request_compose_file")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+
+        let mut problem = pull_request_compose_file_problem(&compose).map(str::to_owned);
+        if problem.is_none() && compose_parser::include::has_includes(&compose) {
+            let target = std::sync::Arc::clone(&self.target);
+            let base_directory = self
+                .app
+                .str("base_directory")
+                .unwrap_or_default()
+                .trim_matches('/')
+                .to_owned();
+            let flattener = compose_parser::include::Flattener {
+                jobs: &self.jobs,
+                target: &target,
+                checkout_directory: basedir.clone(),
+                flat_directory: format!("/tmp/{}-compose-include", self.dep),
+                container: Some(self.dep.clone()),
+            };
+            match flattener
+                .flatten(display_path.trim_start_matches('/'), &base_directory)
+                .await
+            {
+                Ok(flattened) => compose = flattened,
+                Err(compose_parser::include::IncludeError::Rejected(m)) => {
+                    problem = Some(format!(
+                        "has an include that Coolify cannot use, so Coolify did not load it. {m}"
+                    ));
+                }
+                // A `RuntimeException` fails the deployment with its message.
+                Err(compose_parser::include::IncludeError::Command(m)) => {
+                    return Err(Fail::new(m));
+                }
+            }
+        }
+        if problem.is_none()
+            && let Err(e) =
+                compose_parser::validate::validate_docker_compose_for_injection(&compose)
+        {
+            problem = Some(format!(
+                "is not safe to use, so Coolify did not load it. {e}"
+            ));
+        }
+        if let Some(problem) = problem {
+            let reason = format!(
+                "the Docker Compose file at {display_path} (pull request #{}) {problem}",
+                self.b.pull_request_id
+            );
+            return Err(self.stop_compose_deployment(&reason).await);
+        }
+
+        self.app
+            .raw
+            .insert("docker_compose_raw".into(), Value::String(compose.clone()));
+        self.b.pull_request_compose = Some(compose);
+        self.info(&format!(
+            "Using the Docker Compose file at {display_path} of pull request #{}.",
+            self.b.pull_request_id
+        ))
+        .await;
+        Ok(())
+    }
+
+    /// `stopComposeDeployment($reason)`: logs `Deployment stopped: {reason}` and fails with it
+    /// (`DeploymentException::alreadyLogged`).
+    async fn stop_compose_deployment(&self, reason: &str) -> Fail {
+        let line = format!("Deployment stopped: {reason}");
+        self.log(&line, "stderr", false).await;
+        Fail::Error {
+            message: line,
+            code: 0,
+            logged: true,
+        }
+    }
+
+    /// `$this->application->refresh()` after the parser wrote its columns. The Compose file of a
+    /// pull request stays on the model of the job (`syncOriginalAttribute('docker_compose_raw')`).
     async fn reload_app(&mut self) -> Step {
-        let fresh = apps::find_by_id(&self.jobs.0.db, self.app.id)
+        let mut fresh = apps::find_by_id(&self.jobs.0.db, self.app.id)
             .await
             .map_err(|e| Fail::new(e.to_string()))?
             .ok_or_else(|| Fail::new("Application not found."))?;
+        if let Some(compose) = &self.b.pull_request_compose {
+            fresh
+                .raw
+                .insert("docker_compose_raw".into(), Value::String(compose.clone()));
+        }
         self.app = fresh;
         self.b.variables = None;
         Ok(())
@@ -519,6 +949,17 @@ impl Run {
 
     /// `build_docker_compose_images($composeFile, $buildEnvironment)`.
     async fn build_compose_images(&mut self, compose: Option<&ParsedCompose>) -> Step {
+        // `ensure_compose_build_contexts_inside_repository($composeFile)` (v4.7.9).
+        if let Some(compose) = compose
+            && let Some(message) = compose_build_context_error(
+                compose.services(),
+                self.app.str("base_directory").unwrap_or_default(),
+                &self.b.compose_location,
+                self.app.str("docker_compose_custom_build_command"),
+            )
+        {
+            return Err(Fail::new(message));
+        }
         // A raw Compose file is a string for upstream: no services, only the checks before the loop.
         let raw = ParsedCompose::empty();
         self.modify_dockerfiles_for_compose(compose.unwrap_or(&raw))
@@ -554,6 +995,10 @@ impl Run {
                     self.info("Adding build arguments to custom Docker Compose build command.")
                         .await;
                 }
+            }
+            // v4.7.9 (809d110eb): a forced rebuild turns off the build cache of a custom command too.
+            if self.b.force_rebuild && !has_no_cache_flag(&build) {
+                build = inject_build_args(&build, "--no-cache");
             }
             let dep = self.dep.clone();
             let result = self
@@ -805,6 +1250,153 @@ impl Run {
         Ok(compose_service_url_values(domains.as_deref(), &stored))
     }
 
+    /// `withRepositoryEnvFiles($composeFile)` (v4.7.9, e457a9061): gives each Compose service its
+    /// env files from the repository, then Coolify's env file, so Coolify variables override the
+    /// defaults in them. A relative path is read from the directory of the Compose file, as Docker
+    /// Compose does on a local machine, and is written from the project directory. Coolify skips a
+    /// file that is not in the repository (such as a gitignored local file), because Docker
+    /// Compose stops when an env file is missing.
+    async fn with_repository_env_files(&mut self, parsed: &mut ParsedCompose) -> Step {
+        use compose_parser::env::{
+            compose_env_file_entries, compose_env_file_entry_path, compose_env_file_project_path,
+            compose_env_files_with_coolify_env, is_coolify_compose_env_file,
+        };
+        let version: i64 = self
+            .app
+            .str("compose_parsing_version")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if version < 3 {
+            // Legacy parser versions are frozen: their services get only Coolify's env file.
+            if let Some(services) = parsed.services_mut() {
+                for (_, service) in services.iter_mut() {
+                    service.set("env_file", PhpValue::strings([ENV_FILE]));
+                }
+            }
+            return Ok(());
+        }
+        // `trim(dirname($this->docker_compose_location), '/')`.
+        let location = self.b.compose_location.clone();
+        let compose_directory = location
+            .rfind('/')
+            .map_or("", |i| &location[..i])
+            .trim_matches('/')
+            .to_owned();
+        let mut candidates: Vec<String> = Vec::new();
+        for (_, service) in parsed.services() {
+            for entry in compose_env_file_entries(get(service, "env_file")) {
+                if is_coolify_compose_env_file(&entry) {
+                    continue;
+                }
+                if let Some(path) = compose_env_file_project_path(
+                    &compose_env_file_entry_path(&entry),
+                    &compose_directory,
+                ) && !candidates.contains(&path)
+                {
+                    candidates.push(path);
+                }
+            }
+        }
+        let existing = self.existing_repository_files(&candidates).await?;
+        let mut skipped: Vec<String> = Vec::new();
+        if let Some(services) = parsed.services_mut() {
+            for (name, service) in services.iter_mut() {
+                let mut env_files: Vec<(Key, PhpValue)> = Vec::new();
+                for entry in compose_env_file_entries(get(service, "env_file")) {
+                    if is_coolify_compose_env_file(&entry) {
+                        continue;
+                    }
+                    let entry_path = compose_env_file_entry_path(&entry);
+                    let Some(path) = compose_env_file_project_path(&entry_path, &compose_directory)
+                        .filter(|p| existing.contains(p))
+                    else {
+                        skipped.push(format!(
+                            "Warning: the env_file {entry_path} of service {} is not a file in the repository. Coolify skips it.",
+                            name.as_string()
+                        ));
+                        continue;
+                    };
+                    let kept = match entry {
+                        PhpValue::Array(mut items) => {
+                            compose_parser::php::put_str(&mut items, "path", PhpValue::Str(path));
+                            PhpValue::Array(items)
+                        }
+                        _ => PhpValue::Str(path),
+                    };
+                    let index = i64::try_from(env_files.len()).unwrap_or_default();
+                    env_files.push((Key::Int(index), kept));
+                }
+                service.set(
+                    "env_file",
+                    PhpValue::list(compose_env_files_with_coolify_env(Some(&PhpValue::Array(
+                        env_files,
+                    )))),
+                );
+            }
+        }
+        for line in skipped {
+            self.log(&line, "stderr", false).await;
+        }
+        Ok(())
+    }
+
+    /// `existingRepositoryFiles($paths)` (v4.7.9): the paths (from the repository directory) that
+    /// are regular files inside the repository. A symlink counts only when its target is inside
+    /// the repository too.
+    async fn existing_repository_files(&mut self, paths: &[String]) -> Result<Vec<String>, Fail> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workdir = quote(&self.workdir);
+        let quoted = paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+        let dep = self.dep.clone();
+        self.saved.remove("repository_env_files");
+        self.exec(vec![
+            Cmd::new(in_docker(
+                &dep,
+                &format!(
+                    "wd=$(readlink -f {workdir}); for p in {quoted}; do r=$(readlink -f \"$wd/$p\") && [ -f \"$r\" ] && case \"$r\" in \"$wd\"/*) echo \"$p\";; esac; done; true"
+                ),
+            ))
+            .hidden()
+            .ignore_errors()
+            .save("repository_env_files", true),
+        ])
+        .await?;
+        Ok(self
+            .saved
+            .get("repository_env_files")
+            .map(|out| {
+                out.split('\n')
+                    .map(|l| {
+                        l.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
+                            .to_owned()
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The pull request id of the `SERVICE_NAME_*` values (`previewComposeServiceNameVariables()`,
+    /// v4.7.9): a preview names its services `<name>-pr-<id>` only when it renames them
+    /// (`Application::renamesPreviewComposeServices()`).
+    pub(super) fn preview_service_name_pull_request_id(&self) -> i64 {
+        let renames = compose_parser::env::renames_preview_compose_services_in(
+            self.app
+                .str("compose_parsing_version")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            self.app.setting_bool("connect_to_docker_network"),
+            self.app.str("docker_compose_raw"),
+        );
+        if self.b.is_preview() && renames {
+            self.b.pull_request_id
+        } else {
+            0
+        }
+    }
+
     /// The Docker Compose part of `generate_runtime_environment_variables()`.
     async fn compose_runtime_env(&mut self) -> Result<ComposeEnv, Fail> {
         let mut lines = Vec::new();
@@ -819,14 +1411,12 @@ impl Run {
             }
             .unwrap_or_default()
             .to_owned();
+        let suffix_id = self.preview_service_name_pull_request_id();
         for name in compose_parser::service_names(&compose_text) {
             lines.push(format!(
                 "SERVICE_NAME_{}={}",
                 name.replace(['-', '.'], "_").to_uppercase(),
-                compose_parser::volumes::add_preview_deployment_suffix(
-                    &name,
-                    self.b.pull_request_id
-                )
+                compose_parser::volumes::add_preview_deployment_suffix(&name, suffix_id)
             ));
         }
         // Generated SERVICE_* variables and blank variables Compose unsets stay out of the file.
@@ -1301,6 +1891,189 @@ pub(crate) fn compose_service_url_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PreviewPullRequestComposeFileTest`: why the Compose file of a pull request cannot be used.
+    #[test]
+    fn pull_request_compose_file_problems() {
+        assert_eq!(
+            pull_request_compose_file_problem(""),
+            Some("is empty. Check that the file in the pull request has content.")
+        );
+        assert!(
+            pull_request_compose_file_problem("__COOLIFY_COMPOSE_NOT_FOUND__")
+                .is_some_and(|p| p.starts_with("does not exist."))
+        );
+        assert!(
+            pull_request_compose_file_problem("__COOLIFY_COMPOSE_SYMLINK__")
+                .is_some_and(|p| p.starts_with("is a symbolic link."))
+        );
+        assert_eq!(
+            pull_request_compose_file_problem("__COOLIFY_COMPOSE_TOO_LARGE__"),
+            Some("exceeds the 5 MiB size limit.")
+        );
+        assert_eq!(
+            pull_request_compose_file_problem("services:\n  web:\n    image: nginx\n"),
+            None
+        );
+    }
+
+    /// `pullRequestComposeFileReadCommand()`.
+    #[test]
+    fn pull_request_compose_file_read_command_matches_upstream() {
+        assert_eq!(
+            pull_request_compose_file_read_command(
+                "/artifacts/d/docker-compose.yml",
+                "/artifacts/d/"
+            ),
+            "file='/artifacts/d/docker-compose.yml'; root='/artifacts/d'; if [ -L \"$file\" ]; then echo __COOLIFY_COMPOSE_SYMLINK__; elif [ ! -f \"$file\" ]; then echo __COOLIFY_COMPOSE_NOT_FOUND__; else case \"$(realpath \"$file\")\" in \"$root\"/*) if [ \"$(stat -c %s \"$file\")\" -gt 5242880 ]; then echo __COOLIFY_COMPOSE_TOO_LARGE__; else cat \"$file\"; fi ;; *) echo __COOLIFY_COMPOSE_SYMLINK__ ;; esac; fi"
+        );
+    }
+
+    /// `PreviewPullRequestComposeFileTest`: the checkout read prints only regular files inside
+    /// the repository (GNU `stat -c`, so Linux only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pull_request_compose_file_read_prints_only_regular_files_inside_the_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let r = root_path.to_str().unwrap().to_owned();
+        std::fs::write(root_path.join("docker-compose.yml"), "services: {}\n").unwrap();
+        std::fs::write(outside.path().join("docker-compose.yml"), "outside").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("docker-compose.yml"),
+            root_path.join("link.yml"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root_path.join("linked-dir")).unwrap();
+        std::fs::write(
+            root_path.join("large.yml"),
+            "a".repeat(MAX_DOCKER_COMPOSE_SIZE_BYTES + 1),
+        )
+        .unwrap();
+        let read = |path: &str| {
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(pull_request_compose_file_read_command(
+                    &format!("{r}{path}"),
+                    &r,
+                ))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(read("/docker-compose.yml"), "services: {}\n");
+        assert_eq!(read("/missing.yml"), "__COOLIFY_COMPOSE_NOT_FOUND__\n");
+        assert_eq!(read("/link.yml"), "__COOLIFY_COMPOSE_SYMLINK__\n");
+        assert_eq!(
+            read("/linked-dir/docker-compose.yml"),
+            "__COOLIFY_COMPOSE_SYMLINK__\n"
+        );
+        assert_eq!(read("/large.yml"), "__COOLIFY_COMPOSE_TOO_LARGE__\n");
+    }
+
+    /// `previewSharedNetworkHostnameWarnings()` (v4.7.9).
+    #[test]
+    fn previews_on_a_shared_network_warn_about_service_hostnames() {
+        let compose = "services:\n  db:\n    image: postgres\n  web:\n    image: app\n    environment:\n      - DATABASE_URL=postgres://user@db:5432/app\n      - CACHE=other\nnetworks:\n  shared:\n    external: true\n";
+        let warnings = preview_shared_network_hostname_warnings(
+            3,
+            false,
+            Some(compose),
+            &[("DB_HOST".to_owned(), "db".to_owned())],
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "This preview shares a network with production. The variable DB_HOST uses the service name \"db\" as a hostname, which can reach the production container. Use ${SERVICE_NAME_DB} as the hostname instead.".to_owned(),
+                "This preview shares a network with production. The variable DATABASE_URL uses the service name \"db\" as a hostname, which can reach the production container. Use ${SERVICE_NAME_DB} as the hostname instead.".to_owned(),
+            ]
+        );
+        // Without a shared network the preview does not rename its services: no warnings.
+        let own = "services:\n  db:\n    image: postgres\n";
+        assert!(
+            preview_shared_network_hostname_warnings(
+                3,
+                false,
+                Some(own),
+                &[("H".into(), "db".into())]
+            )
+            .is_empty()
+        );
+        assert!(uses_service_hostname("db:5432", "db"));
+        assert!(uses_service_hostname("http://db/", "db"));
+        assert!(uses_service_hostname("postgres://u@db", "db"));
+        assert!(!uses_service_hostname("dbx", "db"));
+        assert!(!uses_service_hostname("http://dbx/", "db"));
+    }
+
+    fn services(yaml: &str) -> Vec<(Key, PhpValue)> {
+        match coolify_compat::yaml_parse::parse(yaml, 50) {
+            Ok(PhpValue::Array(items)) => {
+                match items.into_iter().find(|(k, _)| k.as_string() == "services") {
+                    Some((_, PhpValue::Array(s))) => s,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `ensure_compose_build_contexts_inside_repository()` (v4.7.9, 16f68d80d).
+    #[test]
+    fn build_contexts_must_stay_inside_the_repository() {
+        let compose = services(
+            "services:\n  api:\n    build: ../api\n  web:\n    build:\n      context: ./web\n",
+        );
+        assert_eq!(
+            compose_build_context_error(&compose, "/", "/docker-compose.yaml", None).as_deref(),
+            Some(
+                "The build context \"../api\" of service \"api\" is outside the repository. Coolify runs Docker Compose in the base directory (/), not in the directory of the Compose file, so relative paths resolve from the base directory. Change the build context so that it stays inside the repository."
+            )
+        );
+        assert_eq!(
+            compose_build_context_error(&compose, "/", "/deploy/docker-compose.yaml", None)
+                .as_deref(),
+            Some(
+                "The build context \"../api\" of service \"api\" is outside the repository. Coolify runs Docker Compose in the base directory (/), not in the directory of the Compose file, so relative paths resolve from the base directory. If the paths in the file are relative to the Compose file, set Base Directory to /deploy and Docker Compose Location to /docker-compose.yaml."
+            )
+        );
+        // From a base directory one level down, `../api` is inside the repository.
+        assert_eq!(
+            compose_build_context_error(&compose, "/app", "/docker-compose.yaml", None),
+            None
+        );
+        // A custom build command with its own project directory is not checked.
+        assert_eq!(
+            compose_build_context_error(
+                &compose,
+                "/",
+                "/docker-compose.yaml",
+                Some("docker compose --project-directory /x build")
+            ),
+            None
+        );
+        // Absolute, variable and remote contexts are not checked.
+        let other = services(
+            "services:\n  a:\n    build: /abs\n  b:\n    build: ${CTX}/..\n  c:\n    build: https://github.com/o/r.git\n",
+        );
+        assert_eq!(
+            compose_build_context_error(&other, "/", "/docker-compose.yaml", None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_no_cache_flag_is_found_as_a_word() {
+        assert!(has_no_cache_flag("docker compose build --no-cache"));
+        assert!(has_no_cache_flag(
+            "docker compose build --no-cache=true web"
+        ));
+        assert!(!has_no_cache_flag(
+            "docker compose build --no-cache-filter x"
+        ));
+        assert!(!has_no_cache_flag("docker compose build"));
+    }
 
     #[test]
     fn service_url_variables_keep_the_stored_port_suffixed_forms() {

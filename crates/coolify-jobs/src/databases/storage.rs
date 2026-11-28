@@ -189,7 +189,9 @@ impl Jobs {
                 )),
                 None => commands.push(format!("touch {escaped}")),
             }
-            commands.push(format!("chmod +x {escaped}"));
+            // `chmod a+rx` (v4.7.9, 7c0134edf): `+x` follows the server umask, so a strict umask
+            // leaves the file unreadable for a non-root container user.
+            commands.push(format!("chmod a+rx {escaped}"));
             if let Some(chown) = parts::str_of(row, "chown").filter(|c| !c.is_empty()) {
                 commands.push(format!("chown -- {} {escaped}", quote(chown)));
             }

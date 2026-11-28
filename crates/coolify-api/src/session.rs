@@ -387,21 +387,104 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
     cookie_value(headers, COOKIE)
 }
 
+/// The suffix of the session cookie names on plain HTTP (`Str::finish(config('session.cookie'),
+/// '_http')` of `TrustProxies`, 4.7.7).
+const PLAIN_HTTP_SUFFIX: &str = "_http";
+
+/// The cookie header of a plain HTTP request with the names of its own cookies: the `_http`
+/// cookies are read as the session and guest cookies, and cookies with the HTTPS names (which a
+/// plain HTTP response cannot overwrite once an HTTPS visit set them Secure) are ignored.
+fn plain_http_request_cookies(raw: &str) -> String {
+    let http_session = format!("{COOKIE}{PLAIN_HTTP_SUFFIX}");
+    let http_guest = format!("{GUEST_COOKIE}{PLAIN_HTTP_SUFFIX}");
+    raw.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name == COOKIE || name == GUEST_COOKIE {
+                None
+            } else if name == http_session {
+                Some(format!("{COOKIE}={value}"))
+            } else if name == http_guest {
+                Some(format!("{GUEST_COOKIE}={value}"))
+            } else {
+                Some(pair.to_string())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A `Set-Cookie` of a plain HTTP response with the plain HTTP name of the session and guest
+/// cookies; other cookies keep theirs.
+fn plain_http_set_cookie(raw: &str) -> Option<String> {
+    [COOKIE, GUEST_COOKIE].iter().find_map(|name| {
+        raw.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(|rest| format!("{name}{PLAIN_HTTP_SUFFIX}={rest}"))
+    })
+}
+
 /// Marks every cookie `Secure` on a request that reached the trusted proxy over HTTPS (Laravel's
 /// `SESSION_SECURE_COOKIE=null`, which follows `Request::isSecure()`), so an instance behind its
 /// https domain gets Secure cookies without `COOLIFY_RS_SECURE_COOKIES`, and plain-http access
 /// on the IP keeps working.
+///
+/// `TrustProxies` (4.7.7): without `COOLIFY_RS_SECURE_COOKIES`, a plain HTTP request uses its own
+/// session cookie names (`coolify_rs_session_http`, `coolify_rs_guest_http`). A browser does not
+/// let plain HTTP overwrite the Secure cookies of an HTTPS visit to the same host, so shared names
+/// broke the sign-in on port 8000 after a visit over the domain (#4313).
 pub async fn secure_cookies_over_https(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let https = !state.secure_cookies
-        && req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|c| state.trusted_proxies.request_origin(c.0, req.headers()).0 == "https");
+    let origin_https = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| state.trusted_proxies.request_origin(c.0, req.headers()).0 == "https");
+    let https = !state.secure_cookies && origin_https == Some(true);
+    let plain_http = !state.secure_cookies && origin_https == Some(false);
+    if plain_http {
+        let raw: Vec<String> = req
+            .headers()
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        if !raw.is_empty() {
+            req.headers_mut().remove(header::COOKIE);
+            let renamed = plain_http_request_cookies(&raw.join("; "));
+            if !renamed.is_empty()
+                && let Ok(v) = HeaderValue::from_str(&renamed)
+            {
+                req.headers_mut().insert(header::COOKIE, v);
+            }
+        }
+    }
     let mut res = next.run(req).await;
+    if plain_http {
+        let cookies: Vec<HeaderValue> = res
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .cloned()
+            .collect();
+        if !cookies.is_empty() {
+            res.headers_mut().remove(header::SET_COOKIE);
+            for c in cookies {
+                let c = c
+                    .to_str()
+                    .ok()
+                    .and_then(plain_http_set_cookie)
+                    .and_then(|t| HeaderValue::from_str(&t).ok())
+                    .unwrap_or(c);
+                res.headers_mut().append(header::SET_COOKIE, c);
+            }
+        }
+    }
     if https {
         let cookies: Vec<HeaderValue> = res
             .headers()
@@ -527,6 +610,34 @@ fn bridge_abilities(role: Role, access: &Access) -> Abilities {
     Abilities::new(levels.iter().map(|l| l.as_str().to_string()).collect())
 }
 
+/// The abilities of the in-memory token of `UseSessionTeamApiToken` (4.7.7): owners and admins get
+/// read, write, deploy and read:sensitive; members the ones their access grants give (each grant
+/// level with the levels it includes).
+fn canvas_abilities(m: &Membership) -> Abilities {
+    let all = [
+        Ability::Read,
+        Ability::Write,
+        Ability::Deploy,
+        Ability::ReadSensitive,
+    ];
+    let Some(grants) = m.grants() else {
+        return Abilities::new(all.iter().map(|a| a.as_str().to_string()).collect());
+    };
+    let held: Vec<&str> = grants
+        .iter()
+        .flat_map(|g| g.levels.iter())
+        .flat_map(|l| l.includes().iter())
+        .map(|l| l.as_str())
+        .collect();
+    Abilities::new(
+        all.iter()
+            .map(|a| a.as_str())
+            .filter(|a| held.contains(a))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 /// UI abilities derived from the team role (`UseSessionTeamApiToken`).
 fn abilities_for(role: Role) -> Abilities {
     let list: &[Ability] = if role.is_admin() {
@@ -621,6 +732,17 @@ impl WebUser {
     pub fn switch_team(&self, state: &AppState, team: TeamId) {
         if team != self.team_id {
             state.sessions.set_team(&self.session_id, team);
+        }
+    }
+
+    /// `refreshSession($team)` with the persisted choice: `users.current_team_id` follows the
+    /// session team, except while an admin impersonates the user.
+    pub(crate) async fn refresh_session(&self, state: &AppState, team: TeamId) {
+        self.switch_team(state, team);
+        if state.sessions.impersonator(&self.session_id).is_none()
+            && let Err(e) = users::set_current_team(&state.db, self.user_id, team).await
+        {
+            tracing::warn!(error = %e, "could not persist current team");
         }
     }
 
@@ -928,6 +1050,13 @@ fn web_ctx(live: &Live, path: &str) -> Result<AuthCtx, ApiError> {
 }
 
 /// Whether the request carries a session cookie at all, valid or not.
+/// `Auth::logout()` and `session()->invalidate()` of the browser's current session, if any.
+pub(crate) fn end_browser_session(state: &AppState, headers: &HeaderMap) {
+    if let Some(id) = session_cookie(headers) {
+        state.sessions.remove(&id);
+    }
+}
+
 pub(crate) fn has_session_cookie(headers: &HeaderMap) -> bool {
     session_cookie(headers).is_some()
 }
@@ -1038,7 +1167,7 @@ pub async fn canvas_guard(State(state): State<AppState>, mut req: Request, next:
             team_id_raw: m.team_id.to_string(),
             role: m.role,
             can_read_sensitive: m.role.is_admin(),
-            abilities: abilities_for(m.role),
+            abilities: canvas_abilities(m),
             access,
         })
     }
@@ -1708,6 +1837,30 @@ mod tests {
         assert_eq!(session_cookie(&h).as_deref(), Some(id.as_str()));
         h.insert(header::COOKIE, format!("{COOKIE}=../etc").parse().unwrap());
         assert_eq!(session_cookie(&h), None);
+    }
+
+    #[test]
+    fn plain_http_uses_its_own_session_cookie_names() {
+        let id = "a".repeat(64);
+        // The `_http` cookies are the session; HTTPS-named ones are ignored on plain HTTP.
+        assert_eq!(
+            plain_http_request_cookies(&format!(
+                "x=1; {COOKIE}=old; {COOKIE}_http={id}; {GUEST_COOKIE}_http=g"
+            )),
+            format!("x=1; {COOKIE}={id}; {GUEST_COOKIE}=g")
+        );
+        assert_eq!(plain_http_request_cookies(&format!("{COOKIE}=old")), "");
+        assert_eq!(
+            plain_http_set_cookie(&format!("{COOKIE}={id}; Path=/; HttpOnly")).as_deref(),
+            Some(format!("{COOKIE}_http={id}; Path=/; HttpOnly").as_str())
+        );
+        assert_eq!(
+            plain_http_set_cookie(&format!("{GUEST_COOKIE}=g; Path=/")).as_deref(),
+            Some(format!("{GUEST_COOKIE}_http=g; Path=/").as_str())
+        );
+        assert_eq!(plain_http_set_cookie("other=1; Path=/"), None);
+        // A name that only starts with the session cookie's name is not renamed.
+        assert_eq!(plain_http_set_cookie(&format!("{COOKIE}x=1")), None);
     }
 
     #[test]

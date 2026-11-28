@@ -281,11 +281,11 @@ async fn git_commands(
                     parsed.host.unwrap_or_default(),
                 );
                 let repo_url = format!("{scheme}://x-access-token:{encoded}@{host}/{repository}");
-                let option = format!(
-                    "-c {}",
-                    escapeshellarg(&format!(
-                        "url.{scheme}://x-access-token:{encoded}@{host}/.insteadOf={scheme}://{host}/"
-                    ))
+                let option = crate::git_http::git_token_url_rewrite_options(
+                    &format!("{scheme}://x-access-token:{encoded}@{host}/"),
+                    &format!("{scheme}://{host}/"),
+                    &host,
+                    src.get("custom_user").and_then(Value::as_str),
                 );
                 clone = clone.replacen("git clone", &format!("git {option} clone"), usize::MAX);
                 GitCommands {
@@ -321,11 +321,11 @@ async fn git_commands(
                 .map_err(rt)?;
                 let encoded = rawurlencode(&token);
                 let (scheme, host, prefix) = crate::git_http::oauth_url_parts(&html_url);
-                let option = format!(
-                    "-c {}",
-                    escapeshellarg(&format!(
-                        "url.{scheme}://oauth2:{encoded}@{host}{prefix}/.insteadOf={scheme}://{host}{prefix}/"
-                    ))
+                let option = crate::git_http::git_token_url_rewrite_options(
+                    &format!("{scheme}://oauth2:{encoded}@{host}{prefix}/"),
+                    &format!("{scheme}://{host}{prefix}/"),
+                    crate::git_http::host_without_port(&host),
+                    src.get("custom_user").and_then(Value::as_str),
                 );
                 let repo_url =
                     format!("{scheme}://oauth2:{encoded}@{host}{prefix}/{repository}.git");
@@ -506,12 +506,7 @@ fn compose_file_read_commands(run: &Run<'_>, uuid: &str, git: &GitCommands) -> V
     let enter = if submodule_command.is_none() {
         String::new()
     } else {
-        [
-            "while sub=$(git ls-tree -r HEAD | while read -r mode type object path; do",
-            "if [ \"$mode\" = 160000 ]; then case \"$file\" in \"$path\"/*) echo \"$path\"; break ;; esac; fi; done) && [ -n \"$sub\" ];",
-            "do cd \"$sub\" || exit 1; file=\"${file#\"$sub\"/}\"; done;",
-        ]
-        .join(" ")
+        super::include::enter_submodule_script()
     };
     let read = [
         format!("file={};", escapeshellarg(&compose_file)),
@@ -529,8 +524,9 @@ fn compose_file_read_commands(run: &Run<'_>, uuid: &str, git: &GitCommands) -> V
     ]
     .join(" ");
     let mut cmds = vec![
-        format!("rm -rf /tmp/{uuid}"),
-        format!("mkdir -p /tmp/{uuid}"),
+        // v4.7.7: no `-p` and no `rm -rf` first: mkdir fails when the folder exists, so another
+        // user of the server cannot plant the folder or a symbolic link at the path before the clone.
+        format!("mkdir /tmp/{uuid}"),
         format!("cd /tmp/{uuid}"),
         format!(
             "sh -c {}",
@@ -669,6 +665,14 @@ pub async fn plan(jobs: &Jobs, run: &Run<'_>, uuid: &str) -> Result<LoadPlan, Lo
     } else {
         Kind::Other
     };
+    // `ensureGitSourceExists()` (v4.7.9).
+    if let Some(message) = crate::applications::deploy::git::missing_git_source_error(
+        matches!(kind, Kind::Other),
+        Some(source_type.as_str()),
+        source_id,
+    ) {
+        return Err(rt(message));
+    }
     let git = git_commands(
         jobs,
         run,
@@ -822,7 +826,7 @@ pub async fn load_compose_file(
         .map_err(|e| e.message);
     let read = if ls_remote.is_ok() {
         let refs: Vec<&str> = plan.read.iter().map(String::as_str).collect();
-        let result = jobs
+        let mut result = jobs
             .remote()
             .run(
                 &target,
@@ -831,6 +835,57 @@ pub async fn load_compose_file(
             )
             .await
             .map_err(|e| e.message);
+        // v4.7.9: a file with an `include` section is flattened from the checkout before the
+        // cleanup (`ComposeIncludeFlattener`).
+        if let Ok(Some(content)) = &result
+            && content != "__COOLIFY_COMPOSE_TOO_LARGE__"
+            && content.len() <= MAX_COMPOSE_BYTES
+            && super::include::has_includes(content)
+        {
+            let workdir = run
+                .app()
+                .str("base_directory")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_owned();
+            let compose_file = run
+                .app()
+                .str("docker_compose_location")
+                .unwrap_or_default()
+                .to_owned();
+            let flattener = super::include::Flattener {
+                jobs,
+                target: &target,
+                checkout_directory: format!("/tmp/{uuid}/checkout"),
+                flat_directory: format!("/tmp/{uuid}/flat"),
+                container: None,
+            };
+            match flattener
+                .flatten(
+                    format!("{workdir}{compose_file}").trim_start_matches('/'),
+                    workdir.trim_matches('/'),
+                )
+                .await
+            {
+                Ok(flattened) => result = Ok(Some(flattened)),
+                // A `RuntimeException` goes through the generic read failure.
+                Err(super::include::IncludeError::Command(m)) => result = Err(m),
+                Err(super::include::IncludeError::Rejected(m)) => {
+                    let _ = jobs
+                        .remote()
+                        .run_quiet(
+                            &target,
+                            &[plan.cleanup.as_str()],
+                            RunOptions::op("application.load_compose_file"),
+                        )
+                        .await;
+                    let branch = run.app().str("git_branch").unwrap_or_default().to_owned();
+                    return Err(LoadError::Deployment(php::html_escape(&format!(
+                        "The Docker Compose file at {workdir}{compose_file} (branch: {branch}) has an include that Coolify cannot use, so Coolify did not load it. {m}"
+                    ))));
+                }
+            }
+        }
         let _ = jobs
             .remote()
             .run_quiet(

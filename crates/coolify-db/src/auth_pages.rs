@@ -207,7 +207,9 @@ pub async fn reset_password(
     let mut tx = db.pool().begin().await?;
     sqlx::query(
         // `force_password_reset => false` (96ed09f0c): a reset password clears a forced reset.
-        "UPDATE users SET password = $1, remember_token = $2, force_password_reset = false, updated_at = $3 WHERE id = $4",
+        // 4.7.7: the reset link went to the mailbox, so its owner now holds the password
+        // (`created_by_invitation => false`).
+        "UPDATE users SET password = $1, remember_token = $2, force_password_reset = false, created_by_invitation = false, updated_at = $3 WHERE id = $4",
     )
     .bind(hash)
     .bind(remember_token)
@@ -475,5 +477,83 @@ pub async fn clear_created_before_identities(db: &Db, user_id: i64) -> DbResult<
     .bind(user_id)
     .execute(db.pool())
     .await?;
+    Ok(())
+}
+
+/// `users.created_by_invitation` (4.7.7): an invitation created the account and nobody has
+/// proven yet that they hold its mailbox.
+pub async fn created_by_invitation(db: &Db, user_id: i64) -> DbResult<bool> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT COALESCE(created_by_invitation, false) FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(db.pool())
+        .await?
+        .unwrap_or(false),
+    )
+}
+
+/// `OauthLoginService::claimInvitationAccount` (4.7.7): the first SSO identity of an unused
+/// invitation account removes its temporary password and verifies the email. A changed password
+/// ends the user's sessions and API tokens (`DeletesUserSessions`); the old password was set,
+/// so it always changes.
+pub async fn claim_invitation_account(
+    db: &Db,
+    user_id: i64,
+    remember_token: &str,
+    now: NaiveDateTime,
+) -> DbResult<()> {
+    db.ensure_writable()?;
+    let mut tx = db.pool().begin().await?;
+    let had_password: bool =
+        sqlx::query_scalar("SELECT password IS NOT NULL FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(false);
+    sqlx::query(
+        "UPDATE users SET password = NULL, remember_token = $2, force_password_reset = false, \
+         email_verified_at = $3, created_by_invitation = false, updated_at = $3 WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(remember_token)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if had_password {
+        crate::team_pages::revoke_user_tokens(&mut tx, user_id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `user:allow-sso-link` (4.7.7): removes the password, passkeys and two-factor authentication
+/// of an account that an invitation created, so its next SSO sign-in links it. `deleteAllSessions`
+/// revokes the user's API tokens; the sessions of coolify-rs end with the changed password.
+pub async fn allow_sso_link(
+    db: &Db,
+    user_id: i64,
+    remember_token: &str,
+    now: NaiveDateTime,
+) -> DbResult<()> {
+    db.ensure_writable()?;
+    let mut tx = db.pool().begin().await?;
+    sqlx::query("DELETE FROM passkeys WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE users SET password = NULL, remember_token = $2, force_password_reset = false, \
+         two_factor_secret = NULL, two_factor_recovery_codes = NULL, two_factor_confirmed_at = NULL, \
+         created_by_invitation = false, updated_at = $3 WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(remember_token)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    crate::team_pages::revoke_user_tokens(&mut tx, user_id).await?;
+    tx.commit().await?;
     Ok(())
 }

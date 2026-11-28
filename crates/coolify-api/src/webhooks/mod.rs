@@ -320,13 +320,15 @@ async fn queue_deployment(
     })
 }
 
-/// `ApplicationPreview::create([...])` when the pull request has no preview yet.
+/// `ApplicationPreview::create([...])` when the pull request has no preview yet, then
+/// `($found ?? $pr_app)->recordSameRepository($sameRepository)` (4.7.7).
 async fn ensure_preview(
     state: &AppState,
     a: &ApplicationRow,
     pull_request_id: i64,
     html_url: Option<&str>,
     git_type: &str,
+    same_repository: bool,
 ) -> Result<(), String> {
     let jobs = state
         .jobs
@@ -336,7 +338,52 @@ async fn ensure_preview(
         jobs.create_preview(a, pull_request_id, html_url.unwrap_or_default(), git_type)
             .await?;
     }
+    record_same_repository(state, a.id, pull_request_id, same_repository).await
+}
+
+/// `ApplicationPreview::recordSameRepository()` (4.7.7): whether the branch of the pull request is
+/// in the repository of the application. Only then does the preview deploy the Compose file of
+/// its pull request.
+async fn record_same_repository(
+    state: &AppState,
+    application_id: i64,
+    pull_request_id: i64,
+    same_repository: bool,
+) -> Result<(), String> {
+    state.db.ensure_writable().map_err(|e| e.to_string())?;
+    sqlx::query(
+        "UPDATE application_previews SET is_same_repository = $3, updated_at = $4 \
+         WHERE application_id = $1 AND pull_request_id = $2 AND deleted_at IS NULL \
+           AND is_same_repository IS DISTINCT FROM $3",
+    )
+    .bind(application_id)
+    .bind(i32::try_from(pull_request_id).unwrap_or(i32::MAX))
+    .bind(same_repository)
+    .bind(state.now())
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// `ValidatesPreviewDeploymentRepository::isPreviewFromSameRepository()` (4.7.7): only a branch
+/// in the repository itself deploys the Compose file of its pull request.
+pub(crate) fn is_preview_from_same_repository(
+    source: Option<&Value>,
+    target: Option<&Value>,
+) -> bool {
+    // `is_scalar()` and `(string)`.
+    let scalar = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(if *b { "1".to_owned() } else { String::new() }),
+        _ => None,
+    };
+    let (Some(source), Some(target)) = (scalar(source), scalar(target)) else {
+        return false;
+    };
+    let target = target.trim();
+    !target.is_empty() && target == source.trim()
 }
 
 /// The audit line of a queued webhook deployment.
@@ -359,9 +406,25 @@ fn header(headers: &HeaderMap, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_header, failure_dedup_window, payload, repository_pattern};
+    use super::{
+        event_header, failure_dedup_window, is_preview_from_same_repository, payload,
+        repository_pattern,
+    };
 
-    /// `auditLogWebhookFailure()`: `X-Forgejo-Event` comes after the Gitea header (4.7.5).
+    /// `isPreviewFromSameRepository()` (v4.7.7): only equal, non-empty repository ids match.
+    #[test]
+    fn a_preview_is_from_the_same_repository_only_with_equal_ids() {
+        use serde_json::{Value, json};
+        let same = |a: Value, b: Value| is_preview_from_same_repository(Some(&a), Some(&b));
+        assert!(same(json!(42), json!(42)));
+        assert!(same(json!("{abc}"), json!(" {abc} ")));
+        assert!(!same(json!(41), json!(42)));
+        assert!(!same(json!(""), json!("")));
+        assert!(!same(json!(null), json!(42)));
+        assert!(!same(json!([1]), json!([1])));
+        assert!(!is_preview_from_same_repository(None, Some(&json!(1))));
+    }
+
     #[test]
     fn the_event_header_of_a_failure() {
         let mut headers = axum::http::HeaderMap::new();

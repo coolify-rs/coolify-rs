@@ -40,8 +40,8 @@ static MAGIC_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"\$(\{?([a-zA-Z_\x{80}-\x{10FFFF}][a-zA-Z0-9_\x{80}-\x{10FFFF}]*)\}?)")
         .unwrap_or_else(|_| unreachable!())
 });
-static SHARED_PLACEHOLDER: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\{\{(.*?)\}\}").unwrap_or_else(|_| unreachable!()));
+/// `SHARED_VARIABLE_REFERENCE_PATTERN` (v4.7.9).
+use crate::databases::env::REFERENCE as SHARED_PLACEHOLDER;
 static LONG_BIND_DEFAULT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-[^}]*\}\n?\z")
         .unwrap_or_else(|_| unreachable!())
@@ -106,6 +106,9 @@ pub struct Run<'a> {
     env_cache: Option<Vec<EnvRow>>,
     warnings: Vec<String>,
     jobs: Jobs,
+    /// `$resource->usesPullRequestComposeFile` (v4.7.9): the Compose file is the one of the pull
+    /// request (`ApplicationDeploymentJob::loadPullRequestComposeFile()`).
+    uses_pull_request_compose_file: bool,
 }
 
 impl std::fmt::Debug for Run<'_> {
@@ -218,6 +221,7 @@ impl<'a> Run<'a> {
             env_cache: None,
             warnings: Vec::new(),
             jobs: jobs.clone(),
+            uses_pull_request_compose_file: false,
         })
     }
 
@@ -240,6 +244,35 @@ impl<'a> Run<'a> {
 
     pub(crate) fn set_docker_compose_raw(&mut self, raw: Option<String>) {
         self.attrs.docker_compose_raw = raw;
+    }
+
+    /// `ApplicationDeploymentJob::loadPullRequestComposeFile()` on the model of the job:
+    /// `$application->docker_compose_raw = $compose; syncOriginalAttribute('docker_compose_raw');
+    /// $application->usesPullRequestComposeFile = true`. A save keeps the file of the base branch.
+    pub(crate) fn use_pull_request_compose_file(&mut self, compose: String) {
+        self.attrs.docker_compose_raw = Some(compose.clone());
+        self.original.docker_compose_raw = Some(compose);
+        self.uses_pull_request_compose_file = true;
+    }
+
+    /// `$applicationVariable($attributes, $values)` of `applicationParser()` (v4.7.9): finds or
+    /// adds a variable of the application. With the Compose file of a pull request (`keeps`) it
+    /// only finds one.
+    async fn env_application_variable(
+        &mut self,
+        keeps: bool,
+        key: &str,
+        value: Option<Option<&str>>,
+        is_required: Option<bool>,
+    ) -> Result<Option<EnvRow>, String> {
+        if keeps {
+            return store::env_first(self.db, MORPH, self.app.id, key, false)
+                .await
+                .map_err(Self::db_err);
+        }
+        self.env_first_or_create(key, value, is_required)
+            .await
+            .map(Some)
     }
 
     pub(crate) fn docker_compose_domains(&self) -> Option<&str> {
@@ -520,6 +553,36 @@ impl<'a> Run<'a> {
             .and_then(|r| self.decrypt(r.value_encrypted.as_deref())))
     }
 
+    /// `$previewVariable->hasSameValueAs($resource->environment_variables()->where('key', $key)->first())`
+    /// (v4.7.9): the stored values are equal, or the resolved values are, so `{{team.KEY}}` and
+    /// `{{ team.KEY }}` are the same value (#12644). `preview`: the value of the preview variable.
+    async fn env_has_production_value(
+        &self,
+        key: &str,
+        preview: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(row) = store::env_first(self.db, MORPH, self.app.id, key, false)
+            .await
+            .map_err(Self::db_err)?
+        else {
+            return Ok(false);
+        };
+        let production = self.decrypt(row.value_encrypted.as_deref());
+        if production.as_deref() == preview {
+            return Ok(true);
+        }
+        // `resolveRealValue(escapeLegacyValue: false)`.
+        let production = match production {
+            Some(v) => Some(self.resolve_shared(&v, true).await?),
+            None => None,
+        };
+        let preview = match preview {
+            Some(v) => Some(self.resolve_shared(v, true).await?),
+            None => None,
+        };
+        Ok(production == preview)
+    }
+
     /// `$resource->environment_variables()->updateOrCreate(['key' => ...], ['value' => ..., 'is_preview' => false])`.
     async fn env_update_or_create(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
         let Some(row) = store::env_first(self.db, MORPH, self.app.id, key, false)
@@ -633,17 +696,11 @@ impl<'a> Run<'a> {
         let mut value = value
             .trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
             .to_owned();
-        let found: Vec<String> = SHARED_PLACEHOLDER
+        let found: Vec<(String, String, String)> = SHARED_PLACEHOLDER
             .captures_iter(&value)
-            .map(|c| c[1].to_owned())
+            .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
             .collect();
-        for shared in found {
-            let t = shared.trim();
-            let kind = match t.find('.') {
-                Some(p) => t[..p].to_owned(),
-                None => continue,
-            };
-            let variable = t[t.find('.').map_or(0, |p| p + 1)..].to_owned();
+        for (reference, kind, variable) in found {
             let id = match kind.as_str() {
                 "environment" => self.app.environment.get("id").and_then(Value::as_i64),
                 "project" => self.app.project.get("id").and_then(Value::as_i64),
@@ -673,10 +730,82 @@ impl<'a> Run<'a> {
                     .as_deref()
                     .and_then(|r| self.enc.decrypt_string(r).ok())
                     .unwrap_or_default();
-                value = value.replace(&format!("{{{{{shared}}}}}"), &plain);
+                value = value.replace(&reference, &plain);
             }
         }
         Ok(value)
+    }
+
+    /// `composeVolumeSourceVariables($resource, $isPreview)` (v4.7.9): the plain values of the
+    /// runtime variables, for `resolveComposeVolumeSourceVariables()`. A value with a variable or
+    /// vault reference is left out, because only Docker Compose can resolve it.
+    pub(crate) async fn compose_volume_source_variables(
+        &self,
+        is_preview: bool,
+    ) -> Result<validate::VolumeVariables, String> {
+        let rows =
+            store::compose_volume_variable_rows(self.db, MORPH, self.app.id, is_preview, true)
+                .await
+                .map_err(Self::db_err)?;
+        let mut out = validate::VolumeVariables::new();
+        for (key, cipher) in rows {
+            // `runtime_environment_variables()`: without the build-only buildpack control variables.
+            let is_control = key.starts_with("NIXPACKS_") || key.starts_with("RAILPACK_");
+            if is_control
+                && ![
+                    "NIXPACKS_PHP_ROOT_DIR",
+                    "NIXPACKS_PHP_FALLBACK_PATH",
+                    "NIXPACKS_SPA_OUTPUT_DIR",
+                    "RAILPACK_SKIP_MIGRATIONS",
+                ]
+                .contains(&key.as_str())
+            {
+                continue;
+            }
+            // `real_value`.
+            let value = match self.decrypt(cipher.as_deref()) {
+                Some(v) => self.resolve_shared(&v, true).await?,
+                None => String::new(),
+            };
+            if value.is_empty()
+                || value.contains('$')
+                || crate::integrations::secret_managers::contains_reference(Some(&value))
+            {
+                out.remove(&key);
+                continue;
+            }
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+
+    /// `keepSavedComposeNamedVolume($volume, $uuid, $variables, $originalResource, $resource)`
+    /// (v4.7.9): a short-syntax volume that v4.7.6 and older saved as a Docker volume stays that
+    /// volume while its storage entry exists, also when its variable now gives a host path. So
+    /// the data does not move after the upgrade.
+    async fn keep_saved_compose_named_volume(
+        &mut self,
+        volume: &str,
+        uuid: &str,
+        variables: &validate::VolumeVariables,
+    ) -> Result<bool, String> {
+        let Some(name) = volumes::compose_short_volume_saved_name(volume, uuid) else {
+            return Ok(false);
+        };
+        if !store::persistent_volume_exists(self.db, MORPH, self.app.id, &name)
+            .await
+            .map_err(Self::db_err)?
+        {
+            return Ok(false);
+        }
+        if let Some(host_path) = volumes::compose_short_volume_variable_host_path(volume, variables)
+        {
+            let warning = volumes::kept_named_volume_warning(&name, &host_path);
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        Ok(true)
     }
 
     /// `resolveComposeLongBindSource($source, $resource, $isPreview)`.
@@ -743,19 +872,6 @@ fn overrides_map(v: Option<&PhpValue>) -> BTreeMap<String, i64> {
     out
 }
 
-/// The loose `==` of `$value == $networkName || $key == $networkName`.
-fn network_matches(key: &Key, value: &PhpValue, name: &Key) -> bool {
-    let name_v = match name {
-        Key::Int(i) => PhpValue::Int(*i),
-        Key::Str(s) => PhpValue::Str(s.clone()),
-    };
-    let key_v = match key {
-        Key::Int(i) => PhpValue::Int(*i),
-        Key::Str(s) => PhpValue::Str(s.clone()),
-    };
-    php::loose_eq(value, &name_v) || php::loose_eq(&key_v, &name_v)
-}
-
 /// `applicationParser($resource, $pull_request_id, $preview_id, $commit)`.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn application_parser(
@@ -780,8 +896,14 @@ pub(crate) async fn application_parser(
         .and_then(|p| p.get("keeps_production_values"))
         .is_some_and(|v| v.as_bool() == Some(true));
     let is_public_pull_request = is_pull_request
+        // `$resource->settings?->hasPublicPrDeployments()` (v4.7.9): public PR deployments apply
+        // only while preview deployments are on.
+        && run.setting_default("is_preview_deployments_enabled", false)
         && run.setting_default("is_pr_deployments_public_enabled", false)
         && !keeps_production_values;
+    // The Compose file of a pull request deploys only that preview: it reads the rows of the
+    // application, but does not add or change them.
+    let keeps_application_rows = is_pull_request && run.uses_pull_request_compose_file;
     run.warnings.clear();
     let uuid = run.uuid();
     let Some(compose) = run
@@ -805,17 +927,32 @@ pub(crate) async fn application_parser(
     let service_names: Vec<String> = services.iter().map(|(k, _)| k.as_string()).collect();
     let mut top_volumes: Arr = php::collect(php::get(&yaml, "volumes"));
     let mut top_networks: Arr = php::collect(php::get(&yaml, "networks"));
+    // `$isPullRequest && $resource->renamesPreviewComposeServices()` (v4.7.9, 4d47f03a1).
+    let renames_services = is_pull_request
+        && super::env::renames_preview_compose_services(
+            run.parsing_version(),
+            run.setting_default("connect_to_docker_network", false),
+            &top_networks,
+        );
     let top_configs: Arr = php::collect(php::get(&yaml, "configs"));
     let top_secrets: Arr = php::collect(php::get(&yaml, "secrets"));
 
     // ensureComposeNetworkNameVariables()
-    for (_, network) in top_networks.clone() {
+    let network_name_variables = if keeps_application_rows {
+        Vec::new()
+    } else {
+        top_networks.clone()
+    };
+    for (_, network) in network_name_variables {
         let Some(PhpValue::Str(name)) = php::get(&network, "name") else {
             continue;
         };
         let Some((variable, default)) = validate::compose_network_name_variable(name) else {
             continue;
         };
+        if super::env::is_coolify_provided_compose_variable(&variable) {
+            continue;
+        }
         if let Some(d) = &default
             && !validate::is_valid_docker_network(d)
         {
@@ -828,8 +965,12 @@ pub(crate) async fn application_parser(
         )
         .await?;
     }
-    if !top_volumes.is_empty() {
-        top_volumes.retain(|(_, v)| *v != PhpValue::Null);
+    // v4.7.9 (a966b61c4): a volume without options ("data:") stays declared: a service from
+    // `extends` can mount it as written.
+    for (_, volume) in top_volumes.iter_mut() {
+        if *volume == PhpValue::Null {
+            *volume = PhpValue::Array(Vec::new());
+        }
     }
     let base_network = if is_pull_request {
         format!("{uuid}-{pull_request_id}")
@@ -894,7 +1035,7 @@ pub(crate) async fn application_parser(
                     Some(p) => format!("{fqdn}:{p}"),
                     None => fqdn.clone(),
                 };
-                if run.attrs.fqdn.is_none() {
+                if run.attrs.fqdn.is_none() && !keeps_application_rows {
                     run.env_cache = None;
                     run.attrs.fqdn = Some(fqdn_with_port);
                     run.save().await?;
@@ -919,7 +1060,9 @@ pub(crate) async fn application_parser(
                     domains::find_compose_service_name(&normalized, &service_names)
                 {
                     let current = php::json_array(run.attrs.docker_compose_domains.as_deref());
-                    if !domains::has_compose_service_domain_entry(&current, &original) {
+                    if !keeps_application_rows
+                        && !domains::has_compose_service_domain_entry(&current, &original)
+                    {
                         let for_domain = parsed.service_name.replace('_', "-");
                         let mut domain_value = run
                             .server
@@ -1095,13 +1238,18 @@ pub(crate) async fn application_parser(
         |key: &str| is_pull_request && all_magic.iter().any(|(k, _)| k.as_string() == key);
 
     let service_name_environments = if run.build_pack_is_compose() {
-        env::generate_docker_compose_service_name(&services, pull_request_id)
+        env::generate_docker_compose_service_name(
+            &services,
+            if renames_services { pull_request_id } else { 0 },
+        )
     } else {
         Vec::new()
     };
 
     let image_owner = image_override_owner(&run.app);
     let mut parsed_services: Arr = Vec::new();
+    // `$volumeSourceVariables ??= composeVolumeSourceVariables($resource, $isPullRequest)`.
+    let mut volume_source_variables: Option<validate::VolumeVariables> = None;
     for (name_key, service_value) in &services {
         let service_name = name_key.as_string();
         let mut service = service_value.clone();
@@ -1116,7 +1264,7 @@ pub(crate) async fn application_parser(
             logging = service::generate_log_drain_configuration(&run.server.settings);
         }
         let volumes = php::collect(php::get(&service, "volumes"));
-        let mut networks = php::collect(php::get(&service, "networks"));
+        let networks = php::collect(php::get(&service, "networks"));
         let use_network_mode =
             php::get(&service, "network_mode").is_some_and(|v| *v != PhpValue::Null);
         let depends_on = php::collect(php::get(&service, "depends_on"));
@@ -1148,15 +1296,44 @@ pub(crate) async fn application_parser(
             let mut source: String;
             let target: String;
             let mut content: Option<String> = None;
-            let mut is_directory: bool;
+            let is_directory: bool;
             let mut mode: Option<String> = None;
             let found;
             match &volume {
                 PhpValue::Str(s) => {
-                    let parsed = validate::parse_docker_volume_string(s)?;
+                    // v4.7.9: a short-syntax source resolves the variables that the application
+                    // sets, unless the volume that older versions saved stays in use.
+                    let volume_variables = if s.contains("${") {
+                        if volume_source_variables.is_none() {
+                            volume_source_variables =
+                                Some(run.compose_volume_source_variables(is_pull_request).await?);
+                        }
+                        volume_source_variables.clone()
+                    } else {
+                        None
+                    };
+                    let keeps_saved_volume = match &volume_variables {
+                        Some(v) => run.keep_saved_compose_named_volume(s, &uuid, v).await?,
+                        None => false,
+                    };
+                    let parsed = validate::parse_docker_volume_string_with(
+                        s,
+                        if keeps_saved_volume {
+                            None
+                        } else {
+                            volume_variables.as_ref()
+                        },
+                    )?;
                     source = parsed.source.unwrap_or_default();
                     target = parsed.target.unwrap_or_default();
                     mode = parsed.mode;
+                    if keeps_saved_volume && !is_pull_request {
+                        // An earlier parse of this version mounted the host path. That bind is not
+                        // mounted anymore.
+                        store::forget_file_volumes(run.db, MORPH, run.app.id, &target)
+                            .await
+                            .map_err(Run::db_err)?;
+                    }
                     found = store::file_volume_by_mount(run.db, MORPH, run.app.id, &target)
                         .await
                         .map_err(Run::db_err)?;
@@ -1184,8 +1361,12 @@ pub(crate) async fn application_parser(
                         None | Some(PhpValue::Null) => None,
                         Some(c) => Some(php::to_string(c)),
                     };
-                    is_directory = php::get(&volume, "isDirectory").is_some_and(php::truthy)
-                        || php::get(&volume, "is_directory").is_some_and(php::truthy);
+                    // `data_get($volume, 'is_directory') ?? data_get($volume, 'isDirectory')` (v4.7.9).
+                    let explicit_directory = php::get(&volume, "is_directory")
+                        .filter(|v| **v != PhpValue::Null)
+                        .or_else(|| php::get(&volume, "isDirectory"))
+                        .filter(|v| **v != PhpValue::Null)
+                        .map(php::truthy);
                     if !php::empty_str(&source) {
                         validate::validate_compose_array_volume_source(&source)?;
                         if kind == "bind" {
@@ -1209,8 +1390,10 @@ pub(crate) async fn application_parser(
                             .as_deref()
                             .and_then(|c| run.enc.decrypt_string(c).ok());
                         is_directory = f.is_directory;
-                    } else if !is_directory && content.is_none() {
-                        is_directory = true;
+                    } else {
+                        // Without is_directory, a bind without content is a directory. An explicit
+                        // `is_directory: false` stays a file (v4.7.9, 7ee0a6b22).
+                        is_directory = explicit_directory.unwrap_or(content.is_none());
                     }
                 }
                 _ => return Err("Call to a member function value() on null".into()),
@@ -1242,6 +1425,27 @@ pub(crate) async fn application_parser(
                         &main_directory,
                         found.as_ref().map(|f| f.fs_path.as_str()),
                     )?;
+                    let (kept_source, variable_source, warning) =
+                        volumes::keep_saved_compose_bind_source(
+                            &source,
+                            match &volume {
+                                PhpValue::Str(v) => Some(v.as_str()),
+                                _ => None,
+                            },
+                            &main_directory,
+                            found.as_ref().map(|f| {
+                                (
+                                    f.fs_path.as_str(),
+                                    f.mount_path.as_deref().unwrap_or_default(),
+                                )
+                            }),
+                        );
+                    source = kept_source;
+                    if let Some(w) = warning
+                        && !run.warnings.contains(&w)
+                    {
+                        run.warnings.push(w);
+                    }
                     // The file storage keeps the path of the application; a preview deployment adds
                     // the suffix (`LocalFileVolume::forPullRequest()`).
                     let stored_source = source.clone();
@@ -1249,7 +1453,11 @@ pub(crate) async fn application_parser(
                     {
                         source = volumes::add_preview_deployment_suffix(&source, pull_request_id);
                     }
-                    if !volumes::compose_bind_keeps_missing_host_path(&volume) {
+                    // A preview with the Compose file of its pull request does not change the file
+                    // storages of the application.
+                    if !keeps_application_rows
+                        && !volumes::compose_bind_keeps_missing_host_path(&volume)
+                    {
                         let content_enc = content.as_deref().map(|c| run.enc.encrypt_string(c));
                         match &found {
                             Some(f) => {
@@ -1263,6 +1471,7 @@ pub(crate) async fn application_parser(
                                     run.db,
                                     f.id,
                                     &stored_source,
+                                    variable_source.as_deref(),
                                     &target,
                                     content_change,
                                     is_directory,
@@ -1277,6 +1486,7 @@ pub(crate) async fn application_parser(
                                     MORPH,
                                     run.app.id,
                                     &stored_source,
+                                    variable_source.as_deref(),
                                     &target,
                                     content_enc.as_deref(),
                                     is_directory,
@@ -1288,7 +1498,7 @@ pub(crate) async fn application_parser(
                                 run.jobs.spawn_created_application_file(run.app.id, id);
                             }
                         }
-                    } else {
+                    } else if !keeps_application_rows {
                         store::forget_file_volumes(run.db, MORPH, run.app.id, &target)
                             .await
                             .map_err(Run::db_err)?;
@@ -1383,7 +1593,7 @@ pub(crate) async fn application_parser(
             php::put(&mut volumes_parsed, index.clone(), volume);
         }
 
-        let depends_on: Arr = if is_pull_request {
+        let depends_on: Arr = if renames_services {
             depends_on
                 .into_iter()
                 .map(|(condition, dependency)| match condition {
@@ -1409,22 +1619,7 @@ pub(crate) async fn application_parser(
 
         let mut networks_temp: Arr = Vec::new();
         if !use_network_mode {
-            if !top_networks.is_empty() {
-                for (network_name, network) in top_networks.clone() {
-                    if network_name == Key::Str("default".into()) {
-                        continue;
-                    }
-                    if php::get(&network, "aliases").is_some_and(php::truthy) {
-                        continue;
-                    }
-                    let exists = networks
-                        .iter()
-                        .any(|(k, v)| network_matches(k, v, &network_name));
-                    if !exists {
-                        php::put(&mut networks, network_name.clone(), PhpValue::Null);
-                    }
-                }
-            }
+            // v4.7.9 (e7454c0fa): services attach only to the networks they declare.
             // `$value == $baseNetwork` compares with a collection: never equal.
             php::put_str(
                 &mut top_networks,
@@ -1437,21 +1632,28 @@ pub(crate) async fn application_parser(
             for (key, network) in &networks {
                 match network {
                     PhpValue::Str(s) => php::put_str(&mut networks_temp, s, PhpValue::Null),
-                    PhpValue::Array(_) => {
+                    // v4.7.9 (0f473e8f6): `internal: null` stays too.
+                    PhpValue::Array(_) | PhpValue::Null => {
                         php::put(&mut networks_temp, key.clone(), network.clone())
                     }
                     _ => {}
                 }
             }
-            // A preview renames its services to "<name>-pr-<id>". The alias keeps the original name as a hostname
-            // on the preview network, so that services can still reach each other by their Compose names.
+            // On the preview network, a preview service also answers to its other name: the
+            // Compose name when the preview renames its services, otherwise the
+            // "<name>-pr-<id>" name of older versions.
+            let preview_alias = if renames_services {
+                service_name.clone()
+            } else {
+                volumes::add_preview_deployment_suffix(&service_name, pull_request_id)
+            };
             php::put_str(
                 &mut networks_temp,
                 &base_network,
                 if is_pull_request {
                     PhpValue::map([(
                         "aliases",
-                        PhpValue::list([PhpValue::Str(service_name.clone())]),
+                        PhpValue::list([PhpValue::Str(preview_alias.clone())]),
                     )])
                 } else {
                     PhpValue::Null
@@ -1484,15 +1686,24 @@ pub(crate) async fn application_parser(
             let key = key.as_string();
             let value = php::to_string(&value);
             let parsed_value = env::replace_variables(&value);
-            if value.is_empty() && passthrough.contains(&key) {
-                run.env_first_or_create(&key, None, None).await?;
+            // v4.7.9 (cabf01cc2): a variable that Coolify sets creates no resource variable.
+            if value.is_empty()
+                && passthrough.contains(&key)
+                && !env::is_coolify_provided_compose_variable(&key)
+            {
+                run.env_application_variable(keeps_application_rows, &key, None, None)
+                    .await?;
                 continue;
             }
             for reference in env::extract_docker_compose_environment_variable_references(&value) {
-                if reference.starts_with("SERVICE_") {
+                if reference.starts_with("SERVICE_")
+                    || env::is_coolify_provided_compose_variable(&reference)
+                {
                     continue;
                 }
-                let row = run.env_first_or_create(&reference, None, None).await?;
+                let row = run
+                    .env_application_variable(keeps_application_rows, &reference, None, None)
+                    .await?;
                 let compose_text = run
                     .attrs
                     .docker_compose_raw
@@ -1502,20 +1713,30 @@ pub(crate) async fn application_parser(
                     compose_text.as_deref(),
                     &reference,
                 );
-                if row.is_required != required {
+                if let Some(row) = row.filter(|_| !keeps_application_rows)
+                    && row.is_required != required
+                {
                     run.env_set_required(&row, required).await?;
                 }
             }
             if value.starts_with("$SERVICE_") {
-                run.env_first_or_create(&key, Some(Some(&value)), None)
-                    .await?;
+                run.env_application_variable(
+                    keeps_application_rows,
+                    &key,
+                    Some(Some(&value)),
+                    None,
+                )
+                .await?;
                 continue;
             }
-            if !value.starts_with('$') {
+            if !value.starts_with('$')
+                || env::compose_value_references_coolify_provided_variable(&value)
+            {
                 continue;
             }
             if key == parsed_value {
-                run.env_first_or_create(&key, None, None).await?;
+                run.env_application_variable(keeps_application_rows, &key, None, None)
+                    .await?;
                 continue;
             }
             match env::extract_balanced_brace_content(&value, 0) {
@@ -1528,8 +1749,13 @@ pub(crate) async fn application_parser(
                             Some(default.as_str())
                         };
                         if !is_pull_request_magic_variable(&var) {
-                            run.env_first_or_create(&var, Some(value_for_create), Some(required))
-                                .await?;
+                            run.env_application_variable(
+                                keeps_application_rows,
+                                &var,
+                                Some(value_for_create),
+                                Some(required),
+                            )
+                            .await?;
                         }
                         if default.contains("${") {
                             let mut search = 0usize;
@@ -1545,11 +1771,22 @@ pub(crate) async fn application_parser(
                                 if !magic_var && !is_pull_request_magic_variable(&nested_name) {
                                     match &nested_split {
                                         Some((v, _, d)) => {
-                                            run.env_first_or_create(v, Some(Some(d)), None).await?;
+                                            run.env_application_variable(
+                                                keeps_application_rows,
+                                                v,
+                                                Some(Some(d)),
+                                                None,
+                                            )
+                                            .await?;
                                         }
                                         None => {
-                                            run.env_first_or_create(&nested_content, None, None)
-                                                .await?;
+                                            run.env_application_variable(
+                                                keeps_application_rows,
+                                                &nested_content,
+                                                None,
+                                                None,
+                                            )
+                                            .await?;
                                         }
                                     }
                                 }
@@ -1563,7 +1800,13 @@ pub(crate) async fn application_parser(
                     }
                     None => {
                         if !is_pull_request_magic_variable(&content) {
-                            run.env_first_or_create(&content, None, Some(false)).await?;
+                            run.env_application_variable(
+                                keeps_application_rows,
+                                &content,
+                                None,
+                                Some(false),
+                            )
+                            .await?;
                         }
                     }
                 },
@@ -1593,9 +1836,14 @@ pub(crate) async fn application_parser(
                     if value == v2 {
                         let parsed_key = env::replace_variables(&v2);
                         let row = run
-                            .env_first_or_create(&parsed_key, None, Some(is_required))
+                            .env_application_variable(
+                                keeps_application_rows,
+                                &parsed_key,
+                                None,
+                                Some(is_required),
+                            )
                             .await?;
-                        let stored = run.decrypt(row.value_encrypted.as_deref());
+                        let stored = row.and_then(|r| run.decrypt(r.value_encrypted.as_deref()));
                         php::put_str(
                             &mut environment,
                             &parsed_key,
@@ -1603,8 +1851,13 @@ pub(crate) async fn application_parser(
                         );
                         continue;
                     }
-                    run.env_first_or_create(&k2, Some(Some(&v2)), Some(is_required))
-                        .await?;
+                    run.env_application_variable(
+                        keeps_application_rows,
+                        &k2,
+                        Some(Some(&v2)),
+                        Some(is_required),
+                    )
+                    .await?;
                 }
             }
         }
@@ -1814,12 +2067,16 @@ pub(crate) async fn application_parser(
                     )
                     .await
                     .map_err(Run::db_err)?;
-                    // A public preview does not get preview variables that still have the
-                    // production value.
+                    // A public preview does not get preview variables that have the same value
+                    // as in production.
                     if let Some(row) = &db_env
                         && is_public_pull_request
-                        && run.env_production_value(&k.as_string()).await?
-                            == run.decrypt(row.value_encrypted.as_deref())
+                        && run
+                            .env_has_production_value(
+                                &k.as_string(),
+                                run.decrypt(row.value_encrypted.as_deref()).as_deref(),
+                            )
+                            .await?
                     {
                         db_env = None;
                     }
@@ -2017,11 +2274,16 @@ pub(crate) async fn application_parser(
         if !use_network_mode {
             php::put_str(&mut payload, "networks", PhpValue::Array(networks_temp));
         }
+        // Yaml::dump writes an empty list as a mapping ({}), which docker compose rejects.
         if !ports.is_empty() {
             php::put_str(&mut payload, "ports", PhpValue::Array(ports.clone()));
+        } else {
+            php::forget(&mut payload, "ports");
         }
         if !volumes_parsed.is_empty() {
             php::put_str(&mut payload, "volumes", PhpValue::Array(volumes_parsed));
+        } else {
+            php::forget(&mut payload, "volumes");
         }
         if !environment.is_empty() || !coolify_environments.is_empty() {
             let environment =
@@ -2042,22 +2304,13 @@ pub(crate) async fn application_parser(
                 PhpValue::Array(depends_on.clone()),
             );
         }
-        let mut env_files: Vec<PhpValue> = match php::get(&service, "env_file") {
-            None | Some(PhpValue::Null) => Vec::new(),
-            Some(PhpValue::Array(items)) => items.iter().map(|(_, v)| v.clone()).collect(),
-            Some(other) => vec![other.clone()],
-        };
-        env_files.push(PhpValue::Str(concat!(".", "env").into()));
-        let mut unique: Vec<PhpValue> = Vec::new();
-        for f in env_files {
-            if !unique
-                .iter()
-                .any(|u| php::loose_eq(u, &f) && php::to_string(u) == php::to_string(&f))
-            {
-                unique.push(f);
-            }
-        }
-        php::put_str(&mut payload, "env_file", PhpValue::list(unique));
+        php::put_str(
+            &mut payload,
+            "env_file",
+            PhpValue::list(super::env::compose_env_files_with_coolify_env(php::get(
+                &service, "env_file",
+            ))),
+        );
         let has_build = php::get(&service, "build").is_some_and(|b| *b != PhpValue::Null);
         let has_image = php::get(&service, "image").is_some_and(|b| *b != PhpValue::Null);
         if has_build
@@ -2075,7 +2328,9 @@ pub(crate) async fn application_parser(
                 PhpValue::Str(format!("{uuid}_{service_name}:{tag}")),
             );
         }
-        let service_key = if is_pull_request {
+        // A preview keeps the Compose service names, which other Compose files and start commands
+        // use: its own project and network isolate it (`renamesPreviewComposeServices()`).
+        let service_key = if renames_services {
             volumes::add_preview_deployment_suffix(&service_name, pull_request_id)
         } else {
             service_name.clone()
@@ -2100,7 +2355,10 @@ pub(crate) async fn application_parser(
         }
     }
     let top = PhpValue::Array(top);
-    run.attrs.docker_compose = Some(coolify_compat::yaml::dump_with_indent(&top, 10, 2));
+    // v4.7.9: a preview parse keeps the Compose fields of the application.
+    if !is_pull_request {
+        run.attrs.docker_compose = Some(coolify_compat::yaml::dump_with_indent(&top, 10, 2));
+    }
 
     // docker_compose_raw without the one-time volume fields
     if let Ok(original_yaml) = validate::parse_docker_compose_yaml(&original_compose) {
@@ -2118,7 +2376,7 @@ pub(crate) async fn application_parser(
                 }
             }
         }
-        if cleaned != original_yaml {
+        if !is_pull_request && cleaned != original_yaml {
             run.attrs.docker_compose_raw =
                 Some(volumes::remove_compose_volume_fields_preserving_comments(
                     &original_compose,
@@ -2129,7 +2387,9 @@ pub(crate) async fn application_parser(
     }
     run.env_cache = None;
     run.save().await?;
-    sync_required_state(run).await?;
+    if !keeps_application_rows {
+        sync_required_state(run).await?;
+    }
 
     Ok(ParsedCompose {
         top_level: top,

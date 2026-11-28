@@ -18,3 +18,4 @@ pub mod previews;
 pub mod queue;
 pub mod snapshot;
 pub mod status;
+pub mod stopped_workers;

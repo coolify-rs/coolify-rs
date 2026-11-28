@@ -11,15 +11,15 @@ fn b64(s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(s)
 }
 
-const COMPOSE: &str = "\nservices:\n  coolify-log-drain:\n    image: cr.fluentbit.io/fluent/fluent-bit:5.1\n    container_name: coolify-log-drain\n    command: -c /fluent-bit.conf\n    env_file:\n      - .env\n    volumes:\n      - ./fluent-bit.conf:/fluent-bit.conf:ro\n      - ./parsers.conf:/parsers.conf:ro\n    ports:\n      - 127.0.0.1:24224:24224\n    labels:\n      - coolify.managed=true\n      - coolify.logDrainConfigVersion=2\n    restart: unless-stopped\n";
+const COMPOSE: &str = "\nservices:\n  coolify-log-drain:\n    image: cr.fluentbit.io/fluent/fluent-bit:5.1\n    container_name: coolify-log-drain\n    command: -c /fluent-bit.conf\n    env_file:\n      - .env\n    volumes:\n      - ./fluent-bit.conf:/fluent-bit.conf:ro\n      - ./parsers.conf:/parsers.conf:ro\n      - ./files:/files:ro\n    ports:\n      - 127.0.0.1:24224:24224\n    labels:\n      - coolify.managed=true\n      - coolify.logDrainConfigVersion=4\n    restart: unless-stopped\n";
 /// `CONFIG_VERSION`: bump when the generated files change (image, config, compose, or README), so
-/// that the server checks start running log drains again with the new files.
-pub const CONFIG_VERSION: &str = "2";
+/// that the server checks start running log drains again with the new files. v4.7.9: `4`.
+pub const CONFIG_VERSION: &str = "4";
 /// `CONFIG_VERSION_LABEL`.
 pub const CONFIG_VERSION_LABEL: &str = "coolify.logDrainConfigVersion";
 /// `ServerSetting::DEFAULT_AXIOM_DOMAIN`: the Axiom edge deployment for US East 1.
 pub const DEFAULT_AXIOM_DOMAIN: &str = "us-east-1.aws.edge.axiom.co";
-const README_FILES: &str = "\nFiles:\n- `fluent-bit.conf` - configuration file for Fluent Bit\n- `docker-compose.yml` - docker-compose file to run Fluent Bit\n- `.env` - environment variables for Fluent Bit\n";
+const README_FILES: &str = "\nFiles:\n- `fluent-bit.conf` - configuration file for Fluent Bit\n- `docker-compose.yml` - docker-compose file to run Fluent Bit\n- `.env` - environment variables for Fluent Bit\n- `files/` - your own files, such as credentials or certificates. Coolify does not overwrite them. Fluent Bit reads them at `/files`.\n";
 const PARSERS: &str = "\n[PARSER]\n    Name        empty_line_skipper\n    Format      regex\n    Regex       /^(?!\\s*$).+/\n";
 
 /// `StopLogDrain::handle`.
@@ -132,7 +132,7 @@ pub async fn start_log_drain(srv: &Srv) -> Result<Option<String>, String> {
     }
     let server_name = fluent_bit_value(srv.str_column("name").unwrap_or_default());
     let filter = format!(
-        "[FILTER]\n    Name grep\n    Match *\n    Exclude log 127.0.0.1\n[FILTER]\n    Name                modify\n    Match               *\n    Set                 coolify.server_name {server_name}\n    Rename              COOLIFY_APP_NAME coolify.app_name\n    Rename              COOLIFY_PROJECT_NAME coolify.project_name\n    Rename              COOLIFY_SERVER_IP coolify.server_ip\n    Rename              COOLIFY_ENVIRONMENT_NAME coolify.environment_name\n    Rename              coolify.resourceName coolify.app_name\n    Rename              coolify.projectName coolify.project_name\n    Rename              coolify.environmentName coolify.environment_name\n    Rename              coolify.serviceName coolify.service_name\n    Remove              coolify.resourceName\n    Remove              coolify.projectName\n    Remove              coolify.environmentName\n"
+        "[FILTER]\n    Name grep\n    Match *\n    Exclude log ^127\\.0\\.0\\.1\\s\n[FILTER]\n    Name                modify\n    Match               *\n    Set                 coolify.server_name {server_name}\n    Rename              COOLIFY_APP_NAME coolify.app_name\n    Rename              COOLIFY_PROJECT_NAME coolify.project_name\n    Rename              COOLIFY_SERVER_IP coolify.server_ip\n    Rename              COOLIFY_ENVIRONMENT_NAME coolify.environment_name\n    Rename              coolify.resourceName coolify.app_name\n    Rename              coolify.projectName coolify.project_name\n    Rename              coolify.environmentName coolify.environment_name\n    Rename              coolify.serviceName coolify.service_name\n    Remove              coolify.resourceName\n    Remove              coolify.projectName\n    Remove              coolify.environmentName\n"
     );
     let (config, parsers, env) = match kind {
         "newrelic" => (
@@ -192,6 +192,8 @@ pub async fn start_log_drain(srv: &Srv) -> Result<Option<String>, String> {
     let mut commands = vec![
         "echo 'Saving configuration'".to_string(),
         format!("mkdir -p {dir}"),
+        format!("mkdir -p {dir}/files"),
+        format!("chmod 700 {dir}/files"),
         format!("echo '{parsers}' | base64 -d | tee {dir}/parsers.conf > /dev/null"),
         format!("echo '{config}' | base64 -d | tee {dir}/fluent-bit.conf > /dev/null"),
         format!(
@@ -282,10 +284,11 @@ mod tests {
     #[test]
     fn compose_and_readme_carry_the_new_files() {
         assert!(COMPOSE.contains("image: cr.fluentbit.io/fluent/fluent-bit:5.1\n"));
-        assert!(COMPOSE.contains("      - coolify.logDrainConfigVersion=2\n"));
+        assert!(COMPOSE.contains("      - coolify.logDrainConfigVersion=4\n"));
+        assert!(COMPOSE.contains("      - ./files:/files:ro\n"));
         assert_eq!(
             format!("{CONFIG_VERSION_LABEL}={CONFIG_VERSION}"),
-            "coolify.logDrainConfigVersion=2"
+            "coolify.logDrainConfigVersion=4"
         );
         assert!(README_FILES.starts_with("\nFiles:\n- `fluent-bit.conf`"));
     }

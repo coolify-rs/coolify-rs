@@ -128,11 +128,15 @@ pub fn commands(pins: &Pins, prefix: &str) -> Vec<String> {
 fn normalize(reference: &str) -> String {
     let reference = php_trim(reference);
     match ImageRef::parse(reference) {
-        Ok(image) => format!(
-            "{}:{}",
-            image.qualified_name(),
-            image.tag.as_deref().unwrap_or("latest")
-        ),
+        // v4.7.9: a digest reference keeps its digest.
+        Ok(image) => match &image.digest {
+            Some(digest) => format!("{}@{digest}", image.qualified_name()),
+            None => format!(
+                "{}:{}",
+                image.qualified_name(),
+                image.tag.as_deref().unwrap_or("latest")
+            ),
+        },
         Err(_) => reference.to_owned(),
     }
 }
@@ -391,6 +395,11 @@ mod tests {
         );
         assert_eq!(normalize("mysql"), "docker.io/library/mysql:latest");
         assert_eq!(normalize(" ${IMAGE} "), "${IMAGE}");
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        assert_eq!(
+            normalize(&format!("mysql:8@{digest}")),
+            format!("docker.io/library/mysql@{digest}")
+        );
     }
 
     #[test]

@@ -38,6 +38,22 @@ const RETRYABLE_PATTERNS: &[&str] = &[
 /// Upstream `constants.ssh.max_retries` (attempts in total).
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 
+/// Upstream `constants.ssh.handshake_max_retries` (v4.7.9, attempts in total).
+pub const HANDSHAKE_MAX_ATTEMPTS: u32 = 5;
+
+/// `SshRetryable::sshAttemptLimit()` (v4.7.9): sshd closes a new connection before the key
+/// exchange when it has too many unauthenticated connections (MaxStartups) or when it blocks the
+/// source address for a time (PerSourcePenalties). This can last longer than the normal retries.
+/// No session existed, so the remote command did not run and a retry cannot run it two times.
+pub fn ssh_attempt_limit(message: &str, max_attempts: u32) -> u32 {
+    if !message.contains("kex_exchange_identification")
+        && !message.contains("ssh_exchange_identification")
+    {
+        return max_attempts;
+    }
+    max_attempts.max(HANDSHAKE_MAX_ATTEMPTS)
+}
+
 pub fn is_retryable_error(message: &str) -> bool {
     let lower = message.to_lowercase();
     RETRYABLE_PATTERNS
@@ -104,6 +120,25 @@ mod tests {
         assert!(is_retryable_failure(Some(255), "Connection refused"));
         assert!(is_retryable_failure(None, "Connection refused"));
         assert!(is_retryable_failure(Some(0), "Broken pipe"));
+    }
+
+    #[test]
+    fn refused_handshakes_are_retried_longer() {
+        assert_eq!(
+            ssh_attempt_limit(
+                "kex_exchange_identification: read: Connection reset by peer",
+                3
+            ),
+            5
+        );
+        assert_eq!(
+            ssh_attempt_limit(
+                "ssh_exchange_identification: Connection closed by remote host",
+                7
+            ),
+            7
+        );
+        assert_eq!(ssh_attempt_limit("Connection refused", 3), 3);
     }
 
     #[test]

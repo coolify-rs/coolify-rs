@@ -247,7 +247,8 @@ impl Jobs {
         Ok(())
     }
 
-    /// `RestartDatabase`: stop (without cleanup), then start, under one reservation.
+    /// `RestartDatabase`: the start, under one reservation (the start script replaces the
+    /// container after the image pull).
     pub fn spawn_database_restart(
         &self,
         d: DatabaseRow,
@@ -269,7 +270,14 @@ impl Jobs {
                     if let Err(e) = resolvable {
                         jobs.record_failed_start(&d, &e, user_id).await;
                     } else {
-                        jobs.stop_database(&d, &server, false).await;
+                        // v4.7.9: no `StopDatabase` first. The start script stops the container
+                        // only after the image pull, so a failed pull keeps the database running;
+                        // `NotifyResourceStoppedJob::expectStop($database)` keeps that stop quiet.
+                        crate::notifications::resource_stopped::expect_stop(
+                            d.kind.morph(),
+                            d.id,
+                            crate::notifications::resource_stopped::DEFAULT_STOP_TIMEOUT_SECONDS,
+                        );
                         jobs.start_database(&d, user_id).await;
                     }
                 }
@@ -298,13 +306,15 @@ impl Jobs {
     }
 
     /// `DeleteResourceJob` for a database: stop, remove configuration and
-    /// volumes on the server (best effort), then delete the rows.
+    /// volumes on the server (best effort), then delete the rows. v4.7.9: `delete_backups`
+    /// (`deleteBackups`) deletes the backup files too; else only the schedules go.
     pub fn spawn_database_delete(
         &self,
         d: DatabaseRow,
         delete_volumes: bool,
         delete_configurations: bool,
         docker_cleanup: bool,
+        delete_backups: bool,
     ) -> tokio::task::JoinHandle<()> {
         let jobs = self.clone();
         tokio::spawn(async move {
@@ -350,6 +360,19 @@ impl Jobs {
                     }
                 }
             }
+            let owners = [(d.morph(), d.id)];
+            if delete_backups {
+                let server = jobs.server_for(&d).await.ok();
+                jobs.delete_backup_files(
+                    d.str("name").unwrap_or_default(),
+                    d.int("environment_id"),
+                    server.as_ref(),
+                    &owners,
+                    &owners,
+                )
+                .await;
+            }
+            jobs.delete_volume_backup_schedule_rows(&owners).await;
             // `HasImageScans` (the model's `deleting` hook): the scans, scan rules, ignores and
             // notification state of the database go with it.
             if let Err(e) =
@@ -369,8 +392,15 @@ impl Jobs {
         d: DatabaseRow,
         delete_volumes: bool,
         delete_configurations: bool,
+        delete_backups: bool,
     ) {
-        self.spawn_database_delete(d, delete_volumes, delete_configurations, true);
+        self.spawn_database_delete(
+            d,
+            delete_volumes,
+            delete_configurations,
+            true,
+            delete_backups,
+        );
     }
 
     /// `logs_by_uuid`: `None` when the database has no container.

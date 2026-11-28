@@ -316,6 +316,8 @@ export interface ServerDetail {
     connection_timeout: number;
     server_timezone: string;
     wildcard_domain: string | null;
+    public_ipv4?: string | null;
+    public_ipv6?: string | null;
     server_role: 'deployment' | 'build' | 'both' | null;
     is_build_server: boolean;
   };
@@ -500,6 +502,8 @@ export const dbUi = {
 export interface ApplicationState {
   /** `Heading::imageScanGate()`: a blocked or unscanned latest deployment. */
   image_scan_gate?: { result: Record<string, unknown>; action: string | null; deployment_uuid: string } | null;
+  /** `Heading::restartPlan()` (v4.7.9). */
+  restart_plan?: { builds: boolean; reasons: string[] };
   can_update: boolean;
   can_deploy: boolean;
   running_deployment_url: string | null;

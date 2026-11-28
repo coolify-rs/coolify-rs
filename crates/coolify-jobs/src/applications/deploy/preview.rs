@@ -1,7 +1,7 @@
 //! Preview (pull request) deployments of `ApplicationDeploymentJob`: the constructor's preview
 //! part, `deploy_pull_request()`, `previewImageTag()` and `previewVariableIdsWithProductionValues()`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -13,10 +13,31 @@ use super::{Fail, Run, Step, now};
 use crate::applications::ops;
 use crate::databases::env::Var;
 
+/// `isGeneratedDockerComposeEnvironmentVariable()`.
+fn is_generated_docker_compose_variable(key: &str) -> bool {
+    key.starts_with("SERVICE_FQDN_")
+        || key.starts_with("SERVICE_URL_")
+        || key.starts_with("SERVICE_NAME_")
+}
+
+/// Whether a preview variable has the same value as the production variable of its key
+/// (`previewVariableIdsWithProductionValues()`): `keyBy('key')` keeps the last production
+/// variable of a key, and `hasSameValueAs()` also compares the resolved values (#12644).
+fn has_production_value(preview: &Var, variables: &[Var]) -> bool {
+    preview.has_same_value_as(
+        variables
+            .iter()
+            .filter(|v| !v.is_preview)
+            .rfind(|v| v.key == preview.key),
+    )
+}
+
 /// The two lists of `warnAboutPreviewVariablesNotPassed()`: the preview variables that are
-/// skipped because they still hold the production value (`previewVariableIdsWithProductionValues()`,
-/// only when `skips_production_values`), and the production variables without a preview variable
-/// that the preview does not get, with ` (at build time)` when only the build misses them.
+/// skipped because they have the same value as in production
+/// (`previewVariableIdsWithProductionValues()`, only when `skips_production_values`; for the
+/// Docker Compose build pack without the generated `SERVICE_*` variables), and the production
+/// variables without a preview variable that the preview does not get, with ` (at build time)`
+/// when only the build misses them.
 pub(super) fn preview_variables_not_passed(
     variables: &[Var],
     skips_production_values: bool,
@@ -29,23 +50,14 @@ pub(super) fn preview_variables_not_passed(
     let skipped = if skips_production_values {
         preview
             .iter()
-            .filter(|p| {
-                production
-                    .iter()
-                    .rfind(|v| v.key == p.key)
-                    .is_some_and(|v| v.value == p.value)
-            })
+            .filter(|p| has_production_value(p, variables))
+            .filter(|p| !(compose && is_generated_docker_compose_variable(&p.key)))
             .map(|p| p.key.clone())
             .collect()
     } else {
         Vec::new()
     };
-    // isGeneratedDockerComposeEnvironmentVariable()
-    let generated = |key: &str| {
-        key.starts_with("SERVICE_FQDN_")
-            || key.starts_with("SERVICE_URL_")
-            || key.starts_with("SERVICE_NAME_")
-    };
+    let generated = is_generated_docker_compose_variable;
     let missing = production
         .iter()
         .filter(|v| !preview.iter().any(|p| p.key == v.key))
@@ -259,12 +271,19 @@ impl Run {
             .is_some_and(|v| v.as_bool() == Some(true))
     }
 
+    /// `ApplicationSetting::hasPublicPrDeployments()` (v4.7.9): public PR deployments apply only
+    /// while preview deployments are on. When they are off, webhooks do not deploy previews, so
+    /// only team members deploy them.
+    pub(super) fn has_public_pr_deployments(&self) -> bool {
+        self.app.setting_bool("is_preview_deployments_enabled")
+            && self.app.setting_bool("is_pr_deployments_public_enabled")
+    }
+
     /// `previewUsesProductionValues()`: a preview can run code from a fork when public PR
     /// deployments are on, so it must not get production values. A preview from before v4.5.1
     /// keeps them, because it was deployed with them.
     pub(super) fn preview_uses_production_values(&self) -> bool {
-        !self.app.setting_bool("is_pr_deployments_public_enabled")
-            || self.preview_keeps_production_values()
+        !self.has_public_pr_deployments() || self.preview_keeps_production_values()
     }
 
     /// `previewGetsProductionRuntimeFallback()`: a preview gets the production runtime variables
@@ -299,7 +318,7 @@ impl Run {
         if !skipped.is_empty() {
             self.log(
                 &format!(
-                    "\u{26a0}\u{fe0f} Public PR deployments are on, so this preview does not get the preview variables that still have the production value: {}",
+                    "\u{26a0}\u{fe0f} Public PR deployments are on, so this preview does not get the preview variables that have the same value as in production: {}",
                     skipped.join(", ")
                 ),
                 "stderr",
@@ -342,15 +361,11 @@ impl Run {
         }
         // `previewVariableIdsWithProductionValues()`: a preview from before v4.5.1 keeps them.
         let public = !self.preview_uses_production_values();
-        let production: HashMap<String, Option<String>> = vars
-            .iter()
-            .filter(|v| !v.is_preview)
-            .map(|v| (v.key.clone(), v.value.clone()))
-            .collect();
         Ok(vars
-            .into_iter()
+            .iter()
             .filter(|v| v.is_preview)
-            .filter(|v| !public || production.get(&v.key).is_none_or(|p| *p != v.value))
+            .filter(|v| !public || !has_production_value(v, &vars))
+            .cloned()
             .collect())
     }
 
@@ -467,6 +482,7 @@ mod tests {
             remote: false,
             preserve_compose_null: false,
             cipher: None,
+            order: None,
         }
     }
 
@@ -485,6 +501,23 @@ mod tests {
         ];
         let (skipped, missing) = preview_variables_not_passed(&vars, true, false, true, true);
         assert_eq!(skipped, vec!["DATABASE_URL"]);
+        // A reference to the same shared variable is the same value (#12644).
+        let mut production = var(1, "SECRET", "{{team.KEY}}", false);
+        production.resolved = Some("s3cret".into());
+        let mut preview = var(11, "SECRET", "{{ team.KEY }}", true);
+        preview.resolved = Some("s3cret".into());
+        let generated = var(12, "SERVICE_FQDN_WEB", "web.example.com", true);
+        let shared = [
+            production,
+            preview,
+            var(2, "SERVICE_FQDN_WEB", "web.example.com", false),
+            generated,
+        ];
+        let (skipped, _) = preview_variables_not_passed(&shared, true, false, true, false);
+        assert_eq!(skipped, vec!["SECRET", "SERVICE_FQDN_WEB"]);
+        // The Docker Compose build pack generates SERVICE_* variables, so they are not listed.
+        let (skipped, _) = preview_variables_not_passed(&shared, true, false, true, true);
+        assert_eq!(skipped, vec!["SECRET"]);
         // The generated compose variable is left out for the Docker Compose build pack only.
         assert_eq!(missing, vec!["ONLY_PRODUCTION"]);
         let (_, missing) = preview_variables_not_passed(&vars, true, false, true, false);

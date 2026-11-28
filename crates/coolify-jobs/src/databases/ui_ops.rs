@@ -15,6 +15,10 @@ pub fn configuration_dir() -> &'static str {
 /// A file being read from a server.
 pub type ServerFileStream = RemoteRead;
 
+/// v4.7.9 `DOCKER_LOGS_LOCAL_TIMEOUT`: the local wait for a remote `docker logs` read bounded by
+/// `remoteCommandWithTimeout(..., 30)`: 30s, the 5s kill-after, and SSH setup time.
+pub const DOCKER_LOGS_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 impl Jobs {
     /// `docker logs` of a container (`getContainerLogs`, the proxy log dialog).
     pub async fn container_logs(
@@ -26,10 +30,22 @@ impl Jobs {
     ) -> Result<String, String> {
         let t = server.target(self).await?;
         let flags = if timestamps { " --timestamps" } else { "" };
-        let command = format!("docker logs -n {lines}{flags} {} 2>&1", quote(container));
+        // v4.7.9 `buildContainerLogsCommand()`: bounded on the server, with the local wait of
+        // `DOCKER_LOGS_LOCAL_TIMEOUT`.
+        let command = format!(
+            "{} 2>&1",
+            coolify_remote::shell::with_timeout(
+                &format!("docker logs -n {lines}{flags} {}", quote(container)),
+                30
+            )
+        );
         Ok(self
             .remote()
-            .run_quiet(&t, &[command.as_str()], RunOptions::op("database.logs"))
+            .run_quiet(
+                &t,
+                &[command.as_str()],
+                RunOptions::op("database.logs").timeout(DOCKER_LOGS_LOCAL_TIMEOUT),
+            )
             .await
             .unwrap_or_default())
     }

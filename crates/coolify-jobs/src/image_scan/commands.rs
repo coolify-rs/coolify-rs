@@ -61,6 +61,22 @@ pub const SBOM_FILE_LIMIT_BLOCKS: usize = 2_097_152;
 pub const MARKER: &str = "coolify-scan-exit";
 pub const PAYLOAD_SEPARATOR: &str = "coolify-scan-payload";
 pub const OOM_MARKER: &str = "coolify-scan-oom";
+/// `ScannerCommands::TLS_MARKER` (v4.7.9): printed by a captured step whose tool failed on TLS
+/// (for example an unknown CA): `coolify-scan-tls {step}`.
+pub const TLS_MARKER: &str = "coolify-scan-tls";
+/// `ScannerCommands::CA_DIR` (v4.7.9): the CA bundle of the server, copied into the work
+/// directory, that containers with network trust in addition to their own.
+const CA_DIR: &str = "/etc/coolify-ca";
+/// `ApplicationDeploymentJob::HOST_CA_BUNDLE_PATHS`: the system CA bundles of the supported
+/// server distributions.
+const HOST_CA_BUNDLE_PATHS: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
 /// SBOM name of the server OS packages (`sboms/host.json`); image SBOMs are named by their
 /// 64-character ID.
 pub const HOST_SBOM: &str = "host";
@@ -88,7 +104,7 @@ const HOST_CATALOGERS: &str =
     "dpkg-db-cataloger,rpm-db-cataloger,apk-db-cataloger,alpm-db-cataloger";
 const SCANNER_USER: &str = "65534:65534";
 
-/// `docker save` of a local image. Syft has a time limit per server, see `syft_timeout()`.
+/// Lowest time limit of `docker save` of a local image, see `save_timeout()` (v4.7.9).
 const TIMEOUT_SAVE: i64 = 600;
 /// Syft `convert` of a stored SBOM. Grype has a time limit per server, see `grype_timeout()`.
 const TIMEOUT_PACKAGES: i64 = 300;
@@ -98,7 +114,7 @@ pub const MAX_SYFT_TIMEOUT: i64 = 3600;
 pub const MAX_GRYPE_TIMEOUT: i64 = 3600;
 const TIMEOUT_REGISTRY: i64 = 30;
 const TIMEOUT_DB_UPDATE: i64 = 900;
-const TIMEOUT_DB_STATUS: i64 = 60;
+
 const TIMEOUT_PULL: i64 = 600;
 const TIMEOUT_VOLUME_SETUP: i64 = 120;
 
@@ -169,6 +185,7 @@ static PLATFORM: LazyLock<Regex> = LazyLock::new(|| re(r"\A[a-z0-9]+/[a-z0-9_]+(
 static SBOM_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"\A[a-z0-9][a-z0-9-]{0,99}\z"));
 static BASE64: LazyLock<Regex> = LazyLock::new(|| re(r"\A[A-Za-z0-9+/]+={0,2}\z"));
 static OOM_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"\Acoolify-scan-oom ([a-z-]+)\z"));
+static TLS_LINE: LazyLock<Regex> = LazyLock::new(|| re(r"\Acoolify-scan-tls ([a-z-]+)\z"));
 static MARKER_LINE: LazyLock<Regex> =
     LazyLock::new(|| re(r"\Acoolify-scan-exit ([a-z-]+) (\d+)(?: +(\d+))?\z"));
 static URL_SCHEME: LazyLock<Regex> = LazyLock::new(|| re(r"\Ahttps?://"));
@@ -295,6 +312,12 @@ impl ScannerHost {
         clamp_timeout(self.grype_timeout)
     }
 
+    /// `ScannerCommands::saveTimeout($server)` (v4.7.9): seconds that `docker save` of a local
+    /// image may take: the Syft time limit, at least 10 minutes.
+    pub fn save_timeout(&self) -> i64 {
+        TIMEOUT_SAVE.max(self.syft_timeout())
+    }
+
     /// `ScannerCommands::cpus($server)`: CPUs of one scanner container, as the
     /// `docker run --cpus` value.
     pub fn cpus(&self) -> String {
@@ -351,6 +374,8 @@ pub struct ParsedOutput {
     pub sizes: Vec<(String, i64)>,
     /// The steps whose container Docker stopped at the memory limit.
     pub oom: Vec<String>,
+    /// v4.7.9: the steps whose tool failed on TLS.
+    pub tls: Vec<String>,
     pub payload: String,
 }
 
@@ -404,6 +429,12 @@ pub fn parse_output(output: Option<&str>) -> ParsedOutput {
         if let Some(c) = OOM_LINE.captures(line) {
             if !parsed.oom.iter().any(|step| step == &c[1]) {
                 parsed.oom.push(c[1].to_owned());
+            }
+            continue;
+        }
+        if let Some(c) = TLS_LINE.captures(line) {
+            if !parsed.tls.iter().any(|step| step == &c[1]) {
+                parsed.tls.push(c[1].to_owned());
             }
             continue;
         }
@@ -614,7 +645,9 @@ impl ScannerCommands {
     pub fn db_status(&self) -> Vec<String> {
         let run = self.docker_run(
             "grype",
-            TIMEOUT_DB_STATUS,
+            // v4.7.9: `grype db status` hashes the whole database file, which takes minutes
+            // on a slow disk, so it gets the Grype time limit.
+            self.host.grype_timeout(),
             false,
             &grype_database_env(),
             &[database_mount()],
@@ -712,7 +745,8 @@ impl ScannerCommands {
         commands.push(step(
             "save",
             &format!(
-                "timeout -k 10 {TIMEOUT_SAVE} docker save -o {} {} >/dev/null 2>&1",
+                "timeout -k 10 {} docker save -o {} {} >/dev/null 2>&1",
+                self.host.save_timeout(),
                 quote(&archive),
                 quote(&format!("sha256:{image_id_hex}"))
             ),
@@ -1114,6 +1148,20 @@ impl ScannerCommands {
                 None => merged.push(((*key).to_owned(), (*value).to_owned())),
             }
         }
+        // v4.7.9: Go reads the files in SSL_CERT_DIR in addition to the bundle of the image, so a
+        // registry with a CA that is only installed on the server works, and public registries
+        // keep working when the directory is empty.
+        let mut mounts: Vec<String> = mounts.to_vec();
+        if network {
+            match merged.iter_mut().find(|(k, _)| k == "SSL_CERT_DIR") {
+                Some(slot) => slot.1 = CA_DIR.to_owned(),
+                None => merged.push(("SSL_CERT_DIR".to_owned(), CA_DIR.to_owned())),
+            }
+            mounts.push(format!(
+                "type=bind,src={}/ca,dst={CA_DIR},readonly",
+                self.work_dir()
+            ));
+        }
 
         let mut parts = vec![
             format!("timeout -k 10 {timeout} docker run"),
@@ -1138,7 +1186,7 @@ impl ScannerCommands {
                 self.work_dir()
             ))
         ));
-        for mount in mounts {
+        for mount in &mounts {
             parts.push(format!("--mount {}", quote(mount)));
         }
         parts.push(quote(&image(tool)));
@@ -1167,13 +1215,19 @@ impl ScannerCommands {
     ) -> Vec<String> {
         let work = self.work_dir();
         let out = quote(&format!("{work}/out"));
+        let err = quote(&format!("{work}/out.err"));
         let run = if host_filter {
             format!(
                 "( {docker_run} 2>/dev/null; echo $? > {out}.rc ) | grep -v -F '\"fix\":\"wont-fix\"' | awk '{HOST_DEDUPE}' > {out}; frc=$?; rc=$(cat {out}.rc 2>/dev/null || echo 1); if [ \"$rc\" -eq 0 ]; then rc=$frc; fi"
             )
         } else {
-            format!("{docker_run} > {out} 2>/dev/null; rc=$?")
+            format!("{docker_run} > {out} 2> {err}; rc=$?")
         };
+        // v4.7.9: when stderr names a TLS or certificate error, the line `coolify-scan-tls {step}`
+        // comes before the exit marker.
+        let tls = format!(
+            "if grep -q -e 'x509: ' -e 'tls: ' {err} 2>/dev/null; then echo '{TLS_MARKER} {step}'; fi"
+        );
         let subdirectories: &[&str] = if template.is_some() {
             &["scratch", "tpl"]
         } else {
@@ -1188,7 +1242,7 @@ impl ScannerCommands {
         }
         commands.extend(self.own_work_dir(auth.is_some()));
         commands.push(shell(&format!(
-            "ulimit -f {OUTPUT_FILE_LIMIT_BLOCKS}; {run}; {}; size=$(wc -c < {out} 2>/dev/null | tr -cd 0-9); size=${{size:-0}}; if [ \"$size\" -ge {} ]; then rc=0; fi; echo \"{MARKER} {step} $rc $size\"",
+            "ulimit -f {OUTPUT_FILE_LIMIT_BLOCKS}; {run}; {}; {tls}; size=$(wc -c < {out} 2>/dev/null | tr -cd 0-9); size=${{size:-0}}; if [ \"$size\" -ge {} ]; then rc=0; fi; echo \"{MARKER} {step} $rc $size\"",
             self.oom_check(step),
             OUTPUT_FILE_LIMIT_BLOCKS * 512
         )));
@@ -1239,7 +1293,15 @@ impl ScannerCommands {
     /// can be a planted link.
     fn own_work_dir(&self, has_auth: bool) -> Vec<String> {
         let work = self.work_dir();
+        // v4.7.9: copies the first CA bundle of the server into `ca/` (mounted by every
+        // `docker_run()` with network); without a bundle the directory stays empty.
+        let ca = quote(&format!("{work}/ca"));
+        let copy = quote(&format!("{work}/ca/host.pem"));
+        let bundles = HOST_CA_BUNDLE_PATHS.join(" ");
         let mut commands = vec![
+            shell(&format!(
+                "mkdir -p -m 0700 {ca} && for f in {bundles}; do if [ -f \"$f\" ]; then cp \"$f\" {copy} || true; break; fi; done"
+            )),
             format!("chown -R {SCANNER_USER} {}", quote(&work)),
             format!("chmod 700 {}", quote(&work)),
         ];
@@ -1602,7 +1664,7 @@ mod tests {
              'anchore/grype@sha256:621d56d1d68106b787022c81546f7e0a36202a25d1239f0c20195fab8c16f7ea' 'sbom:/sbom/sbom.json' '-o' 'template' '-t' '/tpl/grype.tmpl' '-q'"
         );
         let script = format!(
-            "ulimit -f 40960; {run} > '{work}/out' 2>/dev/null; rc=$?; if [ \"$(docker inspect -f '{{{{.State.OOMKilled}}}}' coolify-scan-{RUN} 2>/dev/null)\" = true ]; then echo 'coolify-scan-oom grype'; fi; docker rm -f coolify-scan-{RUN} >/dev/null 2>&1; size=$(wc -c < '{work}/out' 2>/dev/null | tr -cd 0-9); size=${{size:-0}}; if [ \"$size\" -ge 20971520 ]; then rc=0; fi; echo \"coolify-scan-exit grype $rc $size\""
+            "ulimit -f 40960; {run} > '{work}/out' 2> '{work}/out.err'; rc=$?; if [ \"$(docker inspect -f '{{{{.State.OOMKilled}}}}' coolify-scan-{RUN} 2>/dev/null)\" = true ]; then echo 'coolify-scan-oom grype'; fi; docker rm -f coolify-scan-{RUN} >/dev/null 2>&1; if grep -q -e 'x509: ' -e 'tls: ' '{work}/out.err' 2>/dev/null; then echo 'coolify-scan-tls grype'; fi; size=$(wc -c < '{work}/out' 2>/dev/null | tr -cd 0-9); size=${{size:-0}}; if [ \"$size\" -ge 20971520 ]; then rc=0; fi; echo \"coolify-scan-exit grype $rc $size\""
         );
         let template = base64::engine::general_purpose::STANDARD.encode(GRYPE_TEMPLATE);
         assert_eq!(
@@ -1612,6 +1674,9 @@ mod tests {
                 format!("rm -rf '{work}' || true"),
                 format!("mkdir -p -m 0700 '{work}/scratch' '{work}/tpl'"),
                 format!("echo '{template}' | base64 -d | tee '{work}/tpl/grype.tmpl' >/dev/null"),
+                format!(
+                    "mkdir -p -m 0700 '{work}/ca' && for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/tls/cacert.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/cert.pem; do if [ -f \"$f\" ]; then cp \"$f\" '{work}/ca/host.pem' || true; break; fi; done"
+                ),
                 format!("chown -R 65534:65534 '{work}'"),
                 format!("chmod 700 '{work}'"),
                 script,
@@ -1680,7 +1745,8 @@ mod tests {
             }
         }
         let local = unwrapped(&c.sbom_from_local("nginx", HEX).unwrap()).join("\n");
-        assert!(local.contains("timeout -k 10 600 docker save "));
+        // v4.7.9 `saveTimeout()`: the Syft time limit, at least 10 minutes.
+        assert!(local.contains("timeout -k 10 1800 docker save "));
         assert!(
             docker_runs(&c.sbom_from_local("nginx", HEX).unwrap())[0]
                 .contains("; timeout -k 10 1800 docker run ")
@@ -2171,6 +2237,21 @@ mod tests {
     }
 
     #[test]
+    fn tls_failures_are_marked_per_step() {
+        let parsed = parse_output(Some(
+            "coolify-scan-tls tags\ncoolify-scan-tls tags\ncoolify-scan-exit tags 1 0\ncoolify-scan-payload\ncoolify-scan-tls digest",
+        ));
+        assert_eq!(parsed.tls, vec!["tags".to_owned()]);
+        assert_eq!(parsed.exit_code("tags"), Some(1));
+        let host = ScannerHost {
+            syft_timeout: Some(1800),
+            ..ScannerHost::default()
+        };
+        assert_eq!(host.save_timeout(), 1800);
+        assert_eq!(ScannerHost::default().save_timeout(), 600);
+    }
+
+    #[test]
     fn parses_exit_markers_before_the_payload_separator() {
         let parsed = parse_output(Some(
             "coolify-scan-exit save 0\ncoolify-scan-exit sbom 0\ncoolify-scan-exit grype 0 12\ncoolify-scan-payload\n{\"a\":1}\ncoolify-scan-payload\n{\"b\":2}",
@@ -2181,6 +2262,7 @@ mod tests {
                 exit_codes: vec![("save".into(), 0), ("sbom".into(), 0), ("grype".into(), 0)],
                 sizes: vec![("grype".into(), 12)],
                 oom: vec![],
+                tls: vec![],
                 payload: "{\"a\":1}\ncoolify-scan-payload\n{\"b\":2}".into(),
             }
         );

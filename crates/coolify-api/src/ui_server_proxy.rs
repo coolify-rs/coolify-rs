@@ -821,22 +821,131 @@ async fn save_dynamic(
             Err(e) => return toast_error(e.to_string()),
         }
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&value);
-    if let Err(e) = jobs
+    let is_caddy = proxy_type == "CADDY";
+    // v4.7.9: the file as it was, for a Caddy file that Caddy rejects. Base64 keeps the exact
+    // bytes: the command output is trimmed.
+    let previous = if is_caddy && !input.get("new_file").is_some_and(php_truthy) {
+        match jobs
+            .instant_remote(
+                &s,
+                &[format!("base64 -w0 {file}")],
+                true,
+                "server.proxy.dynamic",
+            )
+            .await
+        {
+            Ok(out) => Some(php_base64_decode(out.as_deref().unwrap_or_default())),
+            Err(e) => return toast_error(e),
+        }
+    } else {
+        None
+    };
+    if let Err(e) = write_dynamic_file(jobs, &s, &file, value.as_bytes()).await {
+        return toast_error(e);
+    }
+    if is_caddy && let Err(e) = reload_caddy_or_restore(jobs, &s, &file, previous, &value).await {
+        return toast_error(e);
+    }
+    Ok(ok(json!({"message": "Dynamic configuration saved."})).into_response())
+}
+
+/// `NewDynamicConfiguration::writeFile()`.
+async fn write_dynamic_file(
+    jobs: &coolify_jobs::Jobs,
+    s: &ServerRow,
+    file: &str,
+    value: &[u8],
+) -> Result<(), String> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+    jobs.instant_remote(
+        s,
+        &[format!(
+            "echo '{encoded}' | base64 -d | tee {file} > /dev/null"
+        )],
+        true,
+        "server.proxy.dynamic",
+    )
+    .await
+    .map(|_| ())
+}
+
+/// PHP `base64_decode($text)` without strict mode: characters outside the alphabet are skipped.
+fn php_base64_decode(text: &str) -> Vec<u8> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/')
+        .collect();
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(cleaned.as_bytes())
+        .unwrap_or_default()
+}
+
+/// v4.7.9 `NewDynamicConfiguration::reloadCaddyOrRestore()`: Caddy keeps its running
+/// configuration when a reload fails, but it would fail to load the saved file on the next proxy
+/// start. So a file that Caddy rejects is not kept: a new file is removed, an edited one gets its
+/// old content back. A stopped proxy reads the file when it starts.
+async fn reload_caddy_or_restore(
+    jobs: &coolify_jobs::Jobs,
+    s: &ServerRow,
+    file: &str,
+    previous: Option<Vec<u8>>,
+    value: &str,
+) -> Result<(), String> {
+    let srv = Srv::from_row(jobs, s.clone());
+    if proxy_ops::container_status(&srv, "coolify-proxy").await != "running" {
+        return Ok(());
+    }
+    // `Server::reloadCaddy()`.
+    let Err(e) = jobs
         .instant_remote(
-            &s,
-            &[format!(
-                "echo '{encoded}' | base64 -d | tee {file} > /dev/null"
-            )],
+            s,
+            &[
+                "docker exec coolify-proxy caddy reload --config /config/caddy/Caddyfile.autosave"
+                    .to_string(),
+            ],
             true,
             "server.proxy.dynamic",
         )
         .await
-    {
-        return toast_error(e);
+    else {
+        return Ok(());
+    };
+    match previous {
+        None => {
+            jobs.instant_remote(s, &[format!("rm -f {file}")], true, "server.proxy.dynamic")
+                .await?;
+        }
+        Some(previous) => write_dynamic_file(jobs, s, file, &previous).await?,
     }
-    reload_caddy(&state, &s).await;
-    Ok(ok(json!({"message": "Dynamic configuration saved."})).into_response())
+    Err(caddy_rejected_message(&e, value))
+}
+
+/// The error of `reloadCaddyOrRestore()`. Global options are valid only where Caddy reads them
+/// first (for example a custom base file).
+fn caddy_rejected_message(error: &str, value: &str) -> String {
+    let hint = if starts_with_caddy_global_options(value) {
+        " Caddy reads global options only from the first block of the Caddyfile. Add them as labels of the proxy container on the Configuration page, for example caddy.email=you@example.com."
+    } else {
+        ""
+    };
+    format!("Caddy rejected the configuration, so it was not saved. {error}{hint}")
+}
+
+/// `startsWithCaddyGlobalOptions()`: a global options block has no key. Caddy accepts it only as
+/// the first block of the Caddyfile.
+fn starts_with_caddy_global_options(caddyfile: &str) -> bool {
+    for line in caddyfile.split("\r\n").flat_map(|l| l.split(['\n', '\r'])) {
+        let line = coolify_remote::text::php_trim(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // "{$DOMAIN} {" is a site address from an environment variable, not a global block.
+        return line == "{"
+            || line
+                .strip_prefix('{')
+                .is_some_and(|rest| rest.starts_with([' ', '\t', '\x0B', '\x0C']));
+    }
+    false
 }
 
 /// `DynamicConfigurationNavbar::delete`.
@@ -1036,6 +1145,11 @@ async fn delete_backup(
 
 // ── Logs ────────────────────────────────────────────────────────────────
 
+/// `DOCKER_LOGS_LOCAL_TIMEOUT` (v4.7.9): the local wait for a `docker logs` command, longer than
+/// its 30 second bound on the server plus the 5 second kill-after.
+pub(crate) const DOCKER_LOGS_LOCAL_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(45);
+
 /// `GetLogs::MAX_DISPLAY_SIZE_BYTES`.
 pub(crate) const MAX_DISPLAY_SIZE_BYTES: usize = 5 * 1024 * 1024;
 /// `GetLogs::MAX_DOWNLOAD_SIZE_BYTES`.
@@ -1164,20 +1278,17 @@ async fn logs(
         format!("{options} ")
     };
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
-    // `boundedLogCommand`: one byte over the limit means the output was cut.
-    let out = jobs
-        .instant_remote(
-            &s,
-            &[format!(
-                "(docker logs {options}{container}) 2>&1 | head -c {}",
-                max + 1
-            )],
-            false,
+    // `boundedLogCommand`: one byte over the limit means the output was cut. v4.7.9:
+    // `remoteCommandWithTimeout($command, 30)` and `Process::timeout(DOCKER_LOGS_LOCAL_TIMEOUT)`.
+    let docker_logs =
+        coolify_remote::shell::with_timeout(&format!("docker logs {options}{container}"), 30);
+    let out = coolify_jobs::server_ops::Srv::from_row(jobs, s.clone())
+        .run_timeout(
+            &[format!("({docker_logs}) 2>&1 | head -c {}", max + 1)],
             "server.logs",
+            DOCKER_LOGS_LOCAL_TIMEOUT,
         )
         .await
-        .ok()
-        .flatten()
         .unwrap_or_default();
     let truncated = out.len() > max;
     let cut = if truncated {
@@ -1207,4 +1318,42 @@ async fn logs(
         text = coolify_compat::redact::redact_text(&text, &[], &[]);
     }
     Ok(ok(json!({"logs": text})).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_a_caddy_global_options_block_at_the_start() {
+        assert!(starts_with_caddy_global_options(
+            "# comment\n\n{\n  email you@example.com\n}\n"
+        ));
+        assert!(starts_with_caddy_global_options("{ email a@b.c }"));
+        // "{$DOMAIN} {" is a site address from an environment variable.
+        assert!(!starts_with_caddy_global_options(
+            "{$DOMAIN} {\n  respond 200\n}"
+        ));
+        assert!(!starts_with_caddy_global_options("example.com {\n}\n{\n}"));
+        assert!(!starts_with_caddy_global_options("# only a comment"));
+    }
+
+    #[test]
+    fn a_rejected_caddy_file_names_the_error_and_the_hint() {
+        assert_eq!(
+            caddy_rejected_message("Error: adapting config", "example.com {\n}"),
+            "Caddy rejected the configuration, so it was not saved. Error: adapting config"
+        );
+        assert!(
+            caddy_rejected_message("x", "{\n email a@b.c\n}")
+                .ends_with("for example caddy.email=you@example.com.")
+        );
+    }
+
+    #[test]
+    fn decodes_base64_like_php() {
+        assert_eq!(php_base64_decode("aGk="), b"hi".to_vec());
+        assert_eq!(php_base64_decode("aGk=\n"), b"hi".to_vec());
+        assert!(php_base64_decode("").is_empty());
+    }
 }

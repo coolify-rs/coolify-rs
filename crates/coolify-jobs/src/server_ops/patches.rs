@@ -108,6 +108,8 @@ fn risky(package_manager: &str) -> RiskTable {
                     "kernel-uek",
                     "kernel-uek-core",
                     "kernel-uek-modules",
+                    "kernel6.[0-9]",
+                    "kernel6.[0-9][0-9]",
                 ],
             ),
             (
@@ -200,20 +202,66 @@ fn risky(package_manager: &str) -> RiskTable {
     }
 }
 
-/// `riskFor`: `fnmatch` with `*` only.
+/// `riskFor`: `fnmatch($pattern, $package)`.
 pub fn risk_for(package_manager: &str, package: &str) -> Option<&'static str> {
     for (risk, patterns) in risky(package_manager) {
         for p in *patterns {
-            let hit = match p.strip_suffix('*') {
-                Some(prefix) => package.starts_with(prefix),
-                None => *p == package,
-            };
-            if hit {
+            if fnmatch(p.as_bytes(), package.as_bytes()) {
                 return Some(risk);
             }
         }
     }
     None
+}
+
+/// PHP `fnmatch()` without flags, for the patterns of `RISKY_PACKAGES`: `*`, `?` and bracket
+/// expressions such as `[0-9]` (v4.7.9 `kernel6.[0-9]`).
+fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|i| fnmatch(rest, &text[i..])),
+        Some((b'?', rest)) => !text.is_empty() && fnmatch(rest, &text[1..]),
+        Some((b'[', rest)) => {
+            let Some(end) = rest.iter().skip(1).position(|&c| c == b']').map(|i| i + 1) else {
+                return text.first() == Some(&b'[') && fnmatch(rest, &text[1..]);
+            };
+            let Some((&c, text_rest)) = text.split_first() else {
+                return false;
+            };
+            let (negated, set) = match rest[..end].split_first() {
+                Some((b'!' | b'^', set)) => (true, set),
+                _ => (false, &rest[..end]),
+            };
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == b'-' {
+                    hit |= (set[i]..=set[i + 2]).contains(&c);
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != negated && fnmatch(&rest[end + 1..], text_rest)
+        }
+        Some((p, rest)) => text.first() == Some(p) && fnmatch(rest, &text[1..]),
+    }
+}
+
+#[cfg(test)]
+mod fnmatch_tests {
+    use super::{fnmatch, risk_for};
+
+    #[test]
+    fn bracket_patterns_match_amazon_linux_kernels() {
+        assert!(fnmatch(b"kernel6.[0-9]", b"kernel6.1"));
+        assert!(fnmatch(b"kernel6.[0-9][0-9]", b"kernel6.12"));
+        assert!(!fnmatch(b"kernel6.[0-9]", b"kernel6.12"));
+        assert!(fnmatch(b"glibc-langpack-*", b"glibc-langpack-en"));
+        assert!(!fnmatch(b"kernel", b"kernel-core"));
+        assert_eq!(risk_for("dnf", "kernel6.12"), Some("kernel"));
+    }
 }
 
 static APT_LINE: LazyLock<Regex> =
@@ -645,6 +693,14 @@ pub async fn check_updates(srv: &Srv) -> Map<String, Value> {
             "kernels".into(),
             parse_kernels(&quiet(KERNELS_COMMAND).await).unwrap_or(Value::Null),
         );
+        // v4.7.9: Amazon Linux 2023 locks its repositories to the installed release.
+        if os_id == "amzn" {
+            out.insert(
+                "newer_release".into(),
+                parse_newer_amazon_linux_release(&quiet(AMAZON_LINUX_RELEASE_COMMAND).await)
+                    .map_or(Value::Null, |r| json!(r)),
+            );
+        }
         out.insert("osId".into(), json!(os_id));
         out.insert("package_manager".into(), json!(pm));
         Ok(out)
@@ -1131,7 +1187,7 @@ async fn scan_host_packages_after_update(jobs: &Jobs, server_id: i64) {
 /// `CheckUpdates::KERNELS_COMMAND` (v4.7.5): prints the running kernel (`RUNNING|<uname -r>`),
 /// each installed kernel (`KERNEL|<package>|<version>[|<arch>]`), and the kernel that boots next
 /// (`BOOT|<uname -r>`, or `BOOT|newest`) when the boot loader tells it.
-pub const KERNELS_COMMAND: &str = r#"sh -c 'echo "RUNNING|$(uname -r)"; if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f="\${db:Status-Abbrev}|\${Package}|\${Version}\n" "linux-image-[0-9]*" 2>/dev/null | sed -n "s/^ii *|/KERNEL|/p"; fi; if command -v rpm >/dev/null 2>&1; then rpm -q --qf "KERNEL|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}\n" kernel-core kernel kernel-uek-core 2>/dev/null | grep "^KERNEL|"; fi; if command -v grubby >/dev/null 2>&1; then b=$(grubby --default-kernel 2>/dev/null); case "$b" in */vmlinuz-*) echo "BOOT|${b##*/vmlinuz-}";; esac; elif [ -f /etc/default/grub ]; then d=$(cat /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | sed -n "s/^[[:space:]]*GRUB_DEFAULT=//p" | tail -n 1 | tr -d "\042\047"); if [ "$d" = saved ]; then d=$(grub-editenv list 2>/dev/null | sed -n "s/^saved_entry=//p"); fi; case "$d" in ""|0) echo "BOOT|newest";; *) r=$(printf "%s\n" "$d" | sed -n -e "s/.*with Linux \([^ ]*\).*/\1/p" -e "s/.*gnulinux-\([0-9][^>]*\)-\(advanced\|recovery\)-.*/\1/p" | head -n 1); if [ -n "$r" ]; then echo "BOOT|$r"; fi;; esac; fi; exit 0'"#;
+pub const KERNELS_COMMAND: &str = r#"sh -c 'echo "RUNNING|$(uname -r)"; if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f="\${db:Status-Abbrev}|\${Package}|\${Version}\n" "linux-image-[0-9]*" 2>/dev/null | sed -n "s/^ii *|/KERNEL|/p"; fi; if command -v rpm >/dev/null 2>&1; then rpm -q --qf "KERNEL|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}\n" kernel-core kernel kernel-uek-core 2>/dev/null | grep "^KERNEL|"; rpm -qa --qf "KERNEL|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}\n" "kernel6.[0-9]" "kernel6.[0-9][0-9]" 2>/dev/null; fi; if command -v grubby >/dev/null 2>&1; then b=$(grubby --default-kernel 2>/dev/null); case "$b" in */vmlinuz-*) echo "BOOT|${b##*/vmlinuz-}";; esac; elif [ -f /etc/default/grub ]; then d=$(cat /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null | sed -n "s/^[[:space:]]*GRUB_DEFAULT=//p" | tail -n 1 | tr -d "\042\047"); if [ "$d" = saved ]; then d=$(grub-editenv list 2>/dev/null | sed -n "s/^saved_entry=//p"); fi; case "$d" in ""|0) echo "BOOT|newest";; *) r=$(printf "%s\n" "$d" | sed -n -e "s/.*with Linux \([^ ]*\).*/\1/p" -e "s/.*gnulinux-\([0-9][^>]*\)-\(advanced\|recovery\)-.*/\1/p" | head -n 1); if [ -n "$r" ]; then echo "BOOT|$r"; fi;; esac; fi; exit 0'"#;
 
 /// `withoutEpoch()`.
 fn without_epoch(version: &str) -> &str {
@@ -1140,6 +1196,46 @@ fn without_epoch(version: &str) -> &str {
             rest
         }
         _ => version,
+    }
+}
+
+/// `CheckUpdates::AMAZON_LINUX_RELEASE_COMMAND` (v4.7.9): prints the installed and the newest
+/// Amazon Linux 2023 release. AL2023 locks its repositories to the installed release, so the
+/// other dnf commands see only the updates of that release. The newest release comes from the
+/// `system-release` package of the `latest` repositories.
+pub const AMAZON_LINUX_RELEASE_COMMAND: &str = r#"sh -c 'echo "CURRENT|$(rpm -q --qf "%{VERSION}" system-release 2>/dev/null)"; echo "LATEST|$(LANG=C dnf -q --releasever=latest repoquery --latest-limit 1 --qf "%{version}" system-release 2>/dev/null | tail -n 1)"; exit 0'"#;
+
+static AMAZON_CURRENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^CURRENT\|([0-9.]+)$"));
+static AMAZON_LATEST: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^LATEST\|([0-9.]+)$"));
+
+/// `CheckUpdates::parseNewerAmazonLinuxRelease()` (v4.7.9): the newest Amazon Linux 2023
+/// release when it is newer than the installed one.
+pub fn parse_newer_amazon_linux_release(output: &str) -> Option<String> {
+    let current = AMAZON_CURRENT.captures(output)?.get(1)?.as_str();
+    let latest = AMAZON_LATEST.captures(output)?.get(1)?.as_str();
+    (super::version_compare(latest, current) == std::cmp::Ordering::Greater)
+        .then(|| latest.to_owned())
+}
+
+#[cfg(test)]
+mod amazon_linux_release_tests {
+    use super::parse_newer_amazon_linux_release;
+
+    #[test]
+    fn a_newer_release_is_reported() {
+        assert_eq!(
+            parse_newer_amazon_linux_release("CURRENT|2023.6.20250107\nLATEST|2023.9.20251117\n"),
+            Some("2023.9.20251117".to_owned())
+        );
+        assert_eq!(
+            parse_newer_amazon_linux_release("CURRENT|2023.9.20251117\nLATEST|2023.9.20251117"),
+            None
+        );
+        assert_eq!(
+            parse_newer_amazon_linux_release("CURRENT|2023.9.1\nLATEST|"),
+            None
+        );
+        assert_eq!(parse_newer_amazon_linux_release(""), None);
     }
 }
 

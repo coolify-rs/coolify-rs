@@ -81,23 +81,23 @@ async fn empty_database_gets_the_baseline() {
             .await,
         0
     );
-    // The dump is Coolify v4.6.0: `boot` goes on to the v4.7.5 migrations, which are all it lacks.
+    // The dump is Coolify v4.6.0: `boot` goes on to the v4.7.x migrations, which are all it lacks.
     let created = guard(&db.url()).await;
-    assert_eq!(created.schema().missing.len(), 27);
+    assert_eq!(created.schema().missing.len(), 38);
     let names: Vec<&str> = bootstrap::MIGRATIONS.iter().map(|m| m.name).collect();
     let (after, on_boot) = created.schema().after_migrations(&names, false);
-    assert_eq!(on_boot.len(), 27);
+    assert_eq!(on_boot.len(), 38);
     assert!(after.read_only_reason.is_none(), "{after:?}");
     created.pool().close().await;
     let ran = bootstrap::apply_migrations(&db.url(), bootstrap::MIGRATIONS)
         .await
         .unwrap();
     assert_eq!(ran, on_boot);
-    assert_eq!(db.count("SELECT count(*) FROM migrations").await, 520);
+    assert_eq!(db.count("SELECT count(*) FROM migrations").await, 531);
     assert_eq!(
         db.count("SELECT count(*) FROM migrations WHERE batch = 2")
             .await,
-        27
+        38
     );
     assert_eq!(
         db.count(
@@ -124,7 +124,7 @@ async fn empty_database_gets_the_baseline() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(db.count("SELECT count(*) FROM migrations").await, 520);
+    assert_eq!(db.count("SELECT count(*) FROM migrations").await, 531);
     db.drop_db().await;
 }
 
@@ -378,10 +378,10 @@ INSERT INTO s3_storages (id, uuid, name, region, key, secret, bucket, endpoint, 
 "#;
 
 /// A coolify-rs install created at upstream `main` @ b5823c7 upgrades itself on `boot`: the five
-/// v4.5.3 migrations, the fifteen of v4.6.0 and the twenty-seven of v4.7.5 run, the schema equals
-/// a fresh install's, and writes are allowed.
+/// v4.5.3 migrations, the fifteen of v4.6.0, the twenty-seven of v4.7.5 and the eleven of v4.7.9
+/// run, the schema equals a fresh install's, and writes are allowed.
 #[tokio::test]
-async fn a_b5823c7_database_upgrades_to_4_7_5() {
+async fn a_b5823c7_database_upgrades_to_4_7_9() {
     use coolify_db::testing::{MIGRATIONS_B5823C7, SCHEMA_B5823C7};
 
     let old = TestDb::with_baseline(SCHEMA_B5823C7, MIGRATIONS_B5823C7, UPGRADE_SEED).await;
@@ -390,7 +390,7 @@ async fn a_b5823c7_database_upgrades_to_4_7_5() {
         old.db.schema().read_only_reason.is_some(),
         "an un-upgraded database lacks the v4.5.3 migrations"
     );
-    assert_eq!(old.db.schema().missing.len(), 47);
+    assert_eq!(old.db.schema().missing.len(), 58);
 
     // `coolify-rs boot`: prepare, the log drains to stop, then the schema changes.
     assert_eq!(bootstrap::prepare(&url).await.unwrap(), Prepared::Existing);
@@ -459,7 +459,7 @@ async fn a_b5823c7_database_upgrades_to_4_7_5() {
             .fetch_all(&mut conn)
             .await
             .unwrap();
-    assert_eq!(batches.len(), 47);
+    assert_eq!(batches.len(), 58);
     assert!(batches.iter().all(|(_, b)| *b == 2));
     // v4.7.5: the storage from before the upgrade is an S3 one.
     let (kind, bucket): (String, Option<String>) =
@@ -480,7 +480,7 @@ async fn a_b5823c7_database_upgrades_to_4_7_5() {
     old.drop_db().await;
 }
 
-/// The schema at `url` equals a fresh install's (the baseline: Coolify v4.7.5).
+/// The schema at `url` equals a fresh install's (the baseline: Coolify v4.7.9).
 async fn assert_same_schema_as_baseline(url: &str) {
     let fresh = TestDb::new("").await;
     let expected = fingerprint(&url_of(&fresh.name)).await;
@@ -488,12 +488,18 @@ async fn assert_same_schema_as_baseline(url: &str) {
     assert!(expected.iter().any(|r| r.contains("update_channel")));
     assert!(expected.iter().any(|r| r.contains("image_scan_cpus")));
     assert!(expected.iter().any(|r| r == "relation stars r"));
+    assert!(expected.iter().any(|r| r.contains("variable_fs_path")));
+    assert!(
+        expected
+            .iter()
+            .any(|r| r.contains("db_backup_executions_backup_fk"))
+    );
     let actual = fingerprint(url).await;
     let only_upgraded: Vec<&String> = actual.iter().filter(|r| !expected.contains(r)).collect();
     let only_fresh: Vec<&String> = expected.iter().filter(|r| !actual.contains(r)).collect();
     assert!(
         only_upgraded.is_empty() && only_fresh.is_empty(),
-        "schema differs from v4.7.5: upgraded has {only_upgraded:#?}, v4.7.5 has {only_fresh:#?}"
+        "schema differs from v4.7.9: upgraded has {only_upgraded:#?}, v4.7.9 has {only_fresh:#?}"
     );
     assert_eq!(actual, expected);
     fresh.drop_db().await;
@@ -517,16 +523,16 @@ INSERT INTO personal_access_tokens (id, tokenable_type, tokenable_id, name, toke
 "#;
 
 /// coolify-rs 4.5.3-rs.N (a database Coolify v4.5.3 created) upgrades itself on `boot`: the fifteen
-/// v4.6.0 migrations and the twenty-seven of v4.7.5 run in name order, write tokens get the new
-/// delete ability, the schema equals a fresh install's, and writes are allowed.
+/// v4.6.0 migrations, the twenty-seven of v4.7.5 and the eleven of v4.7.9 run in name order, write
+/// tokens get the new delete ability, the schema equals a fresh install's, and writes are allowed.
 #[tokio::test]
-async fn a_4_5_3_database_upgrades_to_4_7_5() {
+async fn a_4_5_3_database_upgrades_to_4_7_9() {
     use coolify_db::testing::{MIGRATIONS_4_5_3, SCHEMA_4_5_3};
 
     let old = TestDb::with_baseline(SCHEMA_4_5_3, MIGRATIONS_4_5_3, TOKENS_SEED).await;
     let url = url_of(&old.name);
     assert!(old.db.schema().read_only_reason.is_some());
-    assert_eq!(old.db.schema().missing.len(), 42);
+    assert_eq!(old.db.schema().missing.len(), 53);
     assert!(
         !old.db
             .schema()
@@ -535,18 +541,22 @@ async fn a_4_5_3_database_upgrades_to_4_7_5() {
     // What `check-schema` reports for it: nothing left missing once `boot` has run.
     let names: Vec<&str> = bootstrap::MIGRATIONS.iter().map(|m| m.name).collect();
     let (after, on_boot) = old.db.schema().after_migrations(&names, false);
-    assert_eq!(on_boot.len(), 42);
+    assert_eq!(on_boot.len(), 53);
     assert!(after.read_only_reason.is_none(), "{after:?}");
 
     assert_eq!(bootstrap::prepare(&url).await.unwrap(), Prepared::Existing);
     let ran = bootstrap::apply_migrations(&url, bootstrap::MIGRATIONS)
         .await
         .unwrap();
-    // Name order, as `php artisan migrate` runs pending migrations: v4.7.5's image scanning
-    // tables come before v4.6.0's last four.
+    // Name order, as `php artisan migrate` runs pending migrations: v4.7.9's basic auth change
+    // comes first, v4.7.5's image scanning tables before v4.6.0's last four.
     assert_eq!(ran, on_boot);
     assert!(ran.windows(2).all(|w| w[0] < w[1]));
-    assert!(ran.iter().all(|m| m.as_str() < "2026_11_10"));
+    assert_eq!(
+        ran.first().map(String::as_str),
+        Some("2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications")
+    );
+    assert!(ran.iter().all(|m| m.as_str() < "2026_11_18"));
     assert!(
         bootstrap::apply_migrations(&url, bootstrap::MIGRATIONS)
             .await
@@ -593,7 +603,7 @@ async fn a_4_5_3_database_upgrades_to_4_7_5() {
         .fetch_all(&mut conn)
         .await
         .unwrap();
-    assert_eq!(batches, vec![2; 42]);
+    assert_eq!(batches, vec![2; 53]);
     conn.close().await.ok();
 
     let upgraded = guard(&url).await;
@@ -644,23 +654,24 @@ type PolicyRow = (
 );
 
 /// coolify-rs 4.6.0-rs.N (a database Coolify v4.6.0 created) upgrades itself on `boot`: the
-/// twenty-seven migrations of v4.7.0 to v4.7.5 run with their data changes, and writes are allowed.
+/// twenty-seven migrations of v4.7.0 to v4.7.5 and the eleven of v4.7.7 to v4.7.9 run with their
+/// data changes, and writes are allowed.
 #[tokio::test]
-async fn a_4_6_0_database_upgrades_to_4_7_5() {
+async fn a_4_6_0_database_upgrades_to_4_7_9() {
     use coolify_db::testing::{MIGRATIONS_4_6_0, SCHEMA_4_6_0};
 
     let old = TestDb::with_baseline(SCHEMA_4_6_0, MIGRATIONS_4_6_0, SEED_4_6_0).await;
     let url = url_of(&old.name);
     assert!(
         old.db.schema().read_only_reason.is_some(),
-        "an un-upgraded database lacks the v4.7.5 migrations"
+        "an un-upgraded database lacks the v4.7.x migrations"
     );
-    assert_eq!(old.db.schema().missing.len(), 27);
+    assert_eq!(old.db.schema().missing.len(), 38);
     assert!(!old.db.schema().has_column("s3_storages", "type"));
     assert!(!old.db.schema().has_table("stars"));
     let names: Vec<&str> = bootstrap::MIGRATIONS.iter().map(|m| m.name).collect();
     let (after, on_boot) = old.db.schema().after_migrations(&names, false);
-    assert_eq!(on_boot.len(), 27);
+    assert_eq!(on_boot.len(), 38);
     assert!(after.read_only_reason.is_none(), "{after:?}");
 
     assert_eq!(bootstrap::prepare(&url).await.unwrap(), Prepared::Existing);
@@ -674,13 +685,17 @@ async fn a_4_6_0_database_upgrades_to_4_7_5() {
         .await
         .unwrap();
     assert_eq!(ran, on_boot);
+    // v4.7.9's basic auth change is dated before the rest.
     assert_eq!(
-        ran.first().map(String::as_str),
-        Some("2026_10_29_100000_create_image_scanning_tables")
+        ran[..2],
+        [
+            "2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications".to_owned(),
+            "2026_10_29_100000_create_image_scanning_tables".to_owned(),
+        ]
     );
     // The two that share a timestamp run in file name order.
     assert_eq!(
-        ran[1..3],
+        ran[2..4],
         [
             "2026_10_30_120000_add_git_ssh_known_hosts_to_applications_table".to_owned(),
             "2026_10_30_120000_add_ssh_host_key_to_server_settings_table".to_owned(),
@@ -688,7 +703,7 @@ async fn a_4_6_0_database_upgrades_to_4_7_5() {
     );
     assert_eq!(
         ran.last().map(String::as_str),
-        Some("2026_11_09_140000_add_image_scanner_time_and_cpu_limits_to_server_settings_table")
+        Some("2026_11_17_212555_add_variable_fs_path_to_local_file_volumes_table")
     );
     assert!(
         bootstrap::apply_migrations(&url, bootstrap::MIGRATIONS)
@@ -889,7 +904,7 @@ async fn a_4_6_0_database_upgrades_to_4_7_5() {
         .fetch_all(&mut conn)
         .await
         .unwrap();
-    assert_eq!(batches, vec![2; 27]);
+    assert_eq!(batches, vec![2; 38]);
     conn.close().await.ok();
 
     let upgraded = guard(&url).await;
@@ -956,7 +971,7 @@ async fn a_nightly_database_loses_the_removed_columns() {
             .await
             .unwrap()
             .len(),
-        27
+        38
     );
     let has = |columns: &[String], name: &str| columns.iter().any(|c| c == name);
     let instance = columns_of(&url, "instance_settings").await;
@@ -995,14 +1010,337 @@ async fn a_nightly_database_loses_the_removed_columns() {
     old.drop_db().await;
 }
 
-/// A database Coolify v4.7.5 created is writable as it is, and boot changes nothing in it.
+/// The migrations of v4.7.7 to v4.7.9, in name order.
+const NEW_IN_4_7_9: [&str; 11] = [
+    "2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications",
+    "2026_11_15_120000_cascade_database_backup_executions_on_schedule_delete",
+    "2026_11_15_130000_backfill_finished_at_of_ended_deployments",
+    "2026_11_15_140000_remove_duplicate_environment_variables",
+    "2026_11_15_150000_rewrite_websocket_schemes_of_domains",
+    "2026_11_15_160000_add_installation_account_to_github_apps_table",
+    "2026_11_15_170000_add_created_by_invitation_to_users_table",
+    "2026_11_16_085347_clear_unchecked_health_check_response_texts",
+    "2026_11_16_120000_add_public_ips_to_server_settings_table",
+    "2026_11_17_161116_add_is_same_repository_to_application_previews_table",
+    "2026_11_17_212555_add_variable_fs_path_to_local_file_volumes_table",
+];
+
+/// Rows of a Coolify v4.7.6 installation that the v4.7.9 migrations change or must leave alone.
+const SEED_4_7_6: &str = r#"
+INSERT INTO users (id, name, email, password, force_password_reset) VALUES
+  (1, 'root', 'root@example.test', 'x', false),
+  (2, 'invited', 'invited@example.test', 'x', true),
+  (3, 'invited-sso', 'sso@example.test', 'x', true),
+  (4, 'no-password', 'none@example.test', NULL, true);
+INSERT INTO oauth_identities (user_id, provider, issuer, provider_user_id) VALUES
+  (3, 'github', 'https://github.com', '3');
+INSERT INTO teams (id, name, personal_team) VALUES (1, 'acme', false);
+INSERT INTO private_keys (id, uuid, name, private_key, team_id) VALUES (1, 'k', 'k', 'x', 1);
+INSERT INTO servers (id, uuid, name, ip, team_id, private_key_id) VALUES (1, 's1', 'one', '10.0.0.1', 1, 1);
+INSERT INTO server_settings (server_id) VALUES (1);
+INSERT INTO standalone_dockers (id, uuid, name, network, server_id) VALUES (1, 'd1', 'd', 'coolify', 1);
+INSERT INTO projects (id, uuid, name, team_id) VALUES (1, 'p-uuid', 'Proj', 1);
+INSERT INTO environments (id, uuid, name, project_id) VALUES (1, 'e-uuid', 'production', 1);
+INSERT INTO applications (id, uuid, name, environment_id, build_pack, git_branch, git_repository, destination_type,
+                          destination_id, fqdn, docker_compose_domains, health_check_response_text, updated_at) VALUES
+  (1, 'a1', 'websocket', 1, 'dockercompose', 'main', 'r', 'App\Models\StandaloneDocker', 1,
+   'wss://a.test,https://b.test, ws://c.test',
+   '{"web":{"domain":"wss://web.test"},"api":{"domain":"https://api.test"}}', 'OK', '2026-01-02 03:04:05'),
+  (2, 'a2', 'plain', 1, 'dockerfile', 'main', 'r', 'App\Models\StandaloneDocker', 1,
+   'https://plain.test/ws://x', '{"web": {"domain": "https://web.test"}}', NULL, '2026-01-02 03:04:05');
+INSERT INTO application_previews (id, uuid, pull_request_id, pull_request_html_url, application_id, fqdn, updated_at) VALUES
+  (1, 'pv1', 7, 'https://github.test/o/r/pull/7', 1, 'ws://pr-7.a.test', '2026-01-02 03:04:05');
+INSERT INTO services (id, uuid, name, environment_id, docker_compose_raw, destination_type, destination_id) VALUES
+  (1, 'sv1', 'svc', 1, 'services: {}', 'App\Models\StandaloneDocker', 1);
+INSERT INTO service_applications (id, uuid, name, service_id, fqdn) VALUES (1, 'sa1', 'web', 1, 'WSS://svc.test:3000');
+INSERT INTO scheduled_database_backups (id, uuid, frequency, database_type, database_id, team_id) VALUES
+  (1, 'b1', '0 0 * * *', 'App\Models\StandalonePostgresql', 1, 1);
+INSERT INTO scheduled_database_backup_executions (id, uuid, scheduled_database_backup_id) VALUES
+  (1, 'x1', 1), (2, 'x2', 99);
+INSERT INTO application_deployment_queues (id, application_id, deployment_uuid, status, finished_at, updated_at) VALUES
+  (1, '1', 'q1', 'finished', NULL, '2026-01-02 03:04:05'),
+  (2, '1', 'q2', 'failed', NULL, '2026-01-02 03:04:06'),
+  (3, '1', 'q3', 'cancelled-by-user', NULL, '2026-01-02 03:04:07'),
+  (4, '1', 'q4', 'skipped', NULL, '2026-01-02 03:04:08'),
+  (5, '1', 'q5', 'in_progress', NULL, '2026-01-02 03:04:09'),
+  (6, '1', 'q6', 'finished', '2026-01-01 00:00:00', '2026-01-02 03:04:10');
+"#;
+
+const APP_KEY: &str = "base64:hPAFGDXpvHW0ZnwoP/YKkC1WJ+9Bv2jZCwc1hGGaI3s=";
+
+/// coolify-rs 4.7.6-rs.N (a database Coolify v4.7.6 created: the v4.6.0 dump and the migrations
+/// of v4.7.0 to v4.7.5) upgrades itself on `boot`: the eleven migrations of v4.7.7 to v4.7.9 run
+/// with their data changes, the schema equals a fresh install's, and writes are allowed.
 #[tokio::test]
-async fn a_4_7_5_database_is_writable() {
+async fn a_4_7_6_database_upgrades_to_4_7_9() {
+    use coolify_compat::Encrypter;
+    use coolify_db::testing::{MIGRATIONS_4_6_0, SCHEMA_4_6_0};
+
+    let old = TestDb::with_baseline(SCHEMA_4_6_0, MIGRATIONS_4_6_0, "").await;
+    let url = url_of(&old.name);
+    let until_4_7_6: Vec<Migration> = bootstrap::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|m| !NEW_IN_4_7_9.contains(&m.name))
+        .collect();
+    assert_eq!(
+        bootstrap::apply_migrations(&url, &until_4_7_6)
+            .await
+            .unwrap()
+            .len(),
+        27
+    );
+    let at_4_7_6 = guard(&url).await;
+    assert!(at_4_7_6.schema().read_only_reason.is_some());
+    assert_eq!(at_4_7_6.schema().missing, NEW_IN_4_7_9.map(str::to_owned));
+    at_4_7_6.pool().close().await;
+
+    let key = Encrypter::new(APP_KEY).unwrap();
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    sqlx::raw_sql(SEED_4_7_6).execute(&mut conn).await.unwrap();
+    // Variables of application 1 (`None`: no value; the others are stored encrypted).
+    let variables: [(i64, &str, Option<&str>, &str); 9] = [
+        // A later Compose parse added empty copies of a restored value.
+        (
+            10,
+            "POSTGRES_USERNAME",
+            Some("myRestoredUsername"),
+            "2025-06-01 10:00:00",
+        ),
+        (11, "POSTGRES_USERNAME", None, "2025-07-01 10:00:00"),
+        (12, "POSTGRES_USERNAME", Some(""), "2025-07-02 10:00:00"),
+        // Several copies with a value: the most recently changed one.
+        (13, "JOB_ATTEMPTS", Some("3"), "2025-06-01 10:00:00"),
+        (14, "JOB_ATTEMPTS", Some("5"), "2025-07-01 10:00:00"),
+        // No copy with a value: the most recently changed one.
+        (15, "EMPTY_ONLY", None, "2025-06-01 10:00:00"),
+        (16, "EMPTY_ONLY", None, "2025-07-01 10:00:00"),
+        // A later empty copy of a value the key cannot read (row 21, below).
+        (22, "UNREADABLE", Some(""), "2025-07-01 10:00:00"),
+        // One of each key per resource and preview flag (rows 18 to 20, below).
+        (17, "API_KEY", Some("production"), "2025-06-01 10:00:00"),
+    ];
+    for (id, name, value, updated_at) in variables {
+        sqlx::query(
+            "INSERT INTO environment_variables \
+             (id, uuid, key, value, resourceable_type, resourceable_id, updated_at) \
+             VALUES ($1, $2, $3, $4, 'App\\Models\\Application', 1, $5::timestamp)",
+        )
+        .bind(id)
+        .bind(format!("ev{id}"))
+        .bind(name)
+        .bind(value.map(|v| key.encrypt_string(v)))
+        .bind(updated_at)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    conn.execute(
+        r"INSERT INTO environment_variables
+            (id, uuid, key, value, is_preview, resourceable_type, resourceable_id, updated_at) VALUES
+          (18, 'ev18', 'API_KEY', 'preview', true, 'App\Models\Application', 1, '2025-06-01 10:00:00'),
+          (19, 'ev19', 'API_KEY', 'other', false, 'App\Models\Application', 2, '2025-06-01 10:00:00'),
+          (20, 'ev20', 'API_KEY', 'service', false, 'App\Models\Service', 1, '2025-06-01 10:00:00'),
+          (21, 'ev21', 'UNREADABLE', 'not-a-payload', false, 'App\Models\Application', 1, '2025-06-01 10:00:00'),
+          (23, 'ev23', 'ORPHAN', NULL, false, NULL, NULL, '2025-06-01 10:00:00'),
+          (24, 'ev24', 'ORPHAN', NULL, false, NULL, NULL, '2025-07-01 10:00:00')",
+    )
+    .await
+    .unwrap();
+    conn.close().await.ok();
+
+    let ran = bootstrap::apply_migrations_with_key(&url, bootstrap::MIGRATIONS, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(ran, NEW_IN_4_7_9.map(str::to_owned));
+    assert!(
+        bootstrap::apply_migrations_with_key(&url, bootstrap::MIGRATIONS, Some(&key))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM environment_variables ORDER BY id")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, vec![10, 14, 16, 17, 18, 19, 20, 21, 23, 24]);
+
+    // Domains: `ws://` and `wss://` at the start of a domain, written without touching `updated_at`.
+    #[allow(clippy::type_complexity)]
+    let apps: Vec<(i64, Option<String>, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, fqdn, docker_compose_domains, health_check_response_text, updated_at::text \
+         FROM applications ORDER BY id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        apps,
+        vec![
+            (
+                1,
+                Some("https://a.test,https://b.test, http://c.test".to_owned()),
+                Some(
+                    r#"{"web":{"domain":"https:\/\/web.test"},"api":{"domain":"https:\/\/api.test"}}"#
+                        .to_owned()
+                ),
+                None,
+                "2026-01-02 03:04:05".to_owned()
+            ),
+            (
+                2,
+                Some("https://plain.test/ws://x".to_owned()),
+                Some(r#"{"web": {"domain": "https://web.test"}}"#.to_owned()),
+                None,
+                "2026-01-02 03:04:05".to_owned()
+            ),
+        ]
+    );
+    let preview: (Option<String>, bool, String) = sqlx::query_as(
+        "SELECT fqdn, is_same_repository, updated_at::text FROM application_previews WHERE id = 1",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        preview,
+        (
+            Some("http://pr-7.a.test".to_owned()),
+            false,
+            "2026-01-02 03:04:05".to_owned()
+        )
+    );
+    let service: Option<String> =
+        sqlx::query_scalar("SELECT fqdn FROM service_applications WHERE id = 1")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(service.as_deref(), Some("https://svc.test:3000"));
+
+    // Only accounts with a pending invitation password, and no SSO identity.
+    let invited: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT id, created_by_invitation FROM users ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(invited, vec![(1, false), (2, true), (3, false), (4, false)]);
+
+    // Ended deployments get `updated_at` as their end time.
+    let finished: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, finished_at::text FROM application_deployment_queues ORDER BY id",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let finished: Vec<(i64, Option<&str>)> =
+        finished.iter().map(|(id, f)| (*id, f.as_deref())).collect();
+    assert_eq!(
+        finished,
+        vec![
+            (1, Some("2026-01-02 03:04:05")),
+            (2, Some("2026-01-02 03:04:06")),
+            (3, Some("2026-01-02 03:04:07")),
+            (4, Some("2026-01-02 03:04:08")),
+            (5, None),
+            (6, Some("2026-01-01 00:00:00")),
+        ]
+    );
+
+    // The orphaned execution is gone, and executions now go with their schedule.
+    let executions: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM scheduled_database_backup_executions ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(executions, vec![1]);
+    conn.execute("DELETE FROM scheduled_database_backups WHERE id = 1")
+        .await
+        .unwrap();
+    let executions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_database_backup_executions")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(executions, 0);
+
+    // Encrypted basic auth passwords are longer than 255 characters.
+    conn.execute(
+        "UPDATE applications SET http_basic_auth_password = repeat('x', 400) WHERE id = 1",
+    )
+    .await
+    .unwrap();
+    let batches: Vec<i32> = sqlx::query_scalar("SELECT batch FROM migrations WHERE id > 520")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(batches, vec![3; 11]);
+    conn.close().await.ok();
+
+    let upgraded = guard(&url).await;
+    assert!(upgraded.schema().read_only_reason.is_none());
+    assert!(upgraded.schema().missing.is_empty());
+    for (table, column) in [
+        ("github_apps", "installation_account"),
+        ("users", "created_by_invitation"),
+        ("server_settings", "public_ipv4"),
+        ("server_settings", "public_ipv6"),
+        ("application_previews", "is_same_repository"),
+        ("local_file_volumes", "variable_fs_path"),
+    ] {
+        assert!(
+            upgraded.schema().has_column(table, column),
+            "{table}.{column}"
+        );
+    }
+    upgraded.pool().close().await;
+
+    assert_same_schema_as_baseline(&url).await;
+    old.drop_db().await;
+}
+
+/// Without `APP_KEY`, no value can be read: of each key, the most recently changed copy with a
+/// stored value is kept, as upstream keeps values its key cannot read.
+#[tokio::test]
+async fn duplicate_variables_without_a_key_keep_a_stored_value() {
+    let test = TestDb::new("").await;
+    let url = url_of(&test.name);
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    conn.execute(
+        "DELETE FROM migrations WHERE migration = '2026_11_15_140000_remove_duplicate_environment_variables'; \
+         INSERT INTO environment_variables (id, uuid, key, value, resourceable_type, resourceable_id, updated_at) VALUES \
+           (1, 'ev1', 'A', 'stored', 'App\\Models\\Application', 1, '2025-06-01 10:00:00'), \
+           (2, 'ev2', 'A', '', 'App\\Models\\Application', 1, '2025-07-01 10:00:00'), \
+           (3, 'ev3', 'A', NULL, 'App\\Models\\Application', 1, NULL)",
+    )
+    .await
+    .unwrap();
+    conn.close().await.ok();
+    assert_eq!(
+        bootstrap::apply_migrations(&url, bootstrap::MIGRATIONS)
+            .await
+            .unwrap(),
+        vec!["2026_11_15_140000_remove_duplicate_environment_variables".to_owned()]
+    );
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM environment_variables ORDER BY id")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.ok();
+    assert_eq!(kept, vec![1]);
+    test.drop_db().await;
+}
+
+/// A database Coolify v4.7.9 created is writable as it is, and boot changes nothing in it.
+#[tokio::test]
+async fn a_4_7_9_database_is_writable() {
     let test = TestDb::new("").await;
     let url = url_of(&test.name);
     assert!(test.db.schema().read_only_reason.is_none());
     assert!(test.db.schema().missing.is_empty());
-    assert_eq!(test.db.schema().applied, 520);
+    assert_eq!(test.db.schema().applied, 531);
     let before = fingerprint(&url).await;
     assert!(
         bootstrap::highlight_log_drain_servers(&url)
@@ -1040,7 +1378,7 @@ async fn a_newer_coolify_database_is_read_only() {
     test.drop_db().await;
 }
 
-/// The four rows a real, long-lived Coolify installation has beyond the v4.7.5 tree:
+/// The four rows a real, long-lived Coolify installation has beyond the v4.7.9 tree:
 /// migrations upstream renamed or deleted after they ran.
 const HISTORICAL_ROWS: &str = "INSERT INTO migrations (migration, batch) VALUES \
      ('2018_08_08_100000_create_telescope_entries_table', 1), \
@@ -1058,7 +1396,7 @@ async fn a_long_lived_coolify_database_is_writable() {
     assert!(schema.unknown.is_empty());
     assert!(schema.missing.is_empty());
     assert_eq!(schema.historical.len(), 4);
-    assert_eq!(schema.applied, 524);
+    assert_eq!(schema.applied, 535);
     test.db.ensure_writable().unwrap();
     assert!(
         bootstrap::apply_migrations(&url, bootstrap::MIGRATIONS)

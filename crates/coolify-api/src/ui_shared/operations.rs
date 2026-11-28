@@ -318,6 +318,10 @@ async fn delete_service(
         flag("delete_volumes"),
         flag("delete_connected_networks"),
         flag("delete_configurations"),
+        // v4.7.9 `deleteBackups`: off unless selected.
+        body.get("delete_backups")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     );
     tracing::info!(target: "audit", event = "service.deleted", team_id = ctx.team_id, service_uuid = %s.uuid, "deletion queued");
     Ok(ok(json!({"message": "Service deletion request queued."})).into_response())

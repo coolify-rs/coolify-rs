@@ -231,7 +231,6 @@
               base="{base}/{row.database.database_uuid}"
               edit={openedEdit}
               canUpdate={data.can_update}
-              actionsInHeader={false}
               onchanged={(e) => (openedEdit = e)}
             />
           {/key}

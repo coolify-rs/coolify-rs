@@ -26,6 +26,6 @@
       <label for="serverParts-path" class="mb-0! flex items-center gap-1.5 leading-4">Directory</label>
     </div>
     <input id="serverParts-path" type="text" class="input" bind:value={parts.path} placeholder="backups/coolify" autocomplete="off" {disabled} />
-    <p class="mt-1 text-[12px] text-neutral-500 dark:text-fg-dim">Absolute path from the root of the server, for example home/user/backups. Leave it empty to use the login directory.</p>
+    <p class="mt-1 text-[12px] text-neutral-500 dark:text-fg-dim">Absolute path from the root of the server, also without a leading slash. For example, home/backups on a Hetzner Storage Box, where only home is writable. Leave it empty to use the login directory.</p>
   </div>
 </div>

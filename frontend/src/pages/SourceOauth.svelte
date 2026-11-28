@@ -216,7 +216,14 @@
         </p>
       </div>
       <div class="flex shrink-0 flex-wrap items-center gap-2 sm:ml-auto">
-        <button type="button" class="button" onclick={testConnection}>Test connection</button>
+        {#if gitlab}
+          <button type="button" class="button" onclick={testConnection}>Test connection</button>
+        {:else}
+          <!-- v4.7.9: the test uses the saved settings, so it waits for unsaved edits to be saved. -->
+          <fieldset class="contents" disabled={dirty} title="Tests the saved settings">
+            <button type="button" class="button" onclick={testConnection}>Test connection</button>
+          </fieldset>
+        {/if}
         {#if data.can_delete}
           {@render deleteButton()}
         {/if}
@@ -236,7 +243,15 @@
           <FormInput {disabled} id="name" label="Name" bind:value={form.name} error={err('name')} />
           {#if data.can_make_system_wide || !gitlab}
             <div class="lg:col-span-2 max-w-xs">
-              <Checkbox id="isSystemWide" {disabled} label="System wide" helper="If checked, this {app_} App will be available for everyone in this coolify-rs instance." bind:checked={form.isSystemWide} />
+              <!-- v4.7.9 Gitea `instantSave()` saves the whole form (`submit()`). -->
+              <Checkbox
+                id="isSystemWide"
+                {disabled}
+                label="System wide"
+                helper="If checked, this {app_} App will be available for everyone in this coolify-rs instance."
+                bind:checked={form.isSystemWide}
+                onchange={() => !gitlab && submit()}
+              />
             </div>
           {/if}
           {#if form.isSystemWide}

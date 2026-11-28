@@ -27,10 +27,20 @@ pub const FAILED_SETUP: &str = "setup";
 pub const FAILED_CONNECTION: &str = "connection";
 
 /// `$timeout` and `$uniqueFor` of the job.
-const JOB_TIMEOUT: Duration = Duration::from_secs(3600);
+/// v4.7.9: prepare, database update, the database status read at the highest Grype time limit,
+/// and the other details.
+const JOB_TIMEOUT: Duration = Duration::from_secs(
+    (TIMEOUT_PREPARE
+        + TIMEOUT_DB_UPDATE
+        + super::commands::MAX_GRYPE_TIMEOUT
+        + 60
+        + 2 * TIMEOUT_DETAILS)
+        .unsigned_abs(),
+);
 const TIMEOUT_PREPARE: i64 = 1900;
-const TIMEOUT_DB_UPDATE: i64 = 400;
-const TIMEOUT_DB_STATUS: i64 = 120;
+/// The 900 s limit of the `db-update` container plus 60 s.
+const TIMEOUT_DB_UPDATE: i64 = 960;
+const TIMEOUT_DETAILS: i64 = 120;
 const HOUR: Duration = Duration::from_secs(3600);
 const WEEK: Duration = Duration::from_secs(7 * 86400);
 
@@ -244,13 +254,18 @@ pub async fn store_details(server: &ScanServer, commands: &ScannerCommands) {
     cache::forget(&built_at_cache_key(id));
     cache::forget(&disk_used_cache_key(id));
 
-    let status = run(server, &commands.db_status(), TIMEOUT_DB_STATUS).await;
+    let status = run(
+        server,
+        &commands.db_status(),
+        super::scan_image::grype_step_timeout(&commands.host),
+    )
+    .await;
     if let Some(built) = built_zulu(&status) {
         cache::put(&built_at_cache_key(id), Value::String(built), WEEK);
         let preparing =
             state(id).is_some_and(|s| s == STATE_PULLING || s == STATE_UPDATING_DATABASE);
         if !preparing
-            && run(server, &commands.scanner_images(), TIMEOUT_DB_STATUS)
+            && run(server, &commands.scanner_images(), TIMEOUT_DETAILS)
                 .await
                 .exit_code("scanner-images")
                 == Some(0)
@@ -265,7 +280,7 @@ pub async fn store_details(server: &ScanServer, commands: &ScannerCommands) {
         }
     }
 
-    let usage = run(server, &commands.disk_usage(), TIMEOUT_DB_STATUS).await;
+    let usage = run(server, &commands.disk_usage(), TIMEOUT_DETAILS).await;
     let (database, sboms) = (usage.size("disk-db"), usage.size("disk-sboms"));
     if database.is_some() || sboms.is_some() {
         cache::put(

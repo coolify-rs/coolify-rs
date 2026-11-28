@@ -38,3 +38,22 @@ export function setProjectCrumbs(data: ProjectPageData, envUuid?: string): void 
   }
   page.switchers = switchers;
 }
+
+/**
+ * `$resourceItems` of components/top-breadcrumb.blade.php: the applications, databases and services of the
+ * environment, sorted by name, for the "Resources" switcher of a resource page.
+ */
+export function resourceSwitchItems(
+  res: { applications?: { uuid: string; name: string }[]; databases?: { uuid: string; name: string }[]; services?: { uuid: string; name: string }[] },
+  project: string,
+  env: string,
+  active: string,
+): { label: string; uuid: string; href: string; active: boolean }[] {
+  const base = `/project/${project}/environment/${env}`;
+  const item = (kind: string) => (r: { uuid: string; name: string }) => ({ label: r.name, uuid: r.uuid, href: `${base}/${kind}/${r.uuid}`, active: r.uuid === active });
+  return [
+    ...(res.applications ?? []).map(item('application')),
+    ...(res.databases ?? []).map(item('database')),
+    ...(res.services ?? []).map(item('service')),
+  ].sort((a, b) => strnatcmp(a.label.toLowerCase(), b.label.toLowerCase()));
+}

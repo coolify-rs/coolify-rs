@@ -160,6 +160,17 @@ pub async fn find_by_id(db: &Db, id: i64) -> DbResult<Option<ServerRow>> {
     r.map(|(s, st)| row(&s, st.as_deref())).transpose()
 }
 
+/// `Server::withTrashed()->find($id)`.
+pub async fn find_by_id_with_trashed(db: &Db, id: i64) -> DbResult<Option<ServerRow>> {
+    let r: Option<(String, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT row_to_json(s)::text, {SETTINGS} FROM servers s WHERE s.id = $1 LIMIT 1"
+    ))
+    .bind(id)
+    .fetch_optional(db.pool())
+    .await?;
+    r.map(|(s, st)| row(&s, st.as_deref())).transpose()
+}
+
 /// UUIDs of every server that is not soft-deleted (all teams).
 pub async fn live_uuids(db: &Db) -> DbResult<Vec<String>> {
     Ok(

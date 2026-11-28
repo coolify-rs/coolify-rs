@@ -5,11 +5,13 @@ own: a new installation gets the dump of upstream's schema, and `coolify-rs boot
 migrations (translated from the PHP) to bring a database created by an earlier coolify-rs build, or by an older
 Coolify, to the current baseline. The baseline schemas:
 
-- **Current baseline: Coolify v4.7.5 (520 migrations).** It has no dump of its own yet: it is the v4.6.0 dump below
-  plus the twenty-seven migrations of v4.7.0 to v4.7.5 in `bootstrap::MIGRATIONS`, which `coolify-rs boot`,
-  `create-schema` and the test databases (`TestDb::new`) apply after loading the dump. Capturing
-  `compat/baseline/upstream-4.7.5-*.sql` (UPSTREAM_BASELINE.md, "Reproducing the baseline") and comparing it with a
-  `coollabsio/coolify:4.7.5` database is a pending check.
+- **Current baseline: Coolify v4.7.9 (531 migrations).** It has no dump of its own yet: it is the v4.6.0 dump below
+  plus the twenty-seven migrations of v4.7.0 to v4.7.5 and the eleven of v4.7.7 to v4.7.9 (v4.7.6 has none) in
+  `bootstrap::MIGRATIONS`, which `coolify-rs boot`, `create-schema` and the test databases (`TestDb::new`) apply after
+  loading the dump. Two v4.7.9 migrations change data with Rust (`bootstrap::Step`): duplicate environment variables
+  are removed after decrypting their values with `APP_KEY`, and `ws://`/`wss://` domains are rewritten as PHP's
+  `preg_replace_callback` and `json_encode` do. Comparing the result with a `coollabsio/coolify:4.7.9` database
+  (UPSTREAM_BASELINE.md, "Reproducing the baseline") is a pending check.
 - `compat/baseline/upstream-4.6.0-schema.sql` + `-migrations.sql`: Coolify v4.6.0 (493 migrations), the dump a new
   installation loads and the schema coolify-rs 4.6.0-rs.N created. Not captured from the official image (the reference stack was not used): it is the v4.5.3 dump below,
   loaded on Postgres 15.19, with the fifteen v4.6.0 migrations of `bootstrap::MIGRATIONS` applied, then `pg_dump -s`;

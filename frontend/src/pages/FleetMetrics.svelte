@@ -153,7 +153,7 @@
     dataLabels: { enabled: false },
     grid: { borderColor: 'rgba(128, 128, 128, 0.14)', strokeDashArray: 4 },
     legend: { show: false },
-    xaxis: { type: 'datetime', labels: { datetimeUTC: true, style: { colors: textColor } } },
+    xaxis: { type: 'datetime', labels: { datetimeUTC: false, style: { colors: textColor } } },
     yaxis: { min: 0, max: (max: number) => (max > 0 ? max * 1.2 : 1), forceNiceScale: true, tickAmount: 4, labels: { style: { colors: textColor }, formatter } },
     noData: { text: 'No data for this range', style: { color: textColor } },
     tooltip: { shared: true, intersect: false, marker: { show: false }, custom: customTooltip(formatter) },

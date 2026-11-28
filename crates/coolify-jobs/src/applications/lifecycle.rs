@@ -283,17 +283,20 @@ impl Jobs {
         }
     }
 
-    /// `DeleteResourceJob` for an application (already soft deleted).
+    /// `DeleteResourceJob` for an application (already soft deleted). v4.7.9: `delete_backups`
+    /// (`deleteBackups`) deletes the backup files too; else only the schedules go.
     pub fn spawn_application_delete(
         &self,
         a: ApplicationRow,
         delete_volumes: bool,
         delete_configurations: bool,
         delete_networks: bool,
+        delete_backups: bool,
     ) -> tokio::task::JoinHandle<()> {
         let jobs = self.clone();
         tokio::spawn(async move {
             let db = jobs.0.db.clone();
+            jobs.cancel_active_deployments_of_deleted(&a).await;
             if let Some(e) = jobs.stop_application(&a, true, true, true).await
                 && e != "Server is not functional"
                 && let Some(server_id) = a.server_id()
@@ -311,8 +314,17 @@ impl Jobs {
                 && let Ok(t) = ServerInfo::from_row(&row).target(&jobs).await
             {
                 let mut cmds: Vec<String> = Vec::new();
-                if delete_configurations {
-                    cmds.push(format!("rm -rf /data/coolify/applications/{}", a.uuid));
+                if delete_configurations
+                    && let Some(cmd) = delete_configurations_command(
+                        &a.uuid,
+                        &coolify_db::application_ops::preview_pull_request_ids_with_trashed(
+                            &db, a.id,
+                        )
+                        .await
+                        .unwrap_or_default(),
+                    )
+                {
+                    cmds.push(cmd);
                 }
                 if delete_volumes {
                     // `deleteVolumes()`: skips volumes shared with a SQLite database.
@@ -335,26 +347,28 @@ impl Jobs {
                         .await;
                 }
             }
-            // `deleteScheduledVolumeBackups()`: failures are logged, the local rows still go.
-            let server = match a.server_id() {
-                Some(id) => servers::find_by_id(&db, id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|r| ServerInfo::from_row(&r)),
-                None => None,
-            };
-            for backup in ops::volume_backup_schedules(&db, a.id)
-                .await
-                .unwrap_or_default()
-            {
-                if let Err(e) = jobs
-                    .delete_volume_schedule(&backup, server.as_ref(), true, true)
-                    .await
-                {
-                    tracing::warn!(application = %a.uuid, error = %e, "Remote backup cleanup failed while deleting resource");
-                }
+            // v4.7.9 `if ($this->deleteBackups) $this->deleteBackupFiles()`.
+            let owners = [(apps::MORPH, a.id)];
+            if delete_backups {
+                let server = match a.server_id() {
+                    Some(id) => servers::find_by_id(&db, id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|r| ServerInfo::from_row(&r)),
+                    None => None,
+                };
+                jobs.delete_backup_files(
+                    a.str("name").unwrap_or_default(),
+                    a.int("environment_id"),
+                    server.as_ref(),
+                    &owners,
+                    &[],
+                )
+                .await;
             }
+            // `deleteLocalResource()`: the volume backup schedules go with the application.
+            jobs.delete_volume_backup_schedule_rows(&owners).await;
             // `$resource->maintenanceServers()` before the rows go.
             let maintenance_servers = if a.bool("is_maintenance_enabled") {
                 let mut ids: Vec<i64> = a.server_id().into_iter().collect();
@@ -386,7 +400,75 @@ impl Jobs {
     }
 }
 
+/// `Application::deleteConfigurations()` (v4.7.9): the folder of the application and the own
+/// folders of its previews (`deploymentWorkdir()`), also of deleted previews. A uuid such as `..`
+/// would point the folder at its parent, so only a plain uuid is removed.
+pub fn delete_configurations_command(uuid: &str, pull_request_ids: &[i64]) -> Option<String> {
+    if uuid.is_empty()
+        || !uuid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    let workdir = format!("/data/coolify/applications/{uuid}");
+    let mut paths = vec![crate::compose_parser::php::escapeshellarg(&workdir)];
+    for pr in pull_request_ids {
+        paths.push(crate::compose_parser::php::escapeshellarg(
+            &crate::compose_parser::volumes::add_preview_deployment_suffix(&workdir, *pr),
+        ));
+    }
+    Some(format!("rm -rf {}", paths.join(" ")))
+}
+
 impl Jobs {
+    /// `DeleteResourceJob::cancelActiveDeployments($application)` (v4.7.9, 437c09fb1): the
+    /// deployment records go with the application, and the helper cleanup keeps helper containers
+    /// without a record, so a running build would go on until it ends. The cancelled deployments
+    /// free their build slots for queued deployments of other applications.
+    async fn cancel_active_deployments_of_deleted(&self, a: &ApplicationRow) {
+        let db = &self.0.db;
+        let now = Utc::now().naive_utc();
+        let active = apps::deployments_with_status(db, a.id, &["queued", "in_progress"])
+            .await
+            .unwrap_or_default();
+        let mut server_ids: Vec<i64> = Vec::new();
+        for d in &active {
+            let _ = apps::update_deployment(
+                db,
+                d.id,
+                &[
+                    (
+                        "status",
+                        ColumnValue::Text(Some("cancelled-by-user".into())),
+                    ),
+                    ("finished_at", ColumnValue::Time(now)),
+                ],
+                now,
+            )
+            .await;
+            let entry = apps::LogEntry {
+                command: None,
+                output: "Deployment cancelled: the application was deleted.".into(),
+                kind: "stderr",
+                timestamp: Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+                hidden: false,
+                batch: 1,
+            };
+            let _ = apps::append_log(db, d.id, &[entry], now).await;
+            self.cleanup_cancelled_deployment(d).await;
+            if let Some(id) = d.int("server_id")
+                && !server_ids.contains(&id)
+            {
+                server_ids.push(id);
+            }
+        }
+        for server_id in server_ids {
+            // `next_after_cancel($server)`.
+            self.queue_next_deployment(a.id, server_id).await;
+        }
+    }
+
     /// `CleanupCancelledDeployment::run`: removes the helper container of a cancelled deployment,
     /// on the build server and on the deployment server (`helperContainerServers()`: a restart
     /// creates the helper on the deployment server even when a build server was selected).
@@ -507,5 +589,29 @@ impl Jobs {
             .or(containers.first())
             .and_then(|c| c.get("Names").and_then(Value::as_str))
             .map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Application::deleteConfigurations()` (v4.7.9): the folders of the previews go too, and a
+    /// uuid that is not plain removes nothing.
+    #[test]
+    fn delete_configurations_removes_the_preview_folders() {
+        assert_eq!(
+            delete_configurations_command("abc123", &[]).as_deref(),
+            Some("rm -rf '/data/coolify/applications/abc123'")
+        );
+        assert_eq!(
+            delete_configurations_command("abc123", &[3, 7]).as_deref(),
+            Some(
+                "rm -rf '/data/coolify/applications/abc123' '/data/coolify/applications/abc123-pr-3' '/data/coolify/applications/abc123-pr-7'"
+            )
+        );
+        assert_eq!(delete_configurations_command("..", &[]), None);
+        assert_eq!(delete_configurations_command("", &[]), None);
+        assert_eq!(delete_configurations_command("a/b", &[]), None);
     }
 }

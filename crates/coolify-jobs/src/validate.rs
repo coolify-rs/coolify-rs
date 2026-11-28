@@ -310,7 +310,11 @@ impl Validation<'_> {
             remote
                 .run_quiet(
                     t,
-                    &["docker network create coolify --attachable >/dev/null 2>&1 || true"],
+                    // v4.7.9 `validateCoolifyNetwork()`: `dockerProxyNetworkEnsureCommand('coolify')`.
+                    &[
+                        crate::server_ops::proxy::docker_proxy_network_ensure_command("coolify")
+                            .as_str(),
+                    ],
                     RunOptions::op("validate.network"),
                 )
                 .await;

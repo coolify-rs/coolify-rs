@@ -159,82 +159,18 @@ async fn hostname_users(
     Ok(users)
 }
 
-/// `FILTER_VALIDATE_IP` with `FILTER_FLAG_IPV4` / `FILTER_FLAG_IPV6`.
-fn ip_version(address: &str) -> Option<u8> {
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) => Some(4),
-        Ok(std::net::IpAddr::V6(_)) => Some(6),
-        Err(_) => None,
-    }
-}
-
 /// `ServerDnsAddresses::forServer($server)->publicAddresses()`: IPv4 first.
 async fn public_addresses(
     state: &AppState,
     server_id: Option<i64>,
 ) -> Result<Vec<String>, ApiError> {
-    let Some(server_id) = server_id else {
-        return Ok(Vec::new());
-    };
-    let Some(server) = coolify_db::servers::find_by_id(&state.db, server_id).await? else {
-        return Ok(Vec::new());
-    };
-    let settings: Option<(Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT public_ipv4, public_ipv6 FROM instance_settings WHERE id = 0")
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(|_| ApiError::Internal)?;
-    let (public_v4, public_v6) = settings.unwrap_or_default();
-    let filled = |v: &Option<String>| v.clone().filter(|v| !v.is_empty());
-    let ip = server
-        .record
-        .get("ip")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let instance = server.id == 0;
-    let configured = if instance {
-        filled(&public_v4).or_else(|| filled(&public_v6)).or(ip)
-    } else {
-        ip
-    };
-    // `resolveServerIpAddress()`: the resolved IP, or the configured value.
-    let address = match configured
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
-        None => None,
-        Some(c) if c.parse::<std::net::IpAddr>().is_ok() => Some(c.to_owned()),
-        Some(c) => match tokio::net::lookup_host((c, 0)).await {
-            Ok(mut found) => Some(
-                found
-                    .next()
-                    .map_or_else(|| c.to_owned(), |a| a.ip().to_string()),
-            ),
-            Err(_) => Some(c.to_owned()),
-        },
-    };
-    let (mut ipv4, mut ipv6) = (None, None);
-    if let Some(a) = address.filter(|a| !a.trim().is_empty()) {
-        match ip_version(&a) {
-            Some(4) => ipv4 = Some(a),
-            Some(6) => ipv6 = Some(a),
-            _ => {}
-        }
-    }
-    if instance {
-        if ipv4.is_none() {
-            ipv4 = public_v4.filter(|v| ip_version(v) == Some(4));
-        }
-        if ipv6.is_none() {
-            ipv6 = public_v6.filter(|v| ip_version(v) == Some(6));
-        }
-    }
-    Ok([ipv4, ipv6]
-        .into_iter()
-        .flatten()
-        .filter(|a| cf::is_public_address(a))
-        .collect())
+    Ok(
+        coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(
+            &state.db, server_id,
+        )
+        .await
+        .public_addresses(),
+    )
 }
 
 /// `ServerDnsAddresses::recordContent($requested)`.

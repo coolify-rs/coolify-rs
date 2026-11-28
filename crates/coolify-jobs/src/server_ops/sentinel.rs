@@ -394,10 +394,11 @@ pub async fn check_and_start_sentinel(jobs: &Jobs, server_id: i64) -> Result<(),
     let latest = latest_sentinel_version();
     let status = srv
         .run(
-            &[
-                "docker ps -a --filter 'name=^coolify-sentinel$' --format '{{.State}} {{.Status}}'"
-                    .to_string(),
-            ],
+            // v4.7.9: bounded by `remoteCommandWithTimeout()`.
+            &[coolify_remote::shell::with_timeout(
+                "docker ps -a --filter 'name=^coolify-sentinel$' --format '{{.State}} {{.Status}}'",
+                20,
+            )],
             "sentinel.status",
         )
         .await?
@@ -414,7 +415,9 @@ pub async fn check_and_start_sentinel(jobs: &Jobs, server_id: i64) -> Result<(),
     }
     let output = srv
         .run_quiet(
-            &["docker exec coolify-sentinel sh -c 'curl -s http://127.0.0.1:8888/api/version; echo; printf \"Authorization: Bearer %s\\n\" \"$TOKEN\" | curl -sf -H @- http://127.0.0.1:8888/api/push-status'".to_string()],
+            // v4.7.9: bounded, and `|| true` keeps the exit code of a Sentinel without
+            // /api/push-status at 0, so its version is still read.
+            &[coolify_remote::shell::with_timeout("docker exec coolify-sentinel sh -c 'curl -s --max-time 5 http://127.0.0.1:8888/api/version; echo; printf \"Authorization: Bearer %s\\n\" \"$TOKEN\" | curl -sf --max-time 5 -H @- http://127.0.0.1:8888/api/push-status || true'", 20)],
             "sentinel.version",
         )
         .await
