@@ -241,6 +241,76 @@ async fn sockets_without_a_session_are_refused() {
     f.h.finish().await;
 }
 
+/// `getTerminalAuthHeaders()`: the terminal takes the scheme of the session cookie from the
+/// cookies and the page, not from the connection. Here the app sees the peer address and trusts no
+/// proxy, so every request is plain HTTP, as when the proxy's terminal route reaches coolify-rs
+/// without a trusted `X-Forwarded-Proto: https`; the page itself was served over HTTPS.
+#[tokio::test]
+async fn the_terminal_reads_the_session_cookie_of_the_page_scheme() {
+    let f = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = f.h.app.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let open_at = |cookie: String, origin: String| async move {
+        let mut req = format!("ws://{addr}/terminal/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    };
+    let (name, alice) = f.alice.0.split_once('=').unwrap();
+    let bob = f.h.ui_login("bob@example.test").await;
+    let bob = bob.0.split_once('=').unwrap().1.to_string();
+
+    // A page over HTTPS sends the HTTPS cookie; a stale plain HTTP cookie of a member who may
+    // not open a terminal does not hide it.
+    let cookies = [
+        format!("{name}={alice}"),
+        format!("{name}_http={bob}; {name}={alice}"),
+    ];
+    for cookie in cookies {
+        let mut ws = open_at(cookie.clone(), format!("https://{addr}")).await;
+        send(&mut ws, json!({"ping": true})).await;
+        assert_eq!(next(&mut ws).await, "pong", "{cookie}");
+        let t = token(&f, &f.alice, None).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        send(&mut ws, json!({"terminalToken": t})).await;
+        assert_eq!(next(&mut ws).await, "pty-ready", "{cookie}");
+        until(&mut ws, "READY").await;
+        send(&mut ws, json!({"message": "exit\r"})).await;
+        until(&mut ws, "pty-exited").await;
+    }
+
+    // A page over plain HTTP sends the `_http` cookie.
+    let mut ws = open_at(format!("{name}_http={alice}"), format!("http://{addr}")).await;
+    send(&mut ws, json!({"ping": true})).await;
+    assert_eq!(next(&mut ws).await, "pong");
+
+    // Without an accepted session the socket is still refused.
+    let mut ws = open_at(format!("{name}_http={bob}"), format!("https://{addr}")).await;
+    assert_eq!(
+        next(&mut ws).await,
+        "close:4401:Unauthorized: Invalid credentials"
+    );
+    let mut ws = open_at("other=1".into(), format!("https://{addr}")).await;
+    assert_eq!(
+        next(&mut ws).await,
+        "close:4401:Unauthorized: Missing required tokens"
+    );
+    f.h.finish().await;
+}
+
 #[tokio::test]
 async fn a_session_runs_the_command_of_the_server() {
     let f = fixture().await;

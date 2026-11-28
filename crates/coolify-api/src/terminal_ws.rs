@@ -56,7 +56,25 @@ pub async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    ws.on_upgrade(move |socket| run(socket, state, headers))
+    ws.on_upgrade(move |socket| async move {
+        let headers = session_headers(&state, &headers).await;
+        run(socket, state, headers).await;
+    })
+}
+
+/// `authenticateTerminalUpgrade()`: the first header set of `getTerminalAuthHeaders()` that
+/// `/terminal/auth` accepts, else the first one, whose rejection the socket then reports.
+async fn session_headers(state: &AppState, headers: &HeaderMap) -> HeaderMap {
+    let candidates = crate::session::terminal_cookie_candidates(state, headers);
+    for candidate in &candidates {
+        if matches!(authenticate(state, candidate).await, Auth::Allowed) {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| headers.clone())
 }
 
 enum Auth {
