@@ -208,6 +208,21 @@ impl<'a> ContainerFiles<'a> {
             .map(Option::unwrap_or_default)
     }
 
+    /// v4.7.9 `instant_remote_process([remoteCommandWithTimeout($command, 30)], $server,
+    /// timeout: 45)`: a read that waits on a hung dockerd ends on the server too.
+    async fn run_bounded(&self, command: &str) -> Result<String, RemoteError> {
+        let bounded = coolify_remote::shell::with_timeout(command, 30);
+        self.jobs
+            .remote()
+            .run(
+                self.target,
+                &[bounded.as_str()],
+                RunOptions::op("files.command").timeout(std::time::Duration::from_secs(45)),
+            )
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
     fn escape_path(&self, path: &str, label: &str) -> Result<String, String> {
         validate_shell_safe_path(path, label)?;
         let prefix = if self.use_helper { "/proc/1/root" } else { "" };
@@ -298,7 +313,7 @@ impl<'a> ContainerFiles<'a> {
             .exec(&inner)
             .await
             .map_err(|e| ListError::ShellUnavailable(e.message))?;
-        match self.run(&command).await {
+        match self.run_bounded(&command).await {
             Ok(raw) => Ok(parse_listing(&raw)),
             Err(e) if self.use_helper || matches!(e.code, Some(126 | 127)) => {
                 Err(ListError::ShellUnavailable(e.message))
@@ -315,7 +330,7 @@ impl<'a> ContainerFiles<'a> {
             "[ -f {escaped} ] && [ -r {escaped} ] || exit 1; sz=$(stat -Lc %s -- {escaped}) || exit 1; if [ \"$sz\" -gt {MAX_CONTENT_SIZE} ]; then echo TOOBIG; exit 0; fi; if [ -s {escaped} ] && ! grep -qI '' -- {escaped}; then echo BINARY; exit 0; fi; echo OK; base64 -- {escaped} || exit 1"
         );
         let command = self.exec(&cmd).await.map_err(|e| e.message.clone())?;
-        let raw = self.run(&command).await.map_err(|e| e.message)?;
+        let raw = self.run_bounded(&command).await.map_err(|e| e.message)?;
         let (status, payload) = match raw.split_once('\n') {
             Some((s, p)) => (s.to_owned(), p.to_owned()),
             None => (raw.trim().to_owned(), String::new()),
@@ -400,15 +415,17 @@ impl<'a> ContainerFiles<'a> {
     /// `defaultRoot()`.
     pub async fn default_root(&self) -> String {
         let escaped = quote(&self.container);
+        let command = coolify_remote::shell::with_timeout(
+            &format!("docker inspect --format '{{{{.Config.WorkingDir}}}}' {escaped}"),
+            30,
+        );
         let dir = self
             .jobs
             .remote()
             .run_quiet(
                 self.target,
-                &[&format!(
-                    "docker inspect --format '{{{{.Config.WorkingDir}}}}' {escaped}"
-                )],
-                RunOptions::op("files.command"),
+                &[command.as_str()],
+                RunOptions::op("files.command").timeout(std::time::Duration::from_secs(45)),
             )
             .await
             .unwrap_or_default();

@@ -343,3 +343,81 @@ pub fn remove_compose_volume_fields_preserving_comments(
     }
     coolify_compat::yaml::dump_with_indent(cleaned, 10, 2)
 }
+
+/// `composeShortVolumeSavedName($volume, $uuid)` (v4.7.9): the name of the Docker volume that
+/// v4.7.6 and older gave a short-syntax volume with a variable, such as `${DATA}/config:/config` or
+/// `${DATA:-name}:/data`. Those versions ignored the values of the resource, so the source was a
+/// volume name. `None` when the source without those values is a host path.
+pub fn compose_short_volume_saved_name(volume: &str, uuid: &str) -> Option<String> {
+    if !volume.contains("${") {
+        return None;
+    }
+    let source = super::validate::parse_docker_volume_string(volume)
+        .ok()?
+        .source?;
+    if source_is_local(&source) {
+        return None;
+    }
+    Some(format!("{uuid}_{}", super::php::slug(&source)))
+}
+
+/// `composeShortVolumeVariableHostPath($volume, $variables)` (v4.7.9): the host path that the
+/// values of the resource give a short-syntax volume, or `None` when they give a volume name or a
+/// value that is not valid.
+pub fn compose_short_volume_variable_host_path(
+    volume: &str,
+    variables: &super::validate::VolumeVariables,
+) -> Option<String> {
+    let source = super::validate::parse_docker_volume_string_with(volume, Some(variables))
+        .ok()?
+        .source?;
+    source_is_local(&source).then_some(source)
+}
+
+/// `keepSavedComposeBindSource($source, $volume, $mainDirectory, $savedStorage, $resource)`
+/// (v4.7.9): before v4.7.6, a short-syntax host path such as `${DATA:-./data}` always used the
+/// default, also when the resource set DATA. A storage that Coolify saved with that path keeps it,
+/// so its data does not move after the upgrade. Returns the host path, the path of the variable
+/// while the saved path is kept (`variable_fs_path`), and the warning to add.
+pub fn keep_saved_compose_bind_source(
+    source: &str,
+    volume: Option<&str>,
+    main_directory: &str,
+    saved_storage: Option<(&str, &str)>,
+) -> (String, Option<String>, Option<String>) {
+    let unchanged = (source.to_owned(), None, None);
+    let (Some(volume), Some((saved_fs_path, saved_mount_path))) = (volume, saved_storage) else {
+        return unchanged;
+    };
+    if !volume.contains("${") {
+        return unchanged;
+    }
+    let Ok(Some(default_source)) =
+        super::validate::parse_docker_volume_string(volume).map(|v| v.source)
+    else {
+        return unchanged;
+    };
+    if !source_is_local(&default_source) {
+        return unchanged;
+    }
+    let Ok(default_source) =
+        resolve_compose_bind_source(&default_source, main_directory, Some(saved_fs_path))
+    else {
+        return unchanged;
+    };
+    if default_source == source || saved_fs_path != default_source {
+        return unchanged;
+    }
+    let warning = format!(
+        "The storage {saved_mount_path} keeps its saved host path {default_source}. Its variable gives {source}. To use that path, open the storage and click Use the variable path."
+    );
+    (default_source, Some(source.to_owned()), Some(warning))
+}
+
+/// The warning of `keepSavedComposeNamedVolume()` (v4.7.9) when the variable now gives a host
+/// path to a volume that stays in use.
+pub fn kept_named_volume_warning(name: &str, host_path: &str) -> String {
+    format!(
+        "The volume {name} stays in use, so its data does not move. Its variable gives the host path {host_path}. To use that path, copy the data, delete the storage entry {name} in Persistent Storage, and redeploy."
+    )
+}

@@ -31,7 +31,6 @@ use crate::Jobs;
 /// ScannerCommands budgets plus 60 s.
 const TIMEOUT_DEFAULT: i64 = 120;
 const TIMEOUT_DB_UPDATE: i64 = 960;
-const TIMEOUT_SAVE: i64 = 600;
 const TIMEOUT_PACKAGES: i64 = 360;
 /// SSH time on top of the time limit of a scanner container.
 const STEP_MARGIN: i64 = 60;
@@ -43,28 +42,28 @@ const EXIT_TIMEOUT: [i64; 2] = [124, 137];
 /// Exit code of a failed `docker run`, for example a missing bind mount source.
 const EXIT_DOCKER_RUN: i64 = 125;
 
-/// `lockTtl()` without its SBOM and its two Grype runs.
-const LOCK_TTL_WITHOUT_SCANNERS: i64 = 2 * TIMEOUT_DEFAULT
-    + TIMEOUT_DB_UPDATE
+/// `lockTtl()` without its SBOM and its four Grype runs (v4.7.9: two database status reads and
+/// two scans).
+const LOCK_TTL_WITHOUT_SCANNERS: i64 = TIMEOUT_DB_UPDATE
     + 2 * TIMEOUT_DEFAULT
     + TIMEOUT_PULL
     + TIMEOUT_DEFAULT
     + TIMEOUT_PACKAGES
     + TIMEOUT_DEFAULT;
-/// SBOM, packages, and two Grype runs at the highest Syft and Grype time limits: one candidate
-/// scan at most.
-pub const MAX_SCANNER_STEPS_SECONDS: i64 = TIMEOUT_SAVE
-    + commands::MAX_SYFT_TIMEOUT
+/// `sbomStepTimeout()` at the highest Syft time limit: `docker save` and Syft each get the Syft
+/// time limit.
+const MAX_SBOM_STEP_SECONDS: i64 = 2 * commands::MAX_SYFT_TIMEOUT + STEP_MARGIN;
+/// Registry SBOM, packages, and two Grype runs at the highest Syft and Grype time limits: one
+/// candidate scan at most.
+pub const MAX_SCANNER_STEPS_SECONDS: i64 = commands::MAX_SYFT_TIMEOUT
     + STEP_MARGIN
     + TIMEOUT_PACKAGES
     + 2 * (commands::MAX_GRYPE_TIMEOUT + STEP_MARGIN);
 /// `lockTtl()` at the highest Syft and Grype time limits: for job timeouts and marks that do not
 /// know the server.
 pub const MAX_LOCK_TTL: i64 = LOCK_TTL_WITHOUT_SCANNERS
-    + TIMEOUT_SAVE
-    + commands::MAX_SYFT_TIMEOUT
-    + STEP_MARGIN
-    + 2 * (commands::MAX_GRYPE_TIMEOUT + STEP_MARGIN);
+    + MAX_SBOM_STEP_SECONDS
+    + 4 * (commands::MAX_GRYPE_TIMEOUT + STEP_MARGIN);
 /// One wait of a deploy gate for the server lock (spec 5); background scans never wait. The gate
 /// waits again while the lock is busy, see `DeploymentImageScan::gateLockWaitSeconds()`.
 pub const GATE_LOCK_WAIT_SECONDS: u64 = 120;
@@ -216,8 +215,16 @@ pub async fn handle(
         ));
     }
     if let Err(e) = ImageRef::parse(image_ref) {
-        let failure =
-            ScanFailed::detail(ErrorCode::Unknown, format!("invalid image reference: {e}"));
+        // v4.7.9: the detail names the reference and the resource.
+        let name = resource
+            .record
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let failure = ScanFailed::detail(
+            ErrorCode::Unknown,
+            format!("invalid image reference '{image_ref}' of {name}: {e}"),
+        );
         failure.log(&server.name(), server.uuid(), image_ref);
         return Ok(run.fail_before_row(
             resource,
@@ -385,22 +392,29 @@ async fn queue_candidate_check(jobs: &Jobs, scan: &ImageScanRow) {
 /// gone, disk check, SBOM, packages, Grype, cleanup. The lock must not expire under a scan that
 /// still runs.
 pub fn lock_ttl(host: &ScannerHost) -> i64 {
-    LOCK_TTL_WITHOUT_SCANNERS + sbom_step_timeout(host) + 2 * grype_step_timeout(host)
+    LOCK_TTL_WITHOUT_SCANNERS + sbom_step_timeout(host) + 4 * grype_step_timeout(host)
 }
 
 /// `ScanImage::gateScanReserveSeconds($server)`: the deploy time that a gate keeps for its own
-/// scan (SBOM and Grype) after it waited for the lock.
+/// scan (database status, SBOM, and Grype) after it waited for the lock.
 pub fn gate_scan_reserve_seconds(host: &ScannerHost) -> i64 {
-    sbom_step_timeout(host) + grype_step_timeout(host)
+    sbom_step_timeout(host) + 2 * grype_step_timeout(host)
 }
 
 /// `ScanImage::sbomStepTimeout($server)`: SSH timeout of one SBOM step on the server:
 /// `docker save` of a local image, then Syft.
 pub fn sbom_step_timeout(host: &ScannerHost) -> i64 {
-    TIMEOUT_SAVE + host.syft_timeout() + STEP_MARGIN
+    host.save_timeout() + host.syft_timeout() + STEP_MARGIN
 }
 
-/// `ScanImage::grypeStepTimeout($server)`: SSH timeout of one Grype run on the server.
+/// `ScanImage::registrySbomStepTimeout($server)` (v4.7.9): SSH timeout of one SBOM step of a
+/// registry image on the server: Syft only, no `docker save`.
+pub fn registry_sbom_step_timeout(host: &ScannerHost) -> i64 {
+    host.syft_timeout() + STEP_MARGIN
+}
+
+/// `ScanImage::grypeStepTimeout($server)`: SSH timeout of one Grype run on the server, also of a
+/// database status read.
 pub fn grype_step_timeout(host: &ScannerHost) -> i64 {
     host.grype_timeout() + STEP_MARGIN
 }
@@ -1216,11 +1230,24 @@ async fn database_status(
     server: &ScanServer,
     commands: &ScannerCommands,
 ) -> Result<Option<NaiveDateTime>, ScanFailed> {
-    let result = run_step(server, &commands.db_status(), "db-status", TIMEOUT_DEFAULT).await?;
+    // v4.7.9: the status read gets the Grype time limit; its timeout names the step.
+    let result = run_step(
+        server,
+        &commands.db_status(),
+        "db-status",
+        grype_step_timeout(&commands.host),
+    )
+    .await?;
     if EXIT_TIMEOUT.contains(&result.code) {
-        return Err(ScanFailed::detail(
+        let mut context = Map::new();
+        context.insert("step".to_owned(), Value::String("db-status".to_owned()));
+        return Err(ScanFailed::with(
             ErrorCode::Timeout,
-            format!("step db-status exited with code {}", result.code),
+            context,
+            Some(format!(
+                "step db-status exited with code {} (timeout)",
+                result.code
+            )),
         ));
     }
     Ok(if result.code == 0 {
@@ -1367,7 +1394,10 @@ fn compose_builds_image(application: &ScanOwner, image_ref: &str) -> bool {
     {
         return true;
     }
-    let Some(compose) = resource_scans::parsed_compose(application) else {
+    // v4.7.9: `parseDockerComposeYaml()` (a BOM, more aliases, anchors below their keys).
+    let Ok(compose) = crate::compose_parser::validate::parse_docker_compose_yaml(
+        resource_scans::stored_compose(application),
+    ) else {
         return false;
     };
     resource_scans::compose_services(&compose)
@@ -1497,17 +1527,21 @@ mod tests {
     #[test]
     fn lock_budgets() {
         let host = ScannerHost::default();
+        // v4.7.9: `docker save` gets the Syft time limit (at least 600 s), and the two database
+        // status reads get the Grype time limit.
         assert_eq!(sbom_step_timeout(&host), 600 + 600 + 60);
+        assert_eq!(registry_sbom_step_timeout(&host), 600 + 60);
         assert_eq!(grype_step_timeout(&host), 660);
-        assert_eq!(gate_scan_reserve_seconds(&host), 1260 + 660);
-        assert_eq!(lock_ttl(&host), 2700 + 1260 + 2 * 660);
+        assert_eq!(gate_scan_reserve_seconds(&host), 1260 + 2 * 660);
+        assert_eq!(lock_ttl(&host), 2460 + 1260 + 4 * 660);
         let slow = ScannerHost {
             syft_timeout: Some(3600),
             grype_timeout: Some(3600),
             ..ScannerHost::default()
         };
+        assert_eq!(sbom_step_timeout(&slow), 3600 + 3600 + 60);
         assert_eq!(lock_ttl(&slow), MAX_LOCK_TTL);
-        assert_eq!(MAX_SCANNER_STEPS_SECONDS, 600 + 3600 + 60 + 360 + 2 * 3660);
+        assert_eq!(MAX_SCANNER_STEPS_SECONDS, 3600 + 60 + 360 + 2 * 3660);
     }
 
     #[test]

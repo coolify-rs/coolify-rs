@@ -115,7 +115,16 @@ pub async fn sources(
     let mut list = Vec::with_capacity(rows.len());
     for t in rows {
         let r = coolify_db::records::parse_row(&t).map_err(|_| ApiError::Internal)?;
-        list.push(json!({"id": r.get("id"), "name": r.get("name"), "html_url": r.get("html_url")}));
+        // v4.7.9 `$ghapp->accountName()` after the URL of a GitHub App.
+        let account_name = (p == Provider::Github)
+            .then(|| {
+                super::source::github_account_name_of(
+                    r.get("installation_account").and_then(Value::as_str),
+                    r.get("organization").and_then(Value::as_str),
+                )
+            })
+            .flatten();
+        list.push(json!({"id": r.get("id"), "name": r.get("name"), "html_url": r.get("html_url"), "account_name": account_name}));
     }
     let system = crate::routes::git_apps::can_access_system_resources(&state, ctx.user_id).await?;
     Ok(ok(json!({

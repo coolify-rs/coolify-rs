@@ -23,6 +23,7 @@ use super::s3::{S3Target, minio_client_resolve_options};
 use super::storage_type as st;
 use crate::Jobs;
 use crate::compose_parser::validate::validate_shell_safe_path;
+use crate::notifications::BackupTrigger;
 use crate::server::ServerInfo;
 
 /// `withoutOverlapping('database-backup-'.$id)`.
@@ -112,6 +113,22 @@ fn remaining_timeout(
     Ok(remaining)
 }
 
+/// `backupTimeoutError()` (v4.7.9): a command that ran out of time reports only the seconds that
+/// were left of the run for it. The error names the backup timeout instead, which is the value
+/// that the user sets. Other errors stay as they are.
+fn backup_timeout_error(
+    error: coolify_remote::RemoteError,
+    timeout_seconds: i64,
+) -> coolify_remote::RemoteError {
+    if error.code != Some(124) {
+        return error;
+    }
+    coolify_remote::RemoteError {
+        message: format!("The backup timeout of {timeout_seconds} seconds has passed."),
+        code: Some(124),
+    }
+}
+
 /// The state of one job run.
 struct Run<'a> {
     backup: &'a Record,
@@ -128,6 +145,13 @@ struct Run<'a> {
     deadline: std::time::Instant,
     /// `$runHadProblem`: a dump or an upload of this run failed.
     had_problem: std::sync::atomic::AtomicBool,
+    /// `trigger()` (v4.7.9): what started the run, for the notifications.
+    trigger: BackupTrigger,
+    /// `$this->postgres_password`: only a service database sets it, from its container.
+    postgres_password: Option<String>,
+    /// `$this->mysql_account` (v4.7.9): the MySQL or MariaDB account that a service database
+    /// accepts, as user and password.
+    mysql_account: Option<(String, Option<String>)>,
 }
 
 impl Run<'_> {
@@ -219,13 +243,25 @@ impl Jobs {
 
     /// `DatabaseBackupJob::handle`.
     pub async fn run_database_backup(&self, backup_id: i64) {
+        self.run_database_backup_with_trigger(backup_id, BackupTrigger::Manual)
+            .await;
+    }
+
+    /// `DatabaseBackupJob::handle` with `$job->beforeUpdate = true` (v4.7.9 `UpdateCoolify`):
+    /// the notifications name the update as the trigger.
+    pub async fn run_database_backup_before_update(&self, backup_id: i64) {
+        self.run_database_backup_with_trigger(backup_id, BackupTrigger::BeforeUpdate)
+            .await;
+    }
+
+    async fn run_database_backup_with_trigger(&self, backup_id: i64, trigger: BackupTrigger) {
         {
             let mut running = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
             if !running.insert(backup_id) {
                 return;
             }
         }
-        if let Err(e) = self.run_backup_inner(backup_id).await {
+        if let Err(e) = self.run_backup_inner(backup_id, trigger).await {
             tracing::warn!(backup = backup_id, error = %e, "database backup job failed");
         }
         RUNNING
@@ -243,7 +279,9 @@ impl Jobs {
                 return Ok(());
             }
         }
-        let result = self.run_backup_inner(backup_id).await;
+        let result = self
+            .run_backup_inner(backup_id, BackupTrigger::Scheduled)
+            .await;
         RUNNING
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -251,7 +289,7 @@ impl Jobs {
         result
     }
 
-    async fn run_backup_inner(&self, backup_id: i64) -> Result<(), String> {
+    async fn run_backup_inner(&self, backup_id: i64, trigger: BackupTrigger) -> Result<(), String> {
         let db = &self.0.db;
         let backup = parts::backup_by_id(db, backup_id)
             .await
@@ -339,15 +377,23 @@ impl Jobs {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         let mut service_secrets = std::collections::HashMap::new();
+        let mut mysql_account = None;
         if database.is_service() {
             let target = server.target(self).await?;
             let Some(found) = self
-                .service_database_environment(&mut database, &backup, &target, &mut service_secrets)
+                .service_database_environment(
+                    &mut database,
+                    &backup,
+                    &target,
+                    &mut service_secrets,
+                    trigger,
+                )
                 .await?
             else {
                 return Ok(());
             };
-            to_backup = found;
+            to_backup = found.0;
+            mysql_account = found.1;
         }
         if to_backup.is_none() {
             to_backup = match kind {
@@ -384,6 +430,11 @@ impl Jobs {
             .encrypter
             .as_ref()
             .ok_or("No application encryption key has been specified.")?;
+        // `$this->postgres_password`: only a service database sets it, from its container.
+        let postgres_password = service_secrets
+            .get("postgres_password")
+            .filter(|p| !p.is_empty())
+            .cloned();
         let credentials = if database.is_service() {
             conn::Credentials {
                 secrets: service_secrets,
@@ -438,15 +489,20 @@ impl Jobs {
             timeout_seconds: timeout,
             deadline,
             had_problem: std::sync::atomic::AtomicBool::new(false),
+            trigger,
+            postgres_password,
+            mysql_account,
         };
         let prefix = new_public_id().chars().take(16).collect::<String>();
-        let mut last_success = false;
+        // v4.7.9 `$anyLocalBackupSucceeded`: retention runs when any database of the run has a
+        // local backup, not only when the last one succeeded.
+        let mut any_local_success = false;
         for name in names {
             let uuid = format!(
                 "{prefix}{}",
                 new_public_id().chars().take(8).collect::<String>()
             );
-            last_success = match self
+            let done = match self
                 .backup_one(&run, &name, &uuid, &credentials, &storages)
                 .await
             {
@@ -460,8 +516,11 @@ impl Jobs {
                     false
                 }
             };
+            any_local_success |= done;
         }
-        if last_success && let Err(e) = self.remove_old_backups(&backup, &database, &server).await {
+        if any_local_success
+            && let Err(e) = self.remove_old_backups(&backup, &database, &server).await
+        {
             tracing::warn!(backup = backup_id, error = %e, "database backup retention cleanup failed");
         }
         if !run.had_problem.load(std::sync::atomic::Ordering::Relaxed) {
@@ -728,7 +787,7 @@ impl Jobs {
         let Some(team_id) = run.backup.get("team_id").and_then(Value::as_i64) else {
             return;
         };
-        let backup = lookup::scheduled_database_backup(
+        let mut backup = lookup::scheduled_database_backup(
             db,
             parts::id_of(run.backup),
             run.database,
@@ -736,6 +795,7 @@ impl Jobs {
             parts::str_of(run.backup, "frequency").unwrap_or_default(),
         )
         .await;
+        backup.trigger = run.trigger;
         let notification = match outcome {
             BackupOutcome::Success => Notification::BackupSuccess(backup),
             BackupOutcome::Failed(output) => Notification::BackupFailed { backup, output },
@@ -769,13 +829,22 @@ impl Jobs {
         match d.kind {
             Kind::Postgresql => {
                 let user = quote(d.str("postgres_user").unwrap_or_default());
+                let mut exec = "docker exec".to_owned();
+                if let Some(password) = &run.postgres_password {
+                    exec.push_str(&format!(" -e PGPASSWORD={}", quote(password)));
+                }
+                // v4.7.9 `PostgresUser::clientHost()`: Supabase images refuse socket logins of
+                // other users than postgres and supabase_admin.
+                if let Some(host) = dbs::postgres_client_host(d.str("image").unwrap_or_default()) {
+                    exec.push_str(&format!(" -e PGHOST={}", quote(host)));
+                }
                 if run.dump_all {
-                    let dump = format!("docker exec {container} pg_dumpall --username {user}");
+                    let dump = format!("{exec} {container} pg_dumpall --username {user}");
                     commands.push(run.compressed_dump(&dump, &escaped_location, self));
                 } else {
                     validate_shell_safe_path(name, "database name").map_err(bad)?;
                     commands.push(format!(
-                        "docker exec {container} pg_dump --format=custom --username {user} {} > {escaped_location}",
+                        "{exec} {container} pg_dump --format=custom --username {user} {} > {escaped_location}",
                         quote(name)
                     ));
                 }
@@ -783,20 +852,21 @@ impl Jobs {
             Kind::Mysql | Kind::Mariadb => {
                 let mysql = d.kind == Kind::Mysql;
                 let tool = if mysql { "mysqldump" } else { "mariadb-dump" };
-                let password = quote(&credentials.secret(if mysql {
+                let root_password = credentials.secret(if mysql {
                     "mysql_root_password"
                 } else {
                     "mariadb_root_password"
-                }));
+                });
+                let login = mysql_dump_login_arguments(run.mysql_account.as_ref(), &root_password);
                 if run.dump_all {
                     let dump = format!(
-                        "docker exec {container} {tool} -u root -p{password} --all-databases --single-transaction --quick --lock-tables=false"
+                        "docker exec {container} {tool} {login} --all-databases --single-transaction --quick --lock-tables=false"
                     );
                     commands.push(run.compressed_dump(&dump, &escaped_location, self));
                 } else {
                     validate_shell_safe_path(name, "database name").map_err(bad)?;
                     commands.push(format!(
-                        "docker exec {container} {tool} -u root -p{password} {} > {escaped_location}",
+                        "docker exec {container} {tool} {login} {} > {escaped_location}",
                         quote(name)
                     ));
                 }
@@ -952,7 +1022,11 @@ impl Jobs {
             Ok(output) => Ok(output
                 .map(|o| o.trim().to_owned())
                 .filter(|o| !o.is_empty())),
-            Err(e) => Err((e.message, e.code)),
+            Err(e) => {
+                // `runBackupCommands()`: `throw $this->backupTimeoutError($e)`.
+                let e = backup_timeout_error(e, run.timeout_seconds);
+                Err((e.message, e.code))
+            }
         }
     }
 
@@ -1083,7 +1157,7 @@ impl Jobs {
                 RunOptions::op("database.backup"),
             )
             .await;
-        result.map_err(|e| e.message)
+        result.map_err(|e| backup_timeout_error(e, run.timeout_seconds).message)
     }
 
     /// The S3 branch of `upload_to_s3`: the MinIO client in the helper image, or curl with a
@@ -1100,12 +1174,12 @@ impl Jobs {
         size: i64,
         path_style: bool,
     ) -> Result<(), coolify_remote::RemoteError> {
-        let mount = quote(&format!("{location}:{location}:ro"));
+        let mount = super::common::docker_read_only_file_mount_option(location, location);
         let commands = [
             // Remove a leftover helper in the same batch, so a replayed batch does not fail with a name conflict.
             format!("docker rm -f {helper} >/dev/null 2>&1 || true"),
             format!(
-                "docker run -d --network {} --name {helper} --rm {} -v {mount} {}",
+                "docker run -d --network {} --name {helper} --rm {} {mount} {}",
                 quote(network),
                 s3.minio_client_env_options(),
                 helper_image(self)
@@ -1119,16 +1193,20 @@ impl Jobs {
                 RunOptions::op("database.backup").timeout(run.command_timeout()?),
             )
             .await?;
+        let key = format!(
+            "{}/{}",
+            run.backup_dir.trim_start_matches('/'),
+            location.rsplit('/').next().unwrap_or(location)
+        );
+        // `$isUploaded`: only an `mc` upload checks the bucket.
+        let mut stat_resolve: Option<String> = None;
         let upload = if st::uses_curl_transfer(row) {
             let mut s3 = s3.clone();
             s3.path_style = path_style;
-            let key = format!(
-                "{}/{}",
-                run.backup_dir.trim_start_matches('/'),
-                location.rsplit('/').next().unwrap_or(location)
-            );
-            self.prepare_curl_upload(&run.target, &s3, helper, location, &key)
-                .await?
+            let curl = self
+                .prepare_curl_upload(&run.target, &s3, helper, location, &key)
+                .await?;
+            UploadCommand::Fixed(curl)
         } else {
             // `$s3->minioClientResolveOptions($this->server, $fullImageName, $network)`.
             let resolve = minio_client_resolve_options(
@@ -1147,21 +1225,51 @@ impl Jobs {
                     RunOptions::op("database.backup"),
                 )
                 .await?;
-            format!(
-                "docker exec {} {helper} mc cp{resolve} {} {}",
-                st::minio_client_part_size_option(size.max(0).unsigned_abs()),
-                quote(location),
-                quote(&format!("temporary/{}{}/", s3.bucket, run.backup_dir))
-            )
+            let command = UploadCommand::MinioClient {
+                before: format!(
+                    "docker exec {} {helper} mc cp{resolve}",
+                    st::minio_client_part_size_option(size.max(0).unsigned_abs()),
+                ),
+                after: format!(
+                    " {} {}",
+                    quote(location),
+                    quote(&format!("temporary/{}{}/", s3.bucket, run.backup_dir))
+                ),
+            };
+            stat_resolve = Some(resolve);
+            command
         };
         // `S3Storage::retryMinioClientUpload()` around the copy.
-        let upload = [upload.as_str()];
-        super::s3::retry_minio_client_upload(|| async move {
-            let opts = RunOptions::op("database.backup").timeout(run.command_timeout()?);
-            self.remote().run(&run.target, &upload, opts).await
-        })
+        let upload = &upload;
+        let key = key.as_str();
+        let stat_resolve = stat_resolve.as_deref();
+        super::s3::retry_minio_client_upload(
+            |checksum_option| async move {
+                let command = upload.with_checksum_option(checksum_option);
+                let opts = RunOptions::op("database.backup").timeout(run.command_timeout()?);
+                self.remote()
+                    .run(&run.target, &[command.as_str()], opts)
+                    .await
+            },
+            || async move {
+                match stat_resolve {
+                    Some(resolve) => {
+                        self.minio_client_object_has_size(
+                            &run.target,
+                            helper,
+                            &s3.bucket,
+                            key,
+                            size,
+                            resolve,
+                            "database.backup",
+                        )
+                        .await
+                    }
+                    None => false,
+                }
+            },
+        )
         .await
-        .map(|_| ())
     }
 
     /// `uploadWithRclone()`: uploads the backup file to an SFTP, FTPS, or WebDAV storage. The
@@ -1183,7 +1291,7 @@ impl Jobs {
         self.rclone_start(
             &run.target,
             &transfer,
-            &[format!("{location}:{location}:ro")],
+            &[(location.to_owned(), location.to_owned())],
             Some(network),
             Some(run.command_timeout()?),
         )
@@ -1224,6 +1332,38 @@ impl Jobs {
                 self.remove_if_empty(&t, &parent).await;
             }
         }
+    }
+
+    /// `deleteBackupsLocally($filenames, $server, throwError: true)`: a failed `rm` is the error.
+    pub async fn try_delete_local_backups(
+        &self,
+        files: &[String],
+        server: &ServerInfo,
+    ) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let t = server.target(self).await?;
+        let quoted: Vec<String> = files.iter().map(|f| quote(f)).collect();
+        let remove = format!("rm -f {}", quoted.join(" "));
+        self.remote()
+            .run(&t, &[remove.as_str()], RunOptions::op("database.backup"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut folders: Vec<String> = Vec::new();
+        for f in files {
+            let dir = f.rsplit_once('/').map_or("", |(d, _)| d).to_owned();
+            if !folders.contains(&dir) {
+                folders.push(dir);
+            }
+        }
+        for folder in folders {
+            if self.remove_if_empty(&t, &folder).await {
+                let parent = folder.rsplit_once('/').map_or("/", |(d, _)| d).to_owned();
+                self.remove_if_empty(&t, &parent).await;
+            }
+        }
+        Ok(())
     }
 
     /// `deleteEmptyBackupFolder`.
@@ -1282,12 +1422,93 @@ impl Jobs {
         result
     }
 
-    /// `removeOldBackups`.
+    /// `DeleteScheduledDatabaseBackup::handle` (v4.7.9): deletes the schedule with its execution
+    /// history (the `db_backup_executions_backup_fk` cascade) and, when selected, the backup
+    /// files of the executions. `server` is the caller's; without one, `$backup->server()`.
+    pub async fn delete_scheduled_database_backup(
+        &self,
+        backup: &Record,
+        server: Option<&ServerInfo>,
+        delete_local_backups: bool,
+        delete_s3_backups: bool,
+    ) -> Result<(), String> {
+        let db = &self.0.db;
+        let id = parts::id_of(backup);
+        let executions = parts::executions_of(db, id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if delete_local_backups {
+            // `->where('local_storage_deleted', false)->pluck('filename')->filter()`
+            let files: Vec<String> = executions
+                .iter()
+                .filter(|e| !parts::bool_of(e, "local_storage_deleted"))
+                .filter_map(|e| parts::str_of(e, "filename"))
+                .filter(|f| !f.is_empty() && *f != "0")
+                .map(str::to_owned)
+                .collect();
+            if !files.is_empty() {
+                let found;
+                let server = match server {
+                    Some(s) => s,
+                    None => {
+                        let database = self.backup_database(backup).await;
+                        found = match database {
+                            Some(d) => self.server_for(&d).await.ok(),
+                            None => None,
+                        };
+                        found.as_ref().ok_or(
+                            "The server is unavailable, so local backup files cannot be deleted.",
+                        )?
+                    }
+                };
+                self.try_delete_local_backups(&files, server).await?;
+            }
+        }
+        if delete_s3_backups {
+            for e in &executions {
+                let live = parts::live_replicas(db, parts::id_of(e))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !live.is_empty() {
+                    self.delete_s3_copies(e).await?;
+                }
+            }
+        }
+        parts::delete_backup(db, id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// `removeOldBackups`. v4.7.9: when the server cannot delete the local files, their
+    /// executions stay and the error is returned after the S3 retention ran, so the next run tries
+    /// again.
     pub(crate) async fn remove_old_backups(
         &self,
         backup: &Record,
         database: &DatabaseRow,
         server: &ServerInfo,
+    ) -> Result<(), String> {
+        let db = &self.0.db;
+        let id = parts::id_of(backup);
+        let active = self.active_database_names(backup, database).await?;
+        let local_deletion = self
+            .delete_old_backups_locally(backup, server, &active)
+            .await;
+        if parts::bool_of(backup, "save_s3") {
+            self.delete_old_from_s3(backup, &active).await?;
+        }
+        parts::delete_exhausted_executions(db, id)
+            .await
+            .map_err(|e| e.to_string())?;
+        local_deletion
+    }
+
+    /// `deleteOldBackupsLocally` and the `local_storage_deleted` update of `removeOldBackups`.
+    async fn delete_old_backups_locally(
+        &self,
+        backup: &Record,
+        server: &ServerInfo,
+        active: &[String],
     ) -> Result<(), String> {
         let db = &self.0.db;
         let id = parts::id_of(backup);
@@ -1304,6 +1525,7 @@ impl Jobs {
                 .get("database_backup_retention_days_locally")
                 .and_then(Value::as_i64),
             number(backup.get("database_backup_retention_max_storage_locally")),
+            Some(active),
         );
         let files: Vec<String> = to_delete
             .iter()
@@ -1313,24 +1535,81 @@ impl Jobs {
                     .map(str::to_owned)
             })
             .collect();
-        let _ = database;
         if !files.is_empty() {
-            self.delete_local_backups(&files, server).await;
+            // `deleteBackupsLocally($filesToDelete, $server, throwError: true)`
+            self.try_delete_local_backups(&files, server).await?;
             let ids: Vec<i64> = to_delete.iter().map(parts::id_of).collect();
             parts::mark_local_deleted(db, id, &ids, now())
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        if parts::bool_of(backup, "save_s3") {
-            self.delete_old_from_s3(backup).await?;
+        Ok(())
+    }
+
+    /// `ScheduledDatabaseBackup::activeDatabaseNames()` (v4.7.9): the `database_name` values the
+    /// next run of the schedule writes to its executions. When the schedule backs up the default
+    /// database, the name of the newest execution stands for it.
+    pub(crate) async fn active_database_names(
+        &self,
+        backup: &Record,
+        database: &DatabaseRow,
+    ) -> Result<Vec<String>, String> {
+        // `filter()`: PHP drops "" and "0".
+        let kept = |name: &String| !name.is_empty() && name != "0";
+        if database.kind == Kind::Postgresql && !database.is_service() && database.id == 0 {
+            return Ok(vec!["coolify".to_owned()]);
         }
-        parts::delete_exhausted_executions(db, id)
-            .await
-            .map_err(|e| e.to_string())
+        let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let mut databases = parts::str_of(backup, "databases_to_backup").map(str::to_owned);
+        if database.kind == Kind::Mongodb {
+            let names: Vec<String> = if filled(&databases) {
+                databases
+                    .unwrap_or_default()
+                    .split('|')
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                vec!["*".to_owned()]
+            };
+            return Ok(names
+                .iter()
+                .map(|name| {
+                    if name.trim() == "*" {
+                        "all".to_owned()
+                    } else {
+                        name.split(':').next().unwrap_or_default().trim().to_owned()
+                    }
+                })
+                .filter(kept)
+                .collect());
+        }
+        if parts::bool_of(backup, "dump_all")
+            && matches!(
+                database.kind,
+                Kind::Postgresql | Kind::Mysql | Kind::Mariadb
+            )
+        {
+            return Ok(vec!["all".to_owned()]);
+        }
+        if !filled(&databases) && database.kind == Kind::Sqlite && !database.is_service() {
+            databases = database.str("sqlite_databases").map(str::to_owned);
+        }
+        if !filled(&databases) {
+            let newest = parts::newest_execution_database_name(&self.0.db, parts::id_of(backup))
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(newest.into_iter().filter(kept).collect());
+        }
+        Ok(databases
+            .unwrap_or_default()
+            .split(',')
+            .map(|name| name.trim().to_owned())
+            .filter(kept)
+            .collect())
     }
 
     /// `deleteOldBackupsFromS3`: the S3 retention per destination.
-    async fn delete_old_from_s3(&self, backup: &Record) -> Result<(), String> {
+    async fn delete_old_from_s3(&self, backup: &Record, active: &[String]) -> Result<(), String> {
         let db = &self.0.db;
         let id = parts::id_of(backup);
         let live = parts::schedule_live_replicas(db, id)
@@ -1381,6 +1660,7 @@ impl Jobs {
                     .get("database_backup_retention_days_s3")
                     .and_then(Value::as_i64),
                 number(backup.get("database_backup_retention_max_storage_s3")),
+                Some(active),
             );
             let files: Vec<String> = to_delete
                 .iter()
@@ -1445,14 +1725,17 @@ impl Jobs {
     }
 
     /// The service branch of `DatabaseBackupJob::handle`: the user, passwords and database names come from the
-    /// container's environment. `Ok(None)` when the run ended here.
+    /// container's environment. `Ok(None)` when the run ended here. Also returns the MySQL or
+    /// MariaDB account that the container accepts (v4.7.9 `resolveServiceMysqlAccount()`).
+    #[allow(clippy::type_complexity)]
     async fn service_database_environment(
         &self,
         d: &mut DatabaseRow,
         backup: &Record,
         target: &Target,
         secrets: &mut std::collections::HashMap<&'static str, String>,
-    ) -> Result<Option<Option<String>>, String> {
+        trigger: BackupTrigger,
+    ) -> Result<Option<(Option<String>, Option<(String, Option<String>)>)>, String> {
         let container = d.container().to_owned();
         if !valid_container_name(&container) {
             return Err("Invalid database container name.".to_owned());
@@ -1500,6 +1783,7 @@ impl Jobs {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
         };
+        let mut mysql_account = None;
         let names = match d.kind {
             Kind::Postgresql => {
                 // `PostgresUser::fromEnvLines`
@@ -1520,12 +1804,13 @@ impl Jobs {
             }
             Kind::Mysql | Kind::Mariadb => {
                 let maria = d.kind == Kind::Mariadb;
-                let password = if maria {
-                    first("MARIADB_ROOT_PASSWORD").or_else(|| first("MYSQL_ROOT_PASSWORD"))
+                let (client, prefixes): (&str, &[&str]) = if maria {
+                    ("mariadb", &["MARIADB", "MYSQL"])
                 } else {
-                    first("MYSQL_ROOT_PASSWORD")
+                    ("mysql", &["MYSQL"])
                 };
-                if let Some(p) = password {
+                // Kept with the secrets, so the redaction hides every password the probe uses.
+                if let Some(p) = mysql_env_value(&output, prefixes, "ROOT_PASSWORD") {
                     secrets.insert(
                         if maria {
                             "mariadb_root_password"
@@ -1535,6 +1820,20 @@ impl Jobs {
                         p,
                     );
                 }
+                if let Some(p) = mysql_env_value(&output, prefixes, "PASSWORD") {
+                    secrets.insert(
+                        if maria {
+                            "mariadb_password"
+                        } else {
+                            "mysql_password"
+                        },
+                        p,
+                    );
+                }
+                let accounts = service_mysql_accounts(&output, prefixes);
+                mysql_account = self
+                    .resolve_service_mysql_account(target, &escaped, client, &accounts)
+                    .await;
                 let database = if maria {
                     first("MARIADB_DATABASE").or_else(|| first("MYSQL_DATABASE"))
                 } else {
@@ -1548,7 +1847,7 @@ impl Jobs {
                         } else {
                             "MYSQL_DATABASE"
                         };
-                        self.record_undetermined_databases(backup, d, env_names)
+                        self.record_undetermined_databases(backup, d, env_names, trigger)
                             .await?;
                         return Ok(None);
                     }
@@ -1564,7 +1863,36 @@ impl Jobs {
                 Some("*".to_owned())
             }
         };
-        Ok(Some(names))
+        Ok(Some((names, mysql_account)))
+    }
+
+    /// `resolveServiceMysqlAccount()` (v4.7.9): service images create their MySQL and MariaDB
+    /// accounts in different ways: MYSQL_RANDOM_ROOT_PASSWORD hides the root password, and
+    /// linuxserver.io images keep root@localhost without a password next to root@% with
+    /// MYSQL_ROOT_PASSWORD. The backup uses the first account that the container accepts: root
+    /// with its password, root without a password, then the application user. When no account is
+    /// accepted, it uses the first one, so the dump shows the error of the database.
+    async fn resolve_service_mysql_account(
+        &self,
+        target: &Target,
+        escaped_container: &str,
+        client: &str,
+        accounts: &[(String, Option<String>)],
+    ) -> Option<(String, Option<String>)> {
+        for (user, password) in accounts {
+            let login = mysql_login_arguments(user, password.as_deref());
+            let probe = format!(
+                "docker exec {escaped_container} {client} {login} -N -e 'SELECT 1' >/dev/null 2>&1 && echo ok"
+            );
+            let output = self
+                .remote()
+                .run_quiet(target, &[probe.as_str()], RunOptions::op("database.backup"))
+                .await;
+            if output.as_deref().map(str::trim) == Some("ok") {
+                return Some((user.clone(), password.clone()));
+            }
+        }
+        accounts.first().cloned()
     }
 
     /// `recordUndeterminedDatabases`: shows the run in the execution list and notifies the team.
@@ -1573,6 +1901,7 @@ impl Jobs {
         backup: &Record,
         d: &DatabaseRow,
         env_names: &str,
+        trigger: BackupTrigger,
     ) -> Result<(), String> {
         use crate::notifications::{Notification, lookup, notify};
         let message = format!(
@@ -1611,7 +1940,7 @@ impl Jobs {
         let Some(team_id) = backup.get("team_id").and_then(Value::as_i64) else {
             return Ok(());
         };
-        let details = lookup::scheduled_database_backup(
+        let mut details = lookup::scheduled_database_backup(
             &self.0.db,
             parts::id_of(backup),
             d,
@@ -1619,6 +1948,7 @@ impl Jobs {
             parts::str_of(backup, "frequency").unwrap_or_default(),
         )
         .await;
+        details.trigger = trigger;
         notify(
             &self.0.db,
             self.0.encrypter.as_ref(),
@@ -1630,6 +1960,92 @@ impl Jobs {
         )
         .await;
         Ok(())
+    }
+}
+
+/// The candidate accounts of `resolveServiceMysqlAccount()`: root with its password, root
+/// without a password, then the application user, from the first prefix (for example MARIADB,
+/// then MYSQL) that sets a value. Accounts without a user are left out, and duplicates once.
+fn service_mysql_accounts(env: &str, prefixes: &[&str]) -> Vec<(String, Option<String>)> {
+    let value = |name: &str| mysql_env_value(env, prefixes, name);
+    let candidates = [
+        (Some("root".to_owned()), value("ROOT_PASSWORD")),
+        (Some("root".to_owned()), None),
+        (value("USER"), value("PASSWORD")),
+    ];
+    let mut accounts: Vec<(String, Option<String>)> = Vec::new();
+    for (user, password) in candidates {
+        let Some(user) = user.filter(|u| !u.trim().is_empty()) else {
+            continue;
+        };
+        let account = (user, password);
+        if !accounts.contains(&account) {
+            accounts.push(account);
+        }
+    }
+    accounts
+}
+
+/// The `$value()` closure of `resolveServiceMysqlAccount()`: the first filled `{PREFIX}_{name}`
+/// of the container environment, in the order of the prefixes.
+fn mysql_env_value(env: &str, prefixes: &[&str], name: &str) -> Option<String> {
+    prefixes.iter().find_map(|prefix| {
+        let key = format!("{prefix}_{name}=");
+        env.lines()
+            .find_map(|line| line.strip_prefix(key.as_str()))
+            .map(str::to_owned)
+            .filter(|v| !v.trim().is_empty())
+    })
+}
+
+/// `mysqlLoginArguments()` (v4.7.9).
+fn mysql_login_arguments(user: &str, password: Option<&str>) -> String {
+    let arguments = format!(
+        "-u {}",
+        if user == "root" {
+            "root".to_owned()
+        } else {
+            quote(user)
+        }
+    );
+    match password.filter(|p| !p.trim().is_empty()) {
+        Some(p) => format!("{arguments} -p{}", quote(p)),
+        None => arguments,
+    }
+}
+
+/// `mysqlDumpLoginArguments()` (v4.7.9): without the PROCESS privilege, which an application user
+/// does not have, mysqldump fails on the tablespaces unless it skips them.
+fn mysql_dump_login_arguments(
+    account: Option<&(String, Option<String>)>,
+    root_password: &str,
+) -> String {
+    let (user, password) = match account {
+        Some((user, password)) => (user.as_str(), password.as_deref()),
+        None => ("root", Some(root_password)),
+    };
+    let arguments = mysql_login_arguments(user, password);
+    if user == "root" {
+        arguments
+    } else {
+        format!("{arguments} --no-tablespaces")
+    }
+}
+
+/// The `$uploadCommand` closure of an upload to S3 (v4.7.9): a curl upload is fixed, and an `mc cp`
+/// takes the checksum option of `S3Storage::retryMinioClientUpload()` after its `--resolve`
+/// options.
+pub(crate) enum UploadCommand {
+    Fixed(String),
+    MinioClient { before: String, after: String },
+}
+
+impl UploadCommand {
+    pub(crate) fn with_checksum_option(&self, checksum_option: &str) -> String {
+        match self {
+            Self::Fixed(command) => command.clone(),
+            Self::MinioClient { before, after } => format!("{before}{checksum_option}{after}"),
+        }
     }
 }
 
@@ -1653,41 +2069,97 @@ fn created_at(e: &Record) -> Option<NaiveDateTime> {
         .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
 }
 
-/// `backupExecutionsOutsideRetention`; `executions` are sorted newest first.
+/// `backupExecutionsOutsideRetention`; `executions` are sorted newest first. v4.7.9: the amount
+/// and the days apply to each database the schedule still backs up (`active`, the
+/// `database_name` values of `activeDatabaseNames()`; `None` for all of them). The storage limit
+/// applies to all databases together and keeps the newest backup of each of these databases. The
+/// backups of a database the schedule no longer backs up count against the whole schedule, so
+/// they expire as new backups come in.
 pub fn outside_retention(
     executions: &[Record],
     amount: Option<i64>,
     days: Option<i64>,
     max_storage_gb: f64,
+    active: Option<&[String]>,
 ) -> Vec<Record> {
+    if executions.is_empty() {
+        return Vec::new();
+    }
     let mut out: Vec<Record> = Vec::new();
     let mut add = |e: &Record| {
         if !out.iter().any(|o| parts::id_of(o) == parts::id_of(e)) {
             out.push(e.clone());
         }
     };
-    if executions.is_empty() {
-        return Vec::new();
-    }
-    if let Some(n) = amount.filter(|n| *n > 0) {
-        for e in executions.iter().skip(n as usize) {
-            add(e);
+    // `(string) $execution->database_name`
+    let name_of = |e: &Record| {
+        parts::str_of(e, "database_name")
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let is_active = |name: &str| active.is_none_or(|names| names.iter().any(|n| n == name));
+    // `groupBy()`: the groups in the order their first execution comes.
+    let mut groups: Vec<(String, Vec<&Record>)> = Vec::new();
+    for e in executions {
+        let name = name_of(e);
+        match groups.iter_mut().find(|(g, _)| *g == name) {
+            Some((_, group)) => group.push(e),
+            None => groups.push((name, vec![e])),
         }
     }
-    if let Some(d) = days.filter(|d| *d > 0)
+    let active_groups: Vec<&Vec<&Record>> = groups
+        .iter()
+        .filter(|(name, _)| is_active(name.as_str()))
+        .map(|(_, group)| group)
+        .collect();
+    let amount = amount.filter(|n| *n > 0);
+    let days = days.filter(|d| *d > 0);
+    for group in &active_groups {
+        if let Some(n) = amount {
+            for e in group.iter().skip(n as usize) {
+                add(e);
+            }
+        }
+        if let Some(d) = days
+            && let Some(first) = group.first().and_then(|e| created_at(e))
+        {
+            let oldest = first - chrono::Duration::days(d);
+            for e in group.iter() {
+                if created_at(e).is_some_and(|c| c < oldest) {
+                    add(e);
+                }
+            }
+        }
+    }
+    if let Some(n) = amount {
+        for e in executions.iter().skip(n as usize) {
+            if !is_active(name_of(e).as_str()) {
+                add(e);
+            }
+        }
+    }
+    if let Some(d) = days
         && let Some(first) = created_at(&executions[0])
     {
         let oldest = first - chrono::Duration::days(d);
         for e in executions {
-            if created_at(e).is_some_and(|c| c < oldest) {
+            if !is_active(name_of(e).as_str()) && created_at(e).is_some_and(|c| c < oldest) {
                 add(e);
             }
         }
     }
     if max_storage_gb > 0.0 {
         let max_bytes = max_storage_gb * 1024f64.powi(3);
+        let newest: Vec<i64> = active_groups
+            .iter()
+            .filter_map(|group| group.first().map(|e| parts::id_of(e)))
+            .collect();
         let mut total = 0f64;
-        for e in executions.iter().skip(1) {
+        for e in executions {
+            if newest.contains(&parts::id_of(e)) {
+                continue;
+            }
+            // `(int) $backupExecution->size`
             let size = e
                 .get("size")
                 .and_then(|v| {
@@ -1695,20 +2167,11 @@ pub fn outside_retention(
                         .map(str::to_owned)
                         .or_else(|| v.as_i64().map(|i| i.to_string()))
                 })
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .map_or(0.0, f64::trunc);
             total += size;
             if total > max_bytes {
-                let limit = created_at(e);
-                let matching: Vec<&Record> = executions
-                    .iter()
-                    .filter(|b| created_at(b) <= limit)
-                    .skip(1)
-                    .collect();
-                for b in matching {
-                    add(b);
-                }
-                break;
+                add(e);
             }
         }
     }
@@ -1782,9 +2245,74 @@ mod tests {
             exec(1, "2026-10-01T00:00:00", 10),
         ];
         let ids = |v: Vec<Record>| v.iter().map(parts::id_of).collect::<Vec<_>>();
-        assert_eq!(ids(outside_retention(&list, Some(2), None, 0.0)), vec![1]);
-        assert_eq!(ids(outside_retention(&list, None, Some(7), 0.0)), vec![1]);
-        assert!(outside_retention(&list, None, None, 0.0).is_empty());
+        assert_eq!(
+            ids(outside_retention(&list, Some(2), None, 0.0, None)),
+            vec![1]
+        );
+        assert_eq!(
+            ids(outside_retention(&list, None, Some(7), 0.0, None)),
+            vec![1]
+        );
+        assert!(outside_retention(&list, None, None, 0.0, None).is_empty());
+    }
+
+    fn named(id: i64, created: &str, size: i64, database: &str) -> Record {
+        let mut r = exec(id, created, size);
+        r.insert("database_name".into(), database.into());
+        r
+    }
+
+    /// v4.7.9: the amount and the days count per database the schedule still backs up.
+    #[test]
+    fn retention_applies_to_each_backed_up_database() {
+        let list = vec![
+            named(6, "2026-10-30T00:00:00", 10, "app"),
+            named(5, "2026-10-30T00:00:00", 10, "logs"),
+            named(4, "2026-10-29T00:00:00", 10, "app"),
+            named(3, "2026-10-29T00:00:00", 10, "logs"),
+            named(2, "2026-10-28T00:00:00", 10, "old"),
+            named(1, "2026-10-01T00:00:00", 10, "app"),
+        ];
+        let ids = |v: Vec<Record>| {
+            let mut ids = v.iter().map(parts::id_of).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let active = ["app".to_owned(), "logs".to_owned()];
+        // Two of each database; the dropped database counts against the whole schedule.
+        assert_eq!(
+            ids(outside_retention(
+                &list,
+                Some(2),
+                None,
+                0.0,
+                Some(&active[..])
+            )),
+            vec![1, 2]
+        );
+        // Days from the newest backup of each database.
+        assert_eq!(
+            ids(outside_retention(
+                &list,
+                None,
+                Some(7),
+                0.0,
+                Some(&active[..])
+            )),
+            vec![1]
+        );
+        // The storage limit keeps the newest backup of each backed up database.
+        let limit = 15.0 / 1024f64.powi(3);
+        assert_eq!(
+            ids(outside_retention(
+                &list,
+                None,
+                None,
+                limit,
+                Some(&active[..])
+            )),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
@@ -1818,6 +2346,93 @@ mod tests {
                 .starts_with("The backup stopped with exit code 137:")
         );
         assert_eq!(exit_code_reason(Some(1), 900), None);
+    }
+
+    /// v4.7.9 `backupTimeoutError()`: a timed out command names the backup timeout.
+    #[test]
+    fn timed_out_commands_name_the_backup_timeout() {
+        let timed_out = coolify_remote::RemoteError {
+            message: "The command on the server timed out after 12 seconds.".into(),
+            code: Some(124),
+        };
+        assert_eq!(
+            backup_timeout_error(timed_out, 900).message,
+            "The backup timeout of 900 seconds has passed."
+        );
+        let other = coolify_remote::RemoteError {
+            message: "mysqldump: Got error".into(),
+            code: Some(2),
+        };
+        assert_eq!(backup_timeout_error(other.clone(), 900), other);
+    }
+
+    /// v4.7.9 `resolveServiceMysqlAccount()`: root with its password, root without one, then the
+    /// application user; the first prefix with a value wins.
+    #[test]
+    fn service_mysql_accounts_in_the_order_of_preference() {
+        let env = "MARIADB_ROOT_PASSWORD=\nMYSQL_ROOT_PASSWORD=rootpw\nMARIADB_USER=app\nMYSQL_USER=other\nMARIADB_PASSWORD=apppw";
+        assert_eq!(
+            service_mysql_accounts(env, &["MARIADB", "MYSQL"]),
+            vec![
+                ("root".to_owned(), Some("rootpw".to_owned())),
+                ("root".to_owned(), None),
+                ("app".to_owned(), Some("apppw".to_owned())),
+            ]
+        );
+        // MYSQL_RANDOM_ROOT_PASSWORD: no root password, so root without a password once.
+        assert_eq!(
+            service_mysql_accounts("MYSQL_USER=wp\nMYSQL_PASSWORD=pw", &["MYSQL"]),
+            vec![
+                ("root".to_owned(), None),
+                ("wp".to_owned(), Some("pw".to_owned())),
+            ]
+        );
+        assert_eq!(
+            service_mysql_accounts("", &["MYSQL"]),
+            vec![("root".to_owned(), None)]
+        );
+    }
+
+    /// v4.7.9 `mysqlDumpLoginArguments()`: an application user skips the tablespaces.
+    #[test]
+    fn dump_logins_skip_tablespaces_for_application_users() {
+        assert_eq!(
+            mysql_dump_login_arguments(None, "secret"),
+            "-u root -p'secret'"
+        );
+        assert_eq!(
+            mysql_dump_login_arguments(Some(&("root".to_owned(), None)), "secret"),
+            "-u root"
+        );
+        assert_eq!(
+            mysql_dump_login_arguments(Some(&("app".to_owned(), Some("pw".to_owned()))), ""),
+            "-u 'app' -p'pw' --no-tablespaces"
+        );
+        assert_eq!(mysql_login_arguments("root", Some("")), "-u root");
+    }
+
+    #[test]
+    fn minio_uploads_take_the_checksum_option_after_resolve() {
+        let upload = UploadCommand::MinioClient {
+            before: "docker exec backup-of-x mc cp --resolve a:443:1.2.3.4".into(),
+            after: " '/data/a.dmp' 'temporary/b/data/'".into(),
+        };
+        assert_eq!(
+            upload.with_checksum_option(super::super::s3::MINIO_CLIENT_CHECKSUM_OPTION),
+            "docker exec backup-of-x mc cp --resolve a:443:1.2.3.4 --checksum=MD5 '/data/a.dmp' 'temporary/b/data/'"
+        );
+        assert_eq!(
+            UploadCommand::Fixed("curl x".into()).with_checksum_option(" --checksum=MD5"),
+            "curl x"
+        );
+    }
+
+    #[test]
+    fn backup_triggers_have_labels() {
+        assert_eq!(BackupTrigger::default(), BackupTrigger::Scheduled);
+        assert_eq!(BackupTrigger::BeforeUpdate.label(), "Before Coolify update");
+        assert_eq!(BackupTrigger::BeforeUpdate.value(), "before_update");
+        assert_eq!(BackupTrigger::Manual.label(), "Manual");
     }
 
     #[test]

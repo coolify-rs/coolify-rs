@@ -24,7 +24,7 @@ use crate::state::AppState;
 use crate::ui_shared::{self, Res};
 
 /// `name, bucket, team_id, type` of the storage of an execution replica.
-type ReplicaRow = (Option<String>, Option<String>, Option<i64>, Option<String>);
+pub(crate) type ReplicaRow = (Option<String>, Option<String>, Option<i64>, Option<String>);
 
 const SCHEDULE_NOT_FOUND: ApiError =
     ApiError::Message(StatusCode::NOT_FOUND, "Backup schedule not found.");
@@ -174,6 +174,7 @@ async fn available_targets(state: &AppState, res: &Res) -> Result<Vec<Value>, Ap
                 "type": if res.is_service() { label.clone() } else { "Volume".to_owned() },
                 "name": shown,
                 "frequency": schedule.as_ref().map(|s| str_of(s, "frequency").to_owned()),
+                "existing_url": schedule.as_ref().and_then(|s| existing_backup_url(res, str_of(s, "uuid"))),
             }));
         }
         let mut files = parts::file_storages(db, &morph, id).await?;
@@ -190,10 +191,33 @@ async fn available_targets(state: &AppState, res: &Res) -> Result<Vec<Value>, Ap
                 "type": if res.is_service() { label.clone() } else { "Directory".to_owned() },
                 "name": if res.is_service() { format!("{} (directory)", str_of(&f, "fs_path")) } else { str_of(&f, "fs_path").to_owned() },
                 "frequency": schedule.as_ref().map(|s| str_of(s, "frequency").to_owned()),
+                "existing_url": schedule.as_ref().and_then(|s| existing_backup_url(res, str_of(s, "uuid"))),
             }));
         }
     }
     Ok(out)
+}
+
+/// `$existingBackupUrl` of `Application/Backup/Create` and `Service/VolumeBackup/Create`
+/// (v4.7.9): the page of the schedule that the target already has. An application opens
+/// `project.application.backup.show`, a service its backups page with `?backup_uuid=`.
+fn existing_backup_url(res: &Res, backup_uuid: &str) -> Option<String> {
+    let (project, environment) = (
+        res.project_uuid.as_deref()?,
+        res.environment_uuid.as_deref()?,
+    );
+    if backup_uuid.is_empty() {
+        return None;
+    }
+    let base = format!("/project/{project}/environment/{environment}");
+    Some(if res.is_service() {
+        format!(
+            "{base}/service/{}/storage-backups?backup_uuid={backup_uuid}",
+            res.uuid
+        )
+    } else {
+        format!("{base}/application/{}/backups/{backup_uuid}", res.uuid)
+    })
 }
 
 /// `targetType()` and `targetName()`.
@@ -237,7 +261,7 @@ async fn schedules_of(
 }
 
 /// `$backup->s3Storages`, else `$backup->s3`, with the team check of the service page.
-async fn s3_rows(
+pub(crate) async fn s3_rows(
     state: &AppState,
     backup: &coolify_db::records::Record,
     pivot: &str,
@@ -1571,6 +1595,8 @@ async fn service_executions(
             "s3_tooltip": (!s3_storages.is_empty()).then(|| format!("S3 storage: {s3_storages}")),
             "status": status,
             "started_at": row.get("created_at"),
+            // v4.7.9: `$execution->finished_at ?? $execution->updated_at`.
+            "finished_at": row.get("finished_at").filter(|v| !v.is_null()).or_else(|| row.get("updated_at")),
             "size": row.get("size"),
             "message": row.get("message"),
             "filename": row.get("filename"),
@@ -1619,7 +1645,7 @@ fn execution_sort(sort_by: &str) -> Option<(&'static str, &'static str)> {
 /// The storages of the replicas of an execution: `name (bucket: x)` for an S3 storage of the
 /// service's team, `name (SFTP)` for another type, `Unavailable` for a storage that is gone or
 /// belongs to another team. Rows are `(name, bucket, team_id, type)`.
-fn replica_storages_text(replicas: &[ReplicaRow], team_id: i64) -> String {
+pub(crate) fn replica_storages_text(replicas: &[ReplicaRow], team_id: i64) -> String {
     use coolify_jobs::databases::storage_type::BackupStorageType;
     replicas
         .iter()

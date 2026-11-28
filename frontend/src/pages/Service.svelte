@@ -30,8 +30,7 @@
   import { SERVICE_SECTIONS, serviceNavContext } from '../lib/serviceMenu';
   import ResourceSecurity from '../components/imageScan/ResourceSecurity.svelte';
   import { securityStatus } from '../lib/imageScanApi';
-  import { setProjectCrumbs } from '../lib/crumbs';
-  import { strnatcmp } from '../lib/natsort';
+  import { resourceSwitchItems, setProjectCrumbs } from '../lib/crumbs';
   import { page } from '../lib/page.svelte';
   import { router } from '../lib/router.svelte';
   import { volumeBackupsUi } from '../lib/volumeBackupsApi';
@@ -169,10 +168,7 @@
     dbUi
       .resources(uuid, env)
       .then((r) => {
-        const list = (r as unknown as { services?: { uuid: string; name: string }[] }).services ?? [];
-        resources = list
-          .map((s) => ({ label: s.name, uuid: s.uuid, href: `/project/${uuid}/environment/${env}/service/${s.uuid}`, active: s.uuid === service }))
-          .sort((a, b) => strnatcmp(a.label.toLowerCase(), b.label.toLowerCase()));
+        resources = resourceSwitchItems(r, uuid, env, service);
       })
       .catch(() => {
         resources = data ? [{ label: data.service.name, uuid: service, href: base, active: true }] : [];

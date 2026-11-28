@@ -33,9 +33,11 @@ const FXP_VERSION: u8 = 2;
 const FXP_OPEN: u8 = 3;
 const FXP_CLOSE: u8 = 4;
 const FXP_READ: u8 = 5;
+const FXP_WRITE: u8 = 6;
 const FXP_OPENDIR: u8 = 11;
 const FXP_READDIR: u8 = 12;
 const FXP_REMOVE: u8 = 13;
+const FXP_MKDIR: u8 = 14;
 const FXP_RMDIR: u8 = 15;
 const FXP_STAT: u8 = 17;
 const FXP_STATUS: u8 = 101;
@@ -48,6 +50,25 @@ const FX_OK: u32 = 0;
 const FX_EOF: u32 = 1;
 /// `SSH_FX_NO_SUCH_FILE`.
 pub const FX_NO_SUCH_FILE: u32 = 2;
+
+/// `SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC`: the flags of an upload.
+const FXF_WRITE_CREATE_TRUNCATE: u32 = 0x02 | 0x08 | 0x10;
+
+/// The name of an SFTP status code, as phpseclib's `getLastSFTPError()` reports it.
+pub fn status_name(code: u32) -> &'static str {
+    match code {
+        0 => "SSH_FX_OK",
+        1 => "SSH_FX_EOF",
+        2 => "SSH_FX_NO_SUCH_FILE",
+        3 => "SSH_FX_PERMISSION_DENIED",
+        4 => "SSH_FX_FAILURE",
+        5 => "SSH_FX_BAD_MESSAGE",
+        6 => "SSH_FX_NO_CONNECTION",
+        7 => "SSH_FX_CONNECTION_LOST",
+        8 => "SSH_FX_OP_UNSUPPORTED",
+        _ => "SSH_FX_UNKNOWN",
+    }
+}
 
 const ATTR_SIZE: u32 = 0x0000_0001;
 const ATTR_UIDGID: u32 = 0x0000_0002;
@@ -103,6 +124,18 @@ impl SftpError {
     /// `SSH_FX_NO_SUCH_FILE`.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Status { code, .. } if *code == FX_NO_SUCH_FILE)
+    }
+
+    /// `getLastSFTPError()` of phpseclib for a status answer, for example
+    /// "SSH_FX_PERMISSION_DENIED: Permission denied". `None` for other errors.
+    pub fn last_sftp_error(&self) -> Option<String> {
+        match self {
+            Self::Status { code, message } if message.is_empty() => {
+                Some(status_name(*code).to_owned())
+            }
+            Self::Status { code, message } => Some(format!("{}: {message}", status_name(*code))),
+            _ => None,
+        }
     }
 }
 
@@ -769,6 +802,59 @@ impl SftpSession {
         }
     }
 
+    /// Whether the path is a directory (`is_dir()`). Any error counts as "no".
+    pub async fn is_dir(&mut self, path: &str) -> bool {
+        matches!(self.stat(path).await, Ok(Some(attrs)) if attrs.is_dir())
+    }
+
+    /// `mkdir($dir)`: creates one directory, without attributes.
+    pub async fn mkdir(&mut self, path: &str) -> Result<(), SftpError> {
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, path.as_bytes());
+        put_u32(&mut fields, 0);
+        self.expect_status(FXP_MKDIR, &fields).await
+    }
+
+    /// `mkdir($dir, -1, true)` of phpseclib: creates each directory of the path in turn, and the
+    /// result is the one of the last directory.
+    pub async fn mkdir_all(&mut self, path: &str) -> Result<(), SftpError> {
+        let absolute = path.starts_with('/');
+        let mut current = String::new();
+        let mut result = Ok(());
+        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+            if absolute || !current.is_empty() {
+                current.push('/');
+            }
+            current.push_str(segment);
+            result = self.mkdir(&current).await;
+        }
+        result
+    }
+
+    /// `put($path, $contents)`: writes a file, replacing one that exists.
+    pub async fn write_file(&mut self, path: &str, contents: &[u8]) -> Result<(), SftpError> {
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, path.as_bytes());
+        put_u32(&mut fields, FXF_WRITE_CREATE_TRUNCATE);
+        put_u32(&mut fields, 0);
+        let handle = self.handle(FXP_OPEN, &fields).await?;
+        let mut result = Ok(());
+        let mut offset = 0u64;
+        for chunk in contents.chunks(READ_CHUNK as usize) {
+            let mut fields = Vec::new();
+            put_bytes(&mut fields, &handle);
+            fields.extend_from_slice(&offset.to_be_bytes());
+            put_bytes(&mut fields, chunk);
+            if let Err(e) = self.expect_status(FXP_WRITE, &fields).await {
+                result = Err(e);
+                break;
+            }
+            offset += chunk.len() as u64;
+        }
+        self.close(&handle).await;
+        result
+    }
+
     /// Opens a file for reading; read it with [`SftpSession::read`].
     pub async fn open(&mut self, path: &str) -> Result<Vec<u8>, SftpError> {
         let mut fields = Vec::new();
@@ -922,6 +1008,24 @@ mod tests {
             classify_failure("subsystem request failed on channel 0", &pinned),
             SftpError::Other("subsystem request failed on channel 0".into())
         );
+    }
+
+    #[test]
+    fn status_errors_read_as_phpseclib_reports_them() {
+        let denied = SftpError::Status {
+            code: 3,
+            message: "Permission denied".into(),
+        };
+        assert_eq!(
+            denied.last_sftp_error().as_deref(),
+            Some("SSH_FX_PERMISSION_DENIED: Permission denied")
+        );
+        let bare = SftpError::Status {
+            code: 4,
+            message: String::new(),
+        };
+        assert_eq!(bare.last_sftp_error().as_deref(), Some("SSH_FX_FAILURE"));
+        assert_eq!(SftpError::Other("x".into()).last_sftp_error(), None);
     }
 
     #[test]

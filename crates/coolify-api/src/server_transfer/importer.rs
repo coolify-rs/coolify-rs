@@ -1171,6 +1171,10 @@ impl Import<'_> {
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // A bundle without the flag is from a Coolify version whose healthcheck did not check the text.
+        if !truthy(dg(payload, "checks_health_check_response_text")) {
+            attrs.insert("health_check_response_text".into(), Value::Null);
+        }
         attrs.insert("uuid".into(), json!(uuid));
         attrs.insert("environment_id".into(), json!(environment_id));
         attrs.insert("destination_id".into(), json!(destination.1));
@@ -2120,6 +2124,7 @@ impl Import<'_> {
                 "domain_port_overrides": get_or_null(p, "domain_port_overrides"),
                 "max_restart_count": int_or(p, "max_restart_count", 0),
                 "keeps_production_values": bool_of(p, "keeps_production_values", false),
+                "is_same_repository": bool_of(p, "is_same_repository", false),
             }));
             let (id, was_created) = if let Some(id) = preview {
                 attrs.insert("deleted_at".into(), Value::Null);
@@ -2399,6 +2404,7 @@ impl Import<'_> {
                     "custom_port",
                     "app_id",
                     "installation_id",
+                    "installation_account",
                     "client_id",
                     "contents",
                     "metadata",

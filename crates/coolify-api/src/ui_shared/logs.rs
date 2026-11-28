@@ -479,20 +479,19 @@ async fn read(
     let mut rows: Vec<(String, String, String)> = Vec::new();
     let mut plain = String::new();
     for container in &containers {
-        let out = jobs
-            .instant_remote(
-                &row,
-                &[format!(
-                    "(docker logs {options}{}) 2>&1 | head -c {}",
-                    quote(container),
-                    max + 1
-                )],
-                false,
+        // v4.7.9: `remoteCommandWithTimeout($command, 30)` on the server and
+        // `Process::timeout(DOCKER_LOGS_LOCAL_TIMEOUT)` here.
+        let docker_logs = coolify_remote::shell::with_timeout(
+            &format!("docker logs {options}{}", quote(container)),
+            30,
+        );
+        let out = coolify_jobs::server_ops::Srv::from_row(jobs, row.clone())
+            .run_timeout(
+                &[format!("({docker_logs}) 2>&1 | head -c {}", max + 1)],
                 "resource.logs",
+                crate::ui_server_proxy::DOCKER_LOGS_LOCAL_TIMEOUT,
             )
             .await
-            .ok()
-            .flatten()
             .unwrap_or_default();
         let cut = if out.len() > max {
             truncated = true;

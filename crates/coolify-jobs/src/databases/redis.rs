@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::StartContext;
 use super::common::{
-    CONFIGURATION_DIR, b64, ca_mount, database_labels, finish_commands, healthcheck, limits,
-    networks, php_filled, volume_entries,
+    CONFIGURATION_DIR, b64, ca_mount, database_labels, finish_commands,
+    health_check_port_arguments, healthcheck, limits, networks, php_filled, volume_entries,
 };
 use super::env::add_coolify_variables;
 
@@ -36,15 +36,35 @@ pub(crate) fn username_updates(ctx: &StartContext<'_>) -> Vec<(i64, String)> {
         .collect()
 }
 
-/// `StartRedis::healthCheckCommand()`: the ping carries the server password and must answer PONG,
-/// because `redis-cli` exits 0 on error replies (NOAUTH, LOADING). A custom `redis.conf` with its
-/// own `requirepass` has a password Coolify does not know, so that check only requires a reply.
-/// `password_arg` is `requirePassArgument()`.
-fn health_check_command(redis_conf: Option<&str>, password_arg: &str) -> String {
+/// `StartRedis::healthCheckCommand()` (v4.7.9: an exec test, no shell): the ping carries the
+/// server password, and `-e` makes `redis-cli` exit non-zero on error replies (NOAUTH, LOADING);
+/// Redis before 6.2 has no `-e`. A custom `redis.conf` with its own `requirepass` has a password
+/// Coolify does not know, so that check only requires that the server replies. The port of a
+/// custom configuration is `healthCheckPortArguments($this->database->redis_conf)`.
+fn health_check_command(redis_conf: Option<&str>, password: &str, image: &str) -> Vec<String> {
+    let mut test = vec!["CMD".to_owned(), "redis-cli".to_owned()];
+    test.extend(health_check_port_arguments(redis_conf, "-p"));
     if redis_conf.is_some_and(|c| c.contains("requirepass")) {
-        return "redis-cli ping | grep -qE 'PONG|NOAUTH'".to_owned();
+        test.push("ping".to_owned());
+        return test;
     }
-    format!("redis-cli -a {password_arg} --no-auth-warning ping | grep -q PONG")
+    test.extend([
+        "-a".to_owned(),
+        password.to_owned(),
+        "--no-auth-warning".to_owned(),
+    ]);
+    if !redis_without_exit_on_error(image) {
+        test.push("-e".to_owned());
+    }
+    test.push("ping".to_owned());
+    test
+}
+
+/// `preg_match('~(^|/)redis:([0-5]|6\.[01])\b~', $image)`: Redis before 6.2.
+fn redis_without_exit_on_error(image: &str) -> bool {
+    static OLD_REDIS: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(^|/)redis:([0-5]|6\.[01])(?-u:\b)").ok());
+    OLD_REDIS.as_ref().is_some_and(|re| re.is_match(image))
 }
 
 pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
@@ -128,16 +148,14 @@ pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
         ("restart", PhpValue::from("unless-stopped")),
         ("networks", PhpValue::strings([ctx.network.clone()])),
         ("labels", database_labels(d)),
-        (
-            "healthcheck",
-            healthcheck(
-                d,
-                &[
-                    "CMD-SHELL",
-                    &health_check_command(d.str("redis_conf"), &password_arg),
-                ],
-            ),
-        ),
+        ("healthcheck", {
+            let test = health_check_command(
+                d.str("redis_conf"),
+                &password,
+                d.str("image").unwrap_or_default(),
+            );
+            healthcheck(d, &test.iter().map(String::as_str).collect::<Vec<_>>())
+        }),
     ]);
     for (k, v) in limits(d) {
         service.set(k, v);
@@ -202,32 +220,72 @@ pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::health_check_command;
-    use coolify_remote::shell::quote;
 
-    /// The ping authenticates with the server password, quoted as in the start command.
+    fn test(conf: Option<&str>, password: &str, image: &str) -> Vec<String> {
+        health_check_command(conf, password, image)
+    }
+
+    /// The ping authenticates with the server password, as an exec argument.
     #[test]
     fn health_check_pings_with_the_password() {
         assert_eq!(
-            health_check_command(None, &quote("secret")),
-            "redis-cli -a 'secret' --no-auth-warning ping | grep -q PONG"
+            test(None, "p w", "valkey/valkey:9-alpine"),
+            [
+                "CMD",
+                "redis-cli",
+                "-a",
+                "p w",
+                "--no-auth-warning",
+                "-e",
+                "ping"
+            ]
         );
-        // A configuration without its own `requirepass` still uses Coolify's password.
+        // A configuration without its own `requirepass` still uses Coolify's password, and its
+        // last `port` line is the port of the ping.
         assert_eq!(
-            health_check_command(Some("maxmemory 256mb"), &quote("p w")),
-            "redis-cli -a 'p w' --no-auth-warning ping | grep -q PONG"
+            test(
+                Some("port 6380\nmaxmemory 256mb\nport 6381"),
+                "a;b",
+                "redis:8"
+            ),
+            [
+                "CMD",
+                "redis-cli",
+                "-p",
+                "6381",
+                "-a",
+                "a;b",
+                "--no-auth-warning",
+                "-e",
+                "ping"
+            ]
         );
-        // A legacy database keeps its unquoted argument (`requirePassArgument()`).
-        assert_eq!(
-            health_check_command(Some(""), "a;b"),
-            "redis-cli -a a;b --no-auth-warning ping | grep -q PONG"
-        );
+        // Redis before 6.2 has no `-e`.
+        for image in [
+            "redis:6.0",
+            "redis:5-alpine",
+            "docker.io/library/redis:6.1.2",
+        ] {
+            assert_eq!(
+                test(None, "x", image),
+                ["CMD", "redis-cli", "-a", "x", "--no-auth-warning", "ping"],
+                "{image}"
+            );
+        }
+        for image in ["redis:6.2", "redis:7.2", "redis:50", "myredis:5"] {
+            assert!(test(None, "x", image).contains(&"-e".to_owned()), "{image}");
+        }
     }
 
     #[test]
     fn health_check_of_a_custom_requirepass_only_needs_a_reply() {
         assert_eq!(
-            health_check_command(Some("requirepass other\nmaxmemory 1gb"), &quote("secret")),
-            "redis-cli ping | grep -qE 'PONG|NOAUTH'"
+            test(
+                Some("requirepass other\nmaxmemory 1gb"),
+                "secret",
+                "redis:8"
+            ),
+            ["CMD", "redis-cli", "ping"]
         );
     }
 }

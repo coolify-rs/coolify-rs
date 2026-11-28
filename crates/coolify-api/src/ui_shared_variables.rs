@@ -124,6 +124,21 @@ fn decrypt(state: &AppState, r: &Record) -> Result<Option<String>, ApiError> {
         .map_err(|_| ApiError::Internal)
 }
 
+/// `can('viewSensitive', $item)` (4.7.7, `SharedEnvironmentVariablePolicy`): a project or
+/// environment variable follows the `read:sensitive` grant on its project or environment; a team
+/// or server variable needs an admin with team-wide `read:sensitive`.
+fn can_view_sensitive(ctx: &AuthCtx, r: &Record) -> bool {
+    use coolify_domain::grants::{AccessLevel, Target};
+    let id = |k: &str| r.get(k).and_then(Value::as_i64);
+    match text(r, "type") {
+        Some("project") => id("project_id")
+            .is_some_and(|p| ctx.can(AccessLevel::ReadSensitive, &Target::project(p))),
+        Some("environment") => id("environment_id")
+            .is_some_and(|e| ctx.can(AccessLevel::ReadSensitive, &Target::environment(e))),
+        _ => ctx.is_team_admin() && ctx.allows_team_wide(AccessLevel::ReadSensitive),
+    }
+}
+
 /// `getDevView` / `formatEnvironmentVariables`, sorted by key.
 fn dev_view(state: &AppState, ctx: &AuthCtx, rows: &[Record]) -> Result<String, ApiError> {
     let mut sorted: Vec<&Record> = rows
@@ -132,8 +147,8 @@ fn dev_view(state: &AppState, ctx: &AuthCtx, rows: &[Record]) -> Result<String, 
         .collect();
     sorted.sort_by_key(|r| text(r, "key").unwrap_or_default().to_owned());
     let mut lines = Vec::new();
-    let can_view = ctx.is_team_admin();
     for r in sorted {
+        let can_view = can_view_sensitive(ctx, r);
         // `formatEnvVariableForDevView`.
         let value = if can_view { decrypt(state, r)? } else { None };
         let flags = [("literal", flag(r, "is_literal"))];
@@ -331,6 +346,10 @@ async fn add(
         .get("value")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    // 4.7.7 `SharedEnvironmentVariable::saving`.
+    if let Some(errors) = crate::validation::nul_byte_in_env_value(Some(plain)) {
+        return Ok(field_errors(errors));
+    }
     let cipher = enc.encrypt_string(plain);
     let n = NewShared {
         team_id: ctx.team_id,
@@ -398,6 +417,13 @@ async fn bulk(
             coolify_db::server_ops::delete_shared_env(&state.db, id).await?;
             changed = true;
         }
+    }
+    // 4.7.7 `SharedEnvironmentVariable::saving`: no value with a NUL byte is saved.
+    if let Some(errors) = parsed
+        .iter()
+        .find_map(|p| crate::validation::nul_byte_in_env_value(Some(p.value.as_str())))
+    {
+        return Ok(field_errors(errors));
     }
     for p in &parsed {
         let (key, plain) = (&p.key, &p.value);
@@ -549,6 +575,10 @@ async fn update(
     if !locked {
         let new = body.get("value").and_then(Value::as_str);
         if new != decrypt(&state, &current)?.as_deref() {
+            // 4.7.7 `SharedEnvironmentVariable::saving`: a changed value.
+            if let Some(errors) = crate::validation::nul_byte_in_env_value(new) {
+                return Ok(field_errors(errors));
+            }
             changed.push("value");
             changes.push(("value", C::Text(new.map(|v| enc.encrypt_string(v)))));
         }

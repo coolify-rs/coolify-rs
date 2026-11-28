@@ -660,37 +660,132 @@ pub fn minio_client_alias_options(path_style: bool) -> &'static str {
     }
 }
 
-/// `S3Storage::retryMinioClientUpload`: runs an upload with the MinIO client again when it fails,
-/// for example after a short network outage, waiting 10 and then 30 seconds. A timeout is not
-/// retried, because another full attempt can pass the timeout of the backup job.
-pub async fn retry_minio_client_upload<T, F, Fut>(
+/// `S3Storage::MINIO_CLIENT_CHECKSUM_OPTION` (v4.7.9): the MinIO client option that sends
+/// Content-MD5 with each upload request. An Object Lock bucket on AWS rejects uploads without it.
+/// `mc` adds it by itself only when the key can read the lock configuration of the bucket.
+pub const MINIO_CLIENT_CHECKSUM_OPTION: &str = " --checksum=MD5";
+
+/// `S3Storage::CHECKSUM_REQUIRED_ERROR` (v4.7.9): part of the error of AWS when an upload to an
+/// Object Lock bucket has no Content-MD5 or checksum header.
+pub const CHECKSUM_REQUIRED_ERROR: &str = "content-md5 or x-amz-checksum";
+
+/// `S3Storage::MINIO_CLIENT_STAT_TIMEOUT_SECONDS`.
+const MINIO_CLIENT_STAT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `S3Storage::retryMinioClientUpload($upload, $isUploaded)`: runs an upload with the MinIO client
+/// again when it fails, for example after a short network outage, waiting 10 and then 30 seconds.
+/// A timeout is not retried, because another full attempt can pass the timeout of the backup job.
+///
+/// v4.7.9: an upload can fail after the object is complete in the bucket, for example when the
+/// provider answers a repeated `CompleteMultipartUpload` with "multipart completion is already in
+/// progress". So after each failure, and again before each new attempt, `is_uploaded` checks the
+/// bucket, and a complete object ends the upload. When the bucket requires a checksum, the next
+/// attempt starts at once and gets [`MINIO_CLIENT_CHECKSUM_OPTION`]. Other uploads never get the
+/// option, so providers that do not support it work as before.
+///
+/// `upload` receives the checksum option for the `mc` command, or an empty string.
+pub async fn retry_minio_client_upload<T, F, Fut, U, UFut>(
     upload: F,
-) -> Result<T, coolify_remote::RemoteError>
+    is_uploaded: U,
+) -> Result<(), coolify_remote::RemoteError>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = Result<T, coolify_remote::RemoteError>>,
+    U: FnMut() -> UFut,
+    UFut: std::future::Future<Output = bool>,
 {
-    retry_upload(&MINIO_CLIENT_UPLOAD_RETRY_DELAYS, upload).await
+    retry_upload(&MINIO_CLIENT_UPLOAD_RETRY_DELAYS, upload, is_uploaded).await
 }
 
-/// Laravel's `retry($delays, $callback, when: ...)` for [`retry_minio_client_upload`].
-async fn retry_upload<T, F, Fut>(
+/// The loop of [`retry_minio_client_upload`], with the delays as a parameter for the tests.
+async fn retry_upload<T, F, Fut, U, UFut>(
     delays: &[Duration],
     mut upload: F,
-) -> Result<T, coolify_remote::RemoteError>
+    mut is_uploaded: U,
+) -> Result<(), coolify_remote::RemoteError>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(&'static str) -> Fut,
     Fut: std::future::Future<Output = Result<T, coolify_remote::RemoteError>>,
+    U: FnMut() -> UFut,
+    UFut: std::future::Future<Output = bool>,
 {
     let mut delays = delays.iter();
+    let mut checksum_option = "";
     loop {
-        match upload().await {
-            Err(e) if e.code != Some(REMOTE_COMMAND_TIMEOUT_EXIT_CODE) => match delays.next() {
-                Some(delay) => tokio::time::sleep(*delay).await,
-                None => return Err(e),
-            },
-            other => return other,
+        let error = match upload(checksum_option).await {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        if is_uploaded().await {
+            return Ok(());
         }
+        if checksum_option.is_empty()
+            && error
+                .message
+                .to_lowercase()
+                .contains(CHECKSUM_REQUIRED_ERROR)
+        {
+            checksum_option = MINIO_CLIENT_CHECKSUM_OPTION;
+            continue;
+        }
+        let delay = match delays.next() {
+            Some(delay) if error.code != Some(REMOTE_COMMAND_TIMEOUT_EXIT_CODE) => *delay,
+            _ => return Err(error),
+        };
+        tokio::time::sleep(delay).await;
+        if is_uploaded().await {
+            return Ok(());
+        }
+    }
+}
+
+/// `S3Storage::minioClientStatHasSize()` (v4.7.9): whether the `mc stat --json` output describes
+/// one object of `size` bytes.
+pub fn minio_client_stat_has_size(stat_output: &str, size: i64) -> bool {
+    let Ok(stat) = serde_json::from_str::<serde_json::Value>(stat_output.trim()) else {
+        return false;
+    };
+    stat.is_object()
+        && stat.get("status").and_then(serde_json::Value::as_str) == Some("success")
+        && stat.get("type").and_then(serde_json::Value::as_str) == Some("file")
+        && stat.get("size").and_then(serde_json::Value::as_i64) == Some(size)
+}
+
+impl Jobs {
+    /// `S3Storage::minioClientObjectHasSize()` (v4.7.9): whether `key` exists in the bucket with
+    /// `size` bytes. It runs `mc stat --json` with the alias `temporary` in `container`, so it
+    /// works only after the alias is set. Any error counts as "not uploaded".
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn minio_client_object_has_size(
+        &self,
+        target: &coolify_remote::Target,
+        container: &str,
+        bucket: &str,
+        key: &str,
+        size: i64,
+        resolve_options: &str,
+        op: &'static str,
+    ) -> bool {
+        use coolify_remote::shell::quote;
+        let command = format!(
+            "docker exec {} mc stat --json{resolve_options} {}",
+            quote(container),
+            quote(&format!(
+                "temporary/{bucket}/{}",
+                key.trim_start_matches('/')
+            ))
+        );
+        let output = self
+            .remote()
+            .run_quiet(
+                target,
+                &[command.as_str()],
+                coolify_remote::RunOptions::op(op)
+                    .timeout(MINIO_CLIENT_STAT_TIMEOUT)
+                    .attempts(1),
+            )
+            .await;
+        output.is_some_and(|o| minio_client_stat_has_size(&o, size))
     }
 }
 
@@ -1565,25 +1660,31 @@ mod tests {
     #[tokio::test]
     async fn uploads_are_not_retried_after_a_timeout() {
         let mut attempts = 0;
-        let result: Result<(), coolify_remote::RemoteError> = retry_minio_client_upload(|| {
-            attempts += 1;
-            async {
-                Err(coolify_remote::RemoteError {
-                    message: "The command on the server timed out after 3600 seconds.".into(),
-                    code: Some(REMOTE_COMMAND_TIMEOUT_EXIT_CODE),
-                })
-            }
-        })
+        let result = retry_minio_client_upload(
+            |_| {
+                attempts += 1;
+                async {
+                    Err::<(), _>(coolify_remote::RemoteError {
+                        message: "The command on the server timed out after 3600 seconds.".into(),
+                        code: Some(REMOTE_COMMAND_TIMEOUT_EXIT_CODE),
+                    })
+                }
+            },
+            || async { false },
+        )
         .await;
         assert!(result.is_err());
         assert_eq!(attempts, 1);
         let mut attempts = 0;
-        let result = retry_minio_client_upload(|| {
-            attempts += 1;
-            async { Ok::<_, coolify_remote::RemoteError>(Some("done".to_owned())) }
-        })
+        let result = retry_minio_client_upload(
+            |_| {
+                attempts += 1;
+                async { Ok::<_, coolify_remote::RemoteError>(Some("done".to_owned())) }
+            },
+            || async { false },
+        )
         .await;
-        assert_eq!(result.unwrap().as_deref(), Some("done"));
+        assert!(result.is_ok());
         assert_eq!(attempts, 1);
     }
 
@@ -1594,18 +1695,106 @@ mod tests {
             [Duration::from_secs(10), Duration::from_secs(30)]
         );
         let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
         let delays = [Duration::from_millis(1), Duration::from_millis(1)];
-        let result: Result<(), coolify_remote::RemoteError> = retry_upload(&delays, || {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async {
-                Err(coolify_remote::RemoteError {
-                    message: "mc: Unable to upload".into(),
-                    code: Some(1),
-                })
-            }
-        })
+        let result = retry_upload(
+            &delays,
+            |option| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(option, "");
+                async {
+                    Err::<(), _>(coolify_remote::RemoteError {
+                        message: "mc: Unable to upload".into(),
+                        code: Some(1),
+                    })
+                }
+            },
+            || {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { false }
+            },
+        )
         .await;
         assert_eq!(result.unwrap_err().message, "mc: Unable to upload");
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // After each failure, and again before each new attempt.
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_of_a_complete_object_succeeds() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let delays = [Duration::from_millis(1), Duration::from_millis(1)];
+        let result = retry_upload(
+            &delays,
+            |_| {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    Err::<(), _>(coolify_remote::RemoteError {
+                        message: "mc: multipart completion is already in progress".into(),
+                        code: Some(1),
+                    })
+                }
+            },
+            || async { true },
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bucket_that_requires_a_checksum_gets_it_at_once() {
+        let options = std::sync::Mutex::new(Vec::new());
+        // A wait would be an hour, so the second attempt must start at once.
+        let delays = [Duration::from_secs(3600)];
+        let result = retry_upload(
+            &delays,
+            |option| {
+                let first = {
+                    let mut seen = options.lock().unwrap();
+                    seen.push(option);
+                    seen.len() == 1
+                };
+                async move {
+                    if first {
+                        Err(coolify_remote::RemoteError {
+                            message: "mc: InvalidRequest: Content-MD5 OR x-amz-checksum- HTTP header is required for Put Object requests with Object Lock parameters".into(),
+                            code: Some(1),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || async { false },
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            *options.lock().unwrap(),
+            vec!["", MINIO_CLIENT_CHECKSUM_OPTION]
+        );
+    }
+
+    #[test]
+    fn stat_output_with_the_size_is_an_upload() {
+        let stat = r#"{"status":"success","type":"file","size":1024,"name":"a.dmp"}"#;
+        assert!(minio_client_stat_has_size(stat, 1024));
+        assert!(minio_client_stat_has_size(&format!("{stat}\n"), 1024));
+        assert!(!minio_client_stat_has_size(stat, 1023));
+        assert!(!minio_client_stat_has_size(
+            r#"{"status":"success","type":"folder","size":1024}"#,
+            1024
+        ));
+        assert!(!minio_client_stat_has_size(
+            r#"{"status":"error","type":"file","size":1024}"#,
+            1024
+        ));
+        assert!(!minio_client_stat_has_size(
+            "mc: Object does not exist",
+            1024
+        ));
+        assert!(!minio_client_stat_has_size("", 0));
     }
 }

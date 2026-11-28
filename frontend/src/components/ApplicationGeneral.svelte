@@ -838,7 +838,7 @@
                   <Listbox
                     id="isBuildServerEnabled"
                     label="Builder selection"
-                    helper="Build your application on a dedicated build server. If several build servers are connected, coolify-rs picks an available one automatically. {buildServerFallback} More info in the <a href='https://coolify.io/docs/knowledge-base/server/build-server' class='underline' target='_blank'>documentation</a>."
+                    helper="Build your application on a dedicated build server. Only servers with the role <strong>Builds only</strong> are used. Servers with the role <strong>Deployments and builds</strong> are not used. If several build servers are connected, coolify-rs picks an available one automatically. {buildServerFallback} More info in the <a href='https://coolify.io/docs/knowledge-base/server/build-server' class='underline' target='_blank'>documentation</a>."
                     disabled={!canUpdate}
                     bind:value={buildServer}
                     onchange={async () => {
@@ -965,7 +965,7 @@
                 />
                 <FormInput
                   id="dockerRegistryImageTag"
-                  helper="If set, it will tag the built image with this tag too. <br><br>Example: If you set it to 'latest', it will push the image with the commit sha tag + with the latest tag."
+                  helper="If set, coolify-rs also tags the built image with this tag. The commit SHA tag stays, and the container runs it. <br><br>Example: If you set it to 'latest', coolify-rs pushes the image with the commit SHA tag and the latest tag. <br><br>Two applications cannot push the same Docker image name, also with different tags. Use a different image name for each application, for example ghcr.io/your-org/your-app-staging."
                   placeholder="latest"
                   label="Tag"
                   disabled={!canUpdate}
@@ -985,7 +985,7 @@
                 <FormInput
                   id="dockerRegistryImageTag"
                   placeholder="latest"
-                  helper="If set, it will tag the built image with this tag too. <br><br>Example: If you set it to 'latest', it will push the image with the commit sha tag + with the latest tag."
+                  helper="If set, coolify-rs also tags the built image with this tag. The commit SHA tag stays, and the container runs it. <br><br>Example: If you set it to 'latest', coolify-rs pushes the image with the commit SHA tag and the latest tag. <br><br>Two applications cannot push the same Docker image name, also with different tags. Use a different image name for each application, for example ghcr.io/your-org/your-app-staging."
                   label="Tag"
                   disabled={!canUpdate}
                   bind:value={form.imageTag}

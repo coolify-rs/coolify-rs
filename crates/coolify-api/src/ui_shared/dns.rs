@@ -168,22 +168,6 @@ fn hostnames(rows: &[DomainRow], only_needing_dns: bool) -> Vec<String> {
     hosts
 }
 
-/// `resolveServerIpAddress`: the address to publish; a hostname stays as it is.
-async fn resolve_ip(configured: Option<&str>) -> Option<String> {
-    let c = configured.map(str::trim).filter(|c| !c.is_empty())?;
-    if c.parse::<std::net::IpAddr>().is_ok() {
-        return Some(c.to_owned());
-    }
-    match tokio::net::lookup_host((c, 0)).await {
-        Ok(mut addrs) => Some(
-            addrs
-                .next()
-                .map_or_else(|| c.to_owned(), |a| a.ip().to_string()),
-        ),
-        Err(_) => Some(c.to_owned()),
-    }
-}
-
 /// The server's `ip`, `id`, and the instance's public addresses and DNS settings.
 struct Facts {
     configured: Option<String>,
@@ -214,29 +198,18 @@ async fn facts(state: &AppState, res: &Res) -> Result<Facts, ApiError> {
         Some(id) => coolify_db::servers::find_by_id(&state.db, id).await?,
         None => None,
     };
-    let is_local = server.as_ref().is_some_and(|s| s.id == 0);
     let server_ip = server
         .as_ref()
         .and_then(|s| s.record.get("ip").and_then(Value::as_str))
         .map(str::to_owned);
-    let configured = if is_local {
-        text("public_ipv4")
-            .or_else(|| text("public_ipv6"))
-            .or_else(|| server_ip.clone())
-    } else {
-        server_ip.clone()
-    };
-    let resolved = resolve_ip(configured.as_deref()).await;
-    let (mut ipv4, mut ipv6) = (None, None);
-    match resolved.as_deref().map(str::parse::<std::net::IpAddr>) {
-        Some(Ok(std::net::IpAddr::V4(_))) => ipv4 = resolved.clone(),
-        Some(Ok(std::net::IpAddr::V6(_))) => ipv6 = resolved.clone(),
-        _ => {}
-    }
-    if is_local {
-        ipv4 = ipv4.or_else(|| text("public_ipv4"));
-        ipv6 = ipv6.or_else(|| text("public_ipv6"));
-    }
+    // `ServerDnsAddresses::forServer($server)`: the public IPs of the server (the instance
+    // settings for localhost) win over its SSH address.
+    let addresses = coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(
+        &state.db,
+        server.as_ref().map(|s| s.id),
+    )
+    .await;
+    let (ipv4, ipv6) = addresses.addresses();
     let validation_enabled = settings
         .as_ref()
         .and_then(|r| {
@@ -252,7 +225,7 @@ async fn facts(state: &AppState, res: &Res) -> Result<Facts, ApiError> {
         .filter(|s| !s.is_empty())
         .collect();
     Ok(Facts {
-        configured: resolved.or(configured),
+        configured: addresses.address,
         server_ip,
         server_team_id: server
             .as_ref()

@@ -95,6 +95,40 @@ impl AuthCtx {
             && self.allows_team_wide(level)
     }
 
+    /// `has_read_sensitive_ability` of `ApiSensitiveData` (4.7.7): the token has `root` or
+    /// `read:sensitive`, whatever the role.
+    pub fn has_read_sensitive_ability(&self) -> bool {
+        self.abilities.can(Ability::Root) || self.abilities.can(Ability::ReadSensitive)
+    }
+
+    /// `canReadResourceSecretsFromApi($resource)` (4.7.7): admins with a `read:sensitive` token,
+    /// and members whose access grants give `read:sensitive` on the resource (`viewSensitive`).
+    /// Team credentials and server secrets stay admin-only.
+    pub fn can_read_resource_secrets(&self, target: Option<&Target>) -> bool {
+        self.can_read_sensitive
+            || target.is_some_and(|t| {
+                self.has_read_sensitive_ability() && self.can(AccessLevel::ReadSensitive, t)
+            })
+    }
+
+    /// [`Self::can_read_resource_secrets`] of an application, service or standalone database of an
+    /// environment (the UUID access grants name).
+    pub fn can_read_secrets_of(&self, environment_id: Option<i64>, uuid: &str) -> bool {
+        self.can_read_resource_secrets(Some(&Target::resource(environment_id, uuid)))
+    }
+
+    /// [`Self::can_read_resource_secrets`] of an application.
+    pub fn can_read_app_secrets(&self, a: &coolify_db::applications::ApplicationRow) -> bool {
+        self.can_read_secrets_of(a.int("environment_id"), &a.uuid)
+    }
+
+    /// [`Self::can_read_resource_secrets`] of a database (`DatabasePolicy::viewSensitive`, which
+    /// keeps the instance database for the root team's admins).
+    pub fn can_read_db_secrets(&self, d: &coolify_db::databases::DatabaseRow) -> bool {
+        self.can_read_sensitive
+            || (self.has_read_sensitive_ability() && self.can_db(AccessLevel::ReadSensitive, d))
+    }
+
     /// `AccessResolver::coversWholeTeam`.
     pub fn covers_whole_team(&self) -> bool {
         self.access.covers_whole_team()

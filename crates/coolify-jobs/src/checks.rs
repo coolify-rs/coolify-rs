@@ -44,14 +44,21 @@ fn after<'a>(s: &'a str, needle: &str) -> &'a str {
 pub fn supported_os_from_os_release(os_release: Option<&str>) -> Option<&'static str> {
     let mut id: Option<String> = None;
     let mut id_like: Option<String> = None;
+    let mut version_id: Option<String> = None;
     for line in os_release.unwrap_or_default().split('\n') {
         let item = php_trim(line);
         let value = after(item, "=").to_lowercase().replace(['"', '\''], "");
         match before(item, "=") {
             "ID" => id = Some(value),
             "ID_LIKE" => id_like = Some(value),
+            "VERSION_ID" => version_id = Some(value),
             _ => {}
         }
+    }
+    // v4.7.9: Amazon Linux 2 is rejected: it reached its end of life on 2026-06-30 and has yum
+    // instead of dnf.
+    if id.as_deref() == Some("amzn") && version_id.as_deref() == Some("2") {
+        return None;
     }
     let like = id_like.unwrap_or_default();
     let candidates = id
@@ -173,11 +180,12 @@ fn docs_link(w: Wording) -> String {
     }
 }
 
-pub fn os_message(w: Wording) -> String {
-    format!(
-        "Server OS type is not supported. Please install Docker manually before continuing: {}.",
-        docs_link(w)
-    )
+/// `Server::UNSUPPORTED_OS_MESSAGE` (v4.7.9).
+pub const UNSUPPORTED_OS_MESSAGE: &str = "Server OS type is not supported. See the <a target=\"_blank\" class=\"underline\" href=\"https://coolify.io/docs/start-with-self-hosted#2-supported-operating-systems\">supported operating systems</a>. Amazon Linux 2 reached its end of life: use Amazon Linux 2023.";
+
+/// v4.7.9: `ValidateServer` and `ValidateAndInstall` both use `Server::UNSUPPORTED_OS_MESSAGE`.
+pub fn os_message(_w: Wording) -> String {
+    UNSUPPORTED_OS_MESSAGE.to_owned()
 }
 
 pub fn prerequisites_message(w: Wording, missing: &[&str]) -> String {
@@ -248,6 +256,12 @@ mod tests {
                 Some("ubuntu debian raspbian pop"),
             ),
             ("ID=gentoo", None),
+            // v4.7.9: Amazon Linux 2 is end of life; Amazon Linux 2023 stays supported.
+            ("NAME=\"Amazon Linux\"\nVERSION_ID=\"2\"\nID=\"amzn\"", None),
+            (
+                "NAME=\"Amazon Linux\"\nVERSION_ID=\"2023\"\nID=\"amzn\"\nID_LIKE=\"fedora\"",
+                Some("centos fedora rhel ol rocky amzn almalinux"),
+            ),
             ("ID=foo\nID_LIKE=bar", None),
             ("", None),
         ];

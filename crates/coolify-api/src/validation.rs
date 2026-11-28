@@ -10,6 +10,31 @@ use serde_json::{Map, Value};
 use crate::input::Input;
 use crate::response::ApiError;
 
+/// The message of `ValidationPatterns::rejectNulByteInEnvironmentVariableValue()` (4.7.7).
+pub(crate) const NUL_IN_VALUE: &str = "The value cannot contain a NUL character.";
+
+/// `ValidationPatterns::rejectNulByteInEnvironmentVariableValue($value)` (4.7.7): a container
+/// cannot start with a NUL byte in a variable. The `value` errors of the `ValidationException`.
+pub(crate) fn nul_byte_in_env_value(value: Option<&str>) -> Option<Map<String, Value>> {
+    if !value.is_some_and(|v| v.contains('\0')) {
+        return None;
+    }
+    let mut errors = Map::new();
+    errors.insert(
+        "value".into(),
+        Value::Array(vec![Value::String(NUL_IN_VALUE.into())]),
+    );
+    Some(errors)
+}
+
+/// [`nul_byte_in_env_value`] as the API's 422.
+pub(crate) fn reject_nul_byte_in_env_value(value: Option<&str>) -> Result<(), ApiError> {
+    match nul_byte_in_env_value(value) {
+        Some(errors) => Err(ApiError::ValidationWithMessage(NUL_IN_VALUE, errors)),
+        None => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Rule {
     Required,
@@ -544,6 +569,18 @@ pub mod patterns {
 mod tests {
     use super::patterns::*;
     use super::*;
+
+    #[test]
+    fn a_variable_value_with_a_nul_byte_is_rejected() {
+        assert!(nul_byte_in_env_value(None).is_none());
+        assert!(nul_byte_in_env_value(Some("plain")).is_none());
+        let errors = nul_byte_in_env_value(Some("a\0b")).unwrap();
+        assert_eq!(
+            Value::Object(errors),
+            serde_json::json!({"value": ["The value cannot contain a NUL character."]})
+        );
+        assert!(reject_nul_byte_in_env_value(Some("x\0")).is_err());
+    }
     use serde_json::json;
 
     fn input(v: Value) -> Input {

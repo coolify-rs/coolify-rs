@@ -10,12 +10,14 @@
 pub mod application;
 pub mod domains;
 pub mod env;
+pub mod include;
 pub mod labels;
 pub mod legacy_escaping;
 pub mod load;
 pub mod php;
 pub mod raw;
 pub mod removed_volumes;
+pub mod replaced_host_path;
 pub mod service;
 pub mod service_parser;
 pub mod validate;
@@ -102,7 +104,44 @@ pub async fn application_parser_at(
     commit: Option<&str>,
     now: NaiveDateTime,
 ) -> Result<ParsedCompose, String> {
+    application_parser_with_compose_at(jobs, app_id, pull_request_id, commit, None, now).await
+}
+
+/// [`application_parser`] of a preview that deploys the Compose file of its pull request
+/// (`ApplicationDeploymentJob::loadPullRequestComposeFile()`, v4.7.9): the parse uses
+/// `pull_request_compose`, reads the rows of the application and does not add or change them
+/// (`$keepsApplicationRows`); `docker_compose_raw` keeps the file of the base branch.
+pub async fn application_parser_with_pull_request_compose(
+    jobs: &Jobs,
+    app_id: i64,
+    pull_request_id: i64,
+    commit: Option<&str>,
+    pull_request_compose: String,
+) -> Result<ParsedCompose, String> {
+    application_parser_with_compose_at(
+        jobs,
+        app_id,
+        pull_request_id,
+        commit,
+        Some(pull_request_compose),
+        Jobs::now(),
+    )
+    .await
+}
+
+/// [`application_parser_at`], with the Compose file of the pull request when one is given.
+pub async fn application_parser_with_compose_at(
+    jobs: &Jobs,
+    app_id: i64,
+    pull_request_id: i64,
+    commit: Option<&str>,
+    pull_request_compose: Option<String>,
+    now: NaiveDateTime,
+) -> Result<ParsedCompose, String> {
     let mut run = application::Run::load(jobs, app_id, now).await?;
+    if let Some(compose) = pull_request_compose {
+        run.use_pull_request_compose_file(compose);
+    }
     if run.parsing_version() < 3 {
         return Err(
             "Compose parsing versions before 3 (parseDockerComposeFile) are not ported.".into(),

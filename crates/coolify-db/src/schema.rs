@@ -55,6 +55,9 @@ const INSPECTED_TABLES: &[&str] = &[
     "slack_notification_settings",
     "pushover_notification_settings",
     "webhook_notification_settings",
+    // Tables only the v4.7.9 migrations add columns to.
+    "application_previews",
+    "local_file_volumes",
 ];
 
 /// Tables the v4.7.5 migrations create. Their columns are discovered like those of
@@ -232,7 +235,7 @@ mod tests {
     #[test]
     fn embedded_list_is_the_main_baseline() {
         let s = supported_migrations();
-        assert_eq!(s.len(), 520);
+        assert_eq!(s.len(), 531);
         assert!(s.contains("2026_10_25_115811_add_is_two_factor_required_to_teams_table"));
         assert!(
             s.contains("2026_10_28_124421_keep_dockerfile_healthcheck_for_existing_applications")
@@ -245,6 +248,11 @@ mod tests {
         assert!(s.contains(
             "2026_11_09_140000_add_image_scanner_time_and_cpu_limits_to_server_settings_table"
         ));
+        // v4.7.9: the one dated before v4.6.0's last migrations, and the last of its eleven.
+        assert!(
+            s.contains("2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications")
+        );
+        assert!(s.contains("2026_11_17_212555_add_variable_fs_path_to_local_file_volumes_table"));
         // Every migration since the oldest dump `bootstrap` loads (v4.6.0) is one boot can run.
         let boot: BTreeSet<&str> = crate::bootstrap::MIGRATIONS
             .iter()
@@ -254,11 +262,11 @@ mod tests {
             .iter()
             .filter(|m| !crate::bootstrap::MIGRATIONS_SQL.contains(&format!("'{m}'")))
             .collect();
-        assert_eq!(since_4_6_0.len(), 27);
+        assert_eq!(since_4_6_0.len(), 38);
         for m in since_4_6_0 {
             assert!(boot.contains(m.as_str()), "{m}");
         }
-        assert_eq!(crate::bootstrap::MIGRATIONS.len(), 47);
+        assert_eq!(crate::bootstrap::MIGRATIONS.len(), 58);
         // `bootstrap::MIGRATIONS` only names migrations the guard accepts, in name order.
         for m in crate::bootstrap::MIGRATIONS {
             assert!(s.contains(m.name), "{}", m.name);

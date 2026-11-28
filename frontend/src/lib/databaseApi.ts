@@ -1,6 +1,7 @@
 // Page endpoints of the database screens (crates/coolify-api/src/ui_database_*.rs).
 import { csrf, request } from './api';
 import { notify } from './toast.svelte';
+import type { S3Label } from './volumeBackupsApi';
 
 type Toast = { type: 'success' | 'error' | 'info'; message: string };
 
@@ -68,8 +69,29 @@ export interface BackupSchedule {
   enabled: boolean;
   save_s3: boolean;
   s3_names: string;
+  /** v4.7.9: the storages with their bucket or type. */
+  s3: S3Label[];
   latest_status: string | null;
+  latest_finished_at: string | null;
   executions_count: number;
+}
+
+/** A row of v4.7.9 `Backup\ExecutionHistory` (`formatExecution()`). */
+export interface HistoryExecution {
+  id: number;
+  uuid: string;
+  schedule: string;
+  s3_names: string[];
+  s3_tooltip: string | null;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  size: string | number | null;
+  message: string | null;
+  filename: string | null;
+  local_storage_deleted: boolean;
+  has_live_s3_copies: boolean;
+  download_url: string | null;
 }
 
 export interface BackupForm {
@@ -100,40 +122,33 @@ export interface BackupEdit {
   storages: { id: number; name: string; is_usable: boolean }[];
 }
 
-export interface BackupExecution {
-  id: number;
-  uuid: string;
-  status: string;
-  message: string | null;
-  size: string | number | null;
-  filename: string | null;
-  database_name: string | null;
-  created_at: string;
-  updated_at: string;
-  finished_at: string | null;
-  local_storage_deleted: boolean;
-  s3_uploaded: boolean | null;
-  s3_storage_deleted: boolean;
-  replicas: { id: number; s3_name: string | null; s3_uploaded: boolean | null; s3_storage_deleted: boolean; message: string | null }[];
-}
-
 export const backupsUi = {
-  index: (uuid: string) => request<{ schedules?: BackupSchedule[]; unavailable?: boolean }>('GET', `${base(uuid)}/backups`),
+  index: (uuid: string) =>
+    request<{ schedules?: BackupSchedule[]; unavailable?: boolean; team_id?: number; can_manage?: boolean }>('GET', `${base(uuid)}/backups`),
+  /** v4.7.9 `Backup\ExecutionHistory`: the executions of every schedule of the database. */
+  history: (uuid: string, page: number, perPage: number, sort: string) =>
+    request<{
+      executions: HistoryExecution[];
+      total: number;
+      page: number;
+      per_page: number;
+      last_page: number;
+      sort: string;
+      server_timezone: string | null;
+      s3_downloads: boolean;
+      can_delete: boolean;
+      can_manage: boolean;
+    }>('GET', `${base(uuid)}/backup-executions?page=${page}&per_page=${perPage}&sort=${encodeURIComponent(sort)}`),
+  historyCleanupFailed: (uuid: string) => post(`${base(uuid)}/backup-executions/cleanup-failed`),
+  historyCleanupDeleted: (uuid: string) => post(`${base(uuid)}/backup-executions/cleanup-deleted`),
+  historyDelete: (uuid: string, execution: string, password: string, selected: string[]) =>
+    post<ActionResult & { deleted?: boolean }>(`${base(uuid)}/backup-executions/${encodeURIComponent(execution)}/delete`, { password, selected }),
   create: (uuid: string, frequency: string) => post<ActionResult & { backup_uuid?: string }>(`${base(uuid)}/backups`, { frequency }),
   edit: (uuid: string, backup: string) => request<BackupEdit>('GET', `${base(uuid)}/backups/${backup}`),
   action: (uuid: string, backup: string, action: 'submit' | 'toggleS3' | 'toggleEnabled' | 'backupNow', form?: BackupForm) =>
     post<ActionResult & { backup?: BackupEdit; redirect_executions?: boolean }>(`${base(uuid)}/backups/${backup}/action`, { action, form }),
   remove: (uuid: string, backup: string, password: string, selected: string[]) =>
     post<ActionResult & { deleted?: boolean }>(`${base(uuid)}/backups/${backup}/delete`, { password, selected }),
-  executions: (uuid: string, backup: string, skip: number) =>
-    request<{ executions: BackupExecution[]; total: number; server_timezone: string | null; s3_downloads: boolean; dump_all: boolean }>(
-      'GET',
-      `${base(uuid)}/backups/${backup}/executions?skip=${skip}`,
-    ),
-  cleanupFailed: (uuid: string, backup: string) => post(`${base(uuid)}/backups/${backup}/executions/cleanup-failed`),
-  cleanupDeleted: (uuid: string, backup: string, password: string) => post(`${base(uuid)}/backups/${backup}/executions/cleanup-deleted`, { password }),
-  deleteExecution: (uuid: string, backup: string, id: number, password: string, selected: string[]) =>
-    post(`${base(uuid)}/backups/${backup}/executions/${id}/delete`, { password, selected }),
 };
 
 export interface ImportFormState {

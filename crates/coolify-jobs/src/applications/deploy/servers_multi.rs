@@ -94,7 +94,8 @@ impl Run {
         // `$this->application->mustBuildOnBuildServer($this->server)`.
         let must_build_elsewhere =
             crate::applications::queue::must_build_on_build_server(&self.app, &self.server);
-        if !must_build_elsewhere && !self.app.setting_bool("is_build_server_enabled") {
+        if !must_build_elsewhere && !crate::applications::queue::is_build_server_enabled(&self.app)
+        {
             return Ok(());
         }
         let name = self.server_name.clone();

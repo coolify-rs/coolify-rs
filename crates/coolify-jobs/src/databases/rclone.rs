@@ -74,19 +74,24 @@ impl RcloneTransfer {
     }
 
     /// The commands of `start()`: remove a leftover container in the same batch, so a replayed
-    /// batch does not fail with a name conflict, then start the container. `volumes` are
-    /// `docker run -v` values, for example "/host/path:/path:ro". With a `timeout` of the job, the
-    /// container stops itself shortly after it, also when the job dies before it removes the
-    /// container with the config.
+    /// batch does not fail with a name conflict, then start the container. `files` are host files
+    /// to mount read-only, as (host path, container path) (v4.7.9: `--mount`, see
+    /// `dockerReadOnlyFileMountOption()`). With a `timeout` of the job, the container stops itself
+    /// shortly after it, also when the job dies before it removes the container with the config.
     pub fn start_commands(
         &self,
-        volumes: &[String],
+        files: &[(String, String)],
         network: Option<&str>,
         timeout: Option<u64>,
     ) -> [String; 2] {
-        let mut options: String = volumes
+        let mut options: String = files
             .iter()
-            .map(|volume| format!(" -v {}", quote(volume)))
+            .map(|(source, target)| {
+                format!(
+                    " {}",
+                    super::common::docker_read_only_file_mount_option(source, target)
+                )
+            })
             .collect();
         if let Some(network) = network {
             options.push_str(&format!(" --network {}", quote(network)));
@@ -213,11 +218,11 @@ impl Jobs {
         &self,
         target: &Target,
         transfer: &RcloneTransfer,
-        volumes: &[String],
+        files: &[(String, String)],
         network: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<(), RemoteError> {
-        let commands = transfer.start_commands(volumes, network, timeout.map(|t| t.as_secs()));
+        let commands = transfer.start_commands(files, network, timeout.map(|t| t.as_secs()));
         let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
         let mut opts = RunOptions::op("storage.rclone");
         if let Some(timeout) = timeout {
@@ -284,7 +289,7 @@ mod tests {
     fn the_container_sleeps_until_shortly_after_the_timeout() {
         let t = transfer();
         let commands = t.start_commands(
-            &["/data/a.dmp:/data/a.dmp:ro".to_owned()],
+            &[("/data/a.dmp".to_owned(), "/data/a.dmp".to_owned())],
             Some("coolify"),
             Some(3600),
         );
@@ -295,7 +300,7 @@ mod tests {
         assert_eq!(
             commands[1],
             format!(
-                "docker run -d --rm --name 'backup-of-abc' --label coolify.type=rclone -v '/data/a.dmp:/data/a.dmp:ro' --network 'coolify' --entrypoint sleep '{RCLONE_IMAGE}' 3900 >/dev/null"
+                "docker run -d --rm --name 'backup-of-abc' --label coolify.type=rclone --mount 'type=bind,source=/data/a.dmp,target=/data/a.dmp,readonly' --network 'coolify' --entrypoint sleep '{RCLONE_IMAGE}' 3900 >/dev/null"
             )
         );
         let commands = t.start_commands(&[], None, None);

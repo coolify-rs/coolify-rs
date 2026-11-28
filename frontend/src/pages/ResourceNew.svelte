@@ -903,6 +903,14 @@
                               >{service.arm_only ? 'ARM only' : 'AMD only'}</span
                             >
                           {/if}
+                          {#if service.outdated}
+                            <span
+                              title="The image of this service has not been updated in the last 2 months"
+                              class="shrink-0 cursor-help rounded-md border border-amber-300/50 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-warning/20 dark:bg-warning/10 dark:text-warning"
+                            >
+                              Outdated
+                            </span>
+                          {/if}
                         </div>
                         <p class="text-[12px] leading-5 text-neutral-600 dark:text-fg-dim {viewClasses.description}">
                           {service.slogan || service.description || 'Deploy this service with a ready-to-use coolify-rs template.'}

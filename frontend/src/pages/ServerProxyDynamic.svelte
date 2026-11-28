@@ -3,6 +3,7 @@
   // server/proxy/new-dynamic-configuration.blade.php and server/proxy/dynamic-configuration-navbar.blade.php.
   import Reicon from '../components/Reicon.svelte';
   import Empty from '../components/Empty.svelte';
+  import Loading from '../components/Loading.svelte';
   import FormInput from '../components/FormInput.svelte';
   import FormTextarea from '../components/FormTextarea.svelte';
   import Modal from '../components/Modal.svelte';
@@ -20,13 +21,16 @@
   type File = { name: string; content: string | null; managed: boolean };
   let files = $state<File[]>([]);
   let loaded = $state(false);
+  // v4.7.9: a reload after the first load (Reload, add, delete) shows a loading line.
+  let reloading = $state(false);
   let facts = $state<ServerFacts | null>(null);
   let editing = $state<{ fileName: string; value: string; newFile: boolean; title: string } | null>(null);
   let error = $state<ApiError | null>(null);
   const base = $derived(`/server-page/${encodeURIComponent(uuid)}/proxy/dynamic`);
   const canEdit = $derived(session.isAdmin);
 
-  async function load(toast = true) {
+  async function load(toast = true, reload = true) {
+    reloading = reload;
     try {
       const r = await get<{ files: File[]; warning?: string | null }>(base);
       files = r.files;
@@ -35,6 +39,10 @@
       if (toast && canEdit) notify.success('Dynamic configurations loaded.');
     } catch (e) {
       failure(e);
+      // `$contents` stays null after the error, so the empty section shows.
+      loaded = true;
+    } finally {
+      reloading = false;
     }
   }
   async function save(e: Event) {
@@ -61,7 +69,7 @@
   }
 </script>
 
-<ServerFrame {uuid} active="proxy" sub="dynamic" title="Proxy Dynamic Configuration" onloaded={(f) => ((facts = f), f.functional && load())}>
+<ServerFrame {uuid} active="proxy" sub="dynamic" title="Proxy Dynamic Configuration" onloaded={(f) => ((facts = f), f.functional && load(true, false))}>
   {#snippet children(f)}
     <div class="application-settings-form flex w-full flex-col gap-6">
       {#if f.functional}
@@ -76,6 +84,9 @@
             {/if}
           </div>
         </div>
+        {#if reloading}
+          <Loading compact text="Reloading dynamic configurations..." class="justify-start! px-1" />
+        {/if}
         {#if files.length > 0}
           {#each files as file (file.name)}
             <SettingsSection title={file.name}>

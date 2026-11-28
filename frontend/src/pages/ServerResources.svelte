@@ -89,13 +89,18 @@
     await (tab === 'managed' ? loadManaged() : loadUnmanaged());
     notify.success('Resource statuses refreshed.');
   }
+  // v4.7.9: the container whose start, stop or restart runs shows "Working..." instead of its actions.
+  let working = $state<string | null>(null);
   async function act(action: 'start' | 'restart' | 'stop', id: string) {
+    working = id;
     try {
       const r = await post<{ message: string }>(`${base}/unmanaged/${action}`, { id });
       notify.success(r.message);
       await loadUnmanaged();
     } catch (e) {
       failure(e);
+    } finally {
+      working = null;
     }
   }
 
@@ -237,7 +242,16 @@
                       <StatusBadge label={headline(c.State ?? 'unknown')} type={c.State === 'running' ? 'success' : c.State === 'exited' ? 'error' : 'warning'} />
                     </div>
                     <div class="flex justify-end">
-                      {#if canEdit}
+                      {#if canEdit && working === c.ID && ['running', 'exited', 'restarting'].includes(c.State ?? '')}
+                        <!-- Port of components/loading-on-button.blade.php. -->
+                        <span class="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-neutral-500 dark:text-fg-dim">
+                          <svg class="size-3.5 shrink-0 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                            <circle class="opacity-25" cx="12" cy="12" r="9" stroke="currentColor" stroke-width="3" />
+                            <path class="opacity-75" d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="3" stroke-linecap="round" />
+                          </svg>
+                          <span>Working...</span>
+                        </span>
+                      {:else if canEdit}
                         {#if c.State === 'running'}
                           <RowActions label="Container actions">
                             <RowAction onclick={() => act('restart', c.ID)}>Restart</RowAction>

@@ -1,10 +1,12 @@
 <script lang="ts">
   // Port of upstream livewire/project/application/backup/create.blade.php, which
   // Application/Backup/Create and Service/VolumeBackup/Create share.
+  import Callout from './Callout.svelte';
   import Empty from './Empty.svelte';
   import FormInput from './FormInput.svelte';
   import Listbox from './Listbox.svelte';
   import { ApiError } from '../lib/api';
+  import { link } from '../lib/router.svelte';
   import { volumeBackupsUi, type BackupOwner, type BackupTargetOption } from '../lib/volumeBackupsApi';
 
   let {
@@ -26,6 +28,8 @@
   let targetKey = $state<string | null>(null);
   let frequency = $state('daily');
   let error = $state<ApiError | null>(null);
+  // `$existingBackupUrl` (v4.7.9): each target has one schedule, so saving updates it.
+  const existingBackupUrl = $derived(shown.find((t) => t.key === targetKey)?.existing_url ?? null);
 
   // `mount()`: the first target, and the frequency of a schedule it already has.
   $effect(() => {
@@ -54,6 +58,12 @@
   {#if !shown.length}
     <Empty size="sm" title="No backup targets" description="Add a persistent volume or directory mount before configuring a backup." iconName="storages" />
   {:else}
+    {#if existingBackupUrl}
+      <Callout type="info" title="This target already has a backup schedule">
+        Each volume or directory has one schedule. Saving here updates it. To upload each backup to more S3 storages, select them in the S3 storages setting of the
+        <a class="underline" use:link href={existingBackupUrl}>existing schedule</a>.
+      </Callout>
+    {/if}
     <div class="grid gap-4 sm:grid-cols-2">
       <Listbox
         id="targetKey"
@@ -75,7 +85,7 @@
       />
     </div>
     <div class="mt-2 flex justify-end border-t border-neutral-200 pt-4 dark:border-white/[0.08]">
-      <button type="submit" class="button button-highlighted">Create schedule</button>
+      <button type="submit" class="button button-highlighted">{existingBackupUrl ? 'Update schedule' : 'Create schedule'}</button>
     </div>
   {/if}
 </form>

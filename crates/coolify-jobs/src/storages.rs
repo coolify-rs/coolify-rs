@@ -425,7 +425,8 @@ impl FileStorage {
         outside_resource_directories(&self.resolved_path(first), base_directories)
     }
 
-    /// `hasContentToWrite()`.
+    /// `hasContentToWrite()` (v4.7.9): a file without content becomes an empty file, so Docker
+    /// does not create a directory at its path.
     pub fn has_content_to_write(&self) -> bool {
         let content = self.content.as_deref().unwrap_or_default();
         !self.is_directory
@@ -433,7 +434,6 @@ impl FileStorage {
             && !self.is_based_on_git
             && content != BINARY_PLACEHOLDER
             && content != TOO_LARGE_PLACEHOLDER
-            && !content.is_empty()
     }
 }
 
@@ -886,7 +886,9 @@ impl Jobs {
                 }
                 None => commands.push(format!("touch {escaped}")),
             }
-            commands.push(format!("chmod +x {escaped}"));
+            // `chmod a+rx` (v4.7.9, 7c0134edf): `+x` follows the server umask, so a strict umask
+            // leaves the file unreadable for a non-root container user.
+            commands.push(format!("chmod a+rx {escaped}"));
             if let Some(chown) = file.chown.as_deref().filter(|c| !c.is_empty() && *c != "0") {
                 commands.push(format!("chown -- {} {escaped}", quote(chown)));
             }

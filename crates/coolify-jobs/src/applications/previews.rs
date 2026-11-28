@@ -192,6 +192,38 @@ impl Jobs {
 
     /// `ApplicationPreview::create([...])` with `generate_preview_fqdn()`, or the compose domains
     /// copied from the application (`generate_preview_fqdn_compose()` needs the preview parser).
+    /// `ApplicationPreview::recordSameRepository($isSameRepository)` (v4.7.9): records whether the
+    /// branch of the pull request is in the repository of the application. Only then does the
+    /// preview deploy the Compose file of its pull request.
+    pub async fn record_same_repository(
+        &self,
+        preview: &Record,
+        is_same_repository: bool,
+    ) -> Result<(), String> {
+        if preview
+            .get("is_same_repository")
+            .and_then(serde_json::Value::as_bool)
+            == Some(is_same_repository)
+        {
+            return Ok(());
+        }
+        let Some(id) = preview.get("id").and_then(serde_json::Value::as_i64) else {
+            return Ok(());
+        };
+        coolify_db::application_ops::update_preview(
+            &self.0.db,
+            id,
+            &[(
+                "is_same_repository",
+                coolify_db::servers::ColumnValue::Bool(is_same_repository),
+            )],
+            Utc::now().naive_utc(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
     pub async fn create_preview(
         &self,
         a: &ApplicationRow,

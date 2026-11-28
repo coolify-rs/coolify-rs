@@ -785,15 +785,17 @@ async fn public_pull_request_parse_does_not_use_production_values() {
         service_env(&parsed, "web", "BARE_PASSTHROUGH").as_deref(),
         Some("prod-value")
     );
+    // v4.7.9 `renamesPreviewComposeServices()`: compose_parsing_version 5 without a named or
+    // external network keeps the Compose service names in a preview (4d47f03a1).
     let parsed = compose_parser::application_parser_at(&jobs, app_id, PR, None, now)
         .await
         .unwrap();
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "BARE_PASSTHROUGH").as_deref(),
+        service_env(&parsed, "web", "BARE_PASSTHROUGH").as_deref(),
         Some("preview-value")
     );
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "SHARED").as_deref(),
+        service_env(&parsed, "web", "SHARED").as_deref(),
         Some("shared-value")
     );
 
@@ -812,8 +814,11 @@ async fn public_pull_request_parse_does_not_use_production_values() {
         Some(prod_password.clone())
     );
 
+    // v4.7.9 `ApplicationSetting::hasPublicPrDeployments()`: public only while previews are
+    // enabled too (7b666d986).
     sqlx::query(
-        "UPDATE application_settings SET is_pr_deployments_public_enabled = true WHERE application_id = $1",
+        "UPDATE application_settings SET is_preview_deployments_enabled = true, \
+         is_pr_deployments_public_enabled = true WHERE application_id = $1",
     )
     .bind(app_id)
     .execute(db.pool())
@@ -824,11 +829,11 @@ async fn public_pull_request_parse_does_not_use_production_values() {
         .await
         .unwrap();
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "BARE_PASSTHROUGH").as_deref(),
+        service_env(&parsed, "web", "BARE_PASSTHROUGH").as_deref(),
         Some("")
     );
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "SHARED").as_deref(),
+        service_env(&parsed, "web", "SHARED").as_deref(),
         Some("{{environment.SHARED_KEY}}")
     );
     let preview = variables(db, &enc, app_id, true).await;
@@ -850,7 +855,7 @@ async fn public_pull_request_parse_does_not_use_production_values() {
         .await
         .unwrap();
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "BARE_PASSTHROUGH").as_deref(),
+        service_env(&parsed, "web", "BARE_PASSTHROUGH").as_deref(),
         Some("shared-value")
     );
 
@@ -871,11 +876,11 @@ async fn public_pull_request_parse_does_not_use_production_values() {
         .await
         .unwrap();
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "BARE_PASSTHROUGH").as_deref(),
+        service_env(&parsed, "web", "BARE_PASSTHROUGH").as_deref(),
         Some("prod-value")
     );
     assert_eq!(
-        service_env(&parsed, "web-pr-7", "SHARED").as_deref(),
+        service_env(&parsed, "web", "SHARED").as_deref(),
         Some("shared-value")
     );
     let preview = variables(db, &enc, app_id, true).await;
@@ -943,5 +948,65 @@ async fn deployment_with_invalid_registry_image_name_fails_before_it_runs() {
             "========================================",
         ]
     );
+    tdb.drop_db().await;
+}
+
+/// `PreviewPullRequestComposeFileTest`: a preview parse with the Compose file of its pull request
+/// (`$keepsApplicationRows`, v4.7.9) returns the services of that file, but does not change the
+/// Compose fields, the production variables or the file storages of the application.
+#[tokio::test]
+async fn pull_request_compose_file_parse_keeps_application_rows() {
+    let enc = Encrypter::new(APP_KEY).unwrap();
+    let (tdb, jobs, app_id, now) = seed_reference(&enc).await;
+    compose_parser::application_parser_at(&jobs, app_id, 0, None, now)
+        .await
+        .unwrap();
+    let before = state(&tdb.db, &enc, app_id).await;
+
+    let pull_request_compose = "services:\n  web:\n    image: nginx:1.27\n    environment:\n      NEW_DEFAULT: ${NEW_DEFAULT:-from-pr}\n      NEW_PLAIN: ${NEW_PLAIN}\n    volumes:\n      - type: bind\n        source: ./extra.conf\n        target: /etc/extra.conf\n        content: from-pr\n  worker:\n    image: redis:7\n";
+    let parsed = compose_parser::application_parser_with_compose_at(
+        &jobs,
+        app_id,
+        PR,
+        None,
+        Some(pull_request_compose.to_owned()),
+        now,
+    )
+    .await
+    .unwrap();
+    let names: Vec<String> = parsed
+        .services()
+        .iter()
+        .map(|(k, _)| k.as_string())
+        .collect();
+    assert_eq!(names, ["web", "worker"]);
+    assert_eq!(
+        compose_parser::php::data_get(&parsed.top_level, "services.web.image"),
+        Some(&coolify_compat::yaml::PhpValue::Str("nginx:1.27".into()))
+    );
+
+    let after = state(&tdb.db, &enc, app_id).await;
+    assert_eq!(after["application"], before["application"]);
+    let production = |s: &Value| -> Vec<Value> {
+        s["environment_variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["is_preview"] == json!(false))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(production(&after), production(&before));
+    assert_eq!(after["file_volumes"], before["file_volumes"]);
+    for key in ["NEW_DEFAULT", "NEW_PLAIN"] {
+        assert!(
+            !after["environment_variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"] == json!(key)),
+            "{key}"
+        );
+    }
     tdb.drop_db().await;
 }

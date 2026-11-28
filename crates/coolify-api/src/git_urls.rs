@@ -256,6 +256,39 @@ pub fn ssh_git_url_to_https(url: &str) -> Option<String> {
 
 /// Refuses a repository that git would read as an option (`--upload-pack=...` runs a program).
 /// Checked wherever the repository can be changed, also where upstream only checks a string.
+/// `Application::httpsUrlFromSshGitRepository()`: the https form of an SSH repository URL,
+/// without `.git`.
+pub fn https_url_from_ssh_git_repository(repository: &str) -> Option<String> {
+    ssh_git_url_to_https(repository).map(|u| u.strip_suffix(".git").map(str::to_owned).unwrap_or(u))
+}
+
+/// `Application::httpGitRepositoryUrl()` (v4.7.9, 409950003): the raw repository value is shown
+/// as a link, so only an http(s) URL is returned.
+pub fn http_git_repository_url(repository: Option<&str>) -> Option<String> {
+    let repository = repository?;
+    let scheme = repository.split_once("://").map(|(s, _)| s)?;
+    matches!(scheme, "http" | "https").then(|| repository.to_owned())
+}
+
+/// `Application::sourceRepositoryUrl()` (v4.7.9): the web URL of the repository of an
+/// application with a Git source. The repository is usually stored as owner/name, but deploy key
+/// and public applications can store a full SSH or http(s) URL.
+pub fn source_repository_url(html_url: &str, repository: &str) -> String {
+    if let Some(https) = https_url_from_ssh_git_repository(repository) {
+        return https;
+    }
+    if http_git_repository_url(Some(repository)).is_some() {
+        // `Url::fromString(Str::replaceEnd('.git', '', $repository))->withUserInfo('')`.
+        let trimmed = repository.strip_suffix(".git").unwrap_or(repository);
+        let (scheme, rest) = trimmed.split_once("://").unwrap_or(("https", trimmed));
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        return format!("{scheme}://{host}{}", &rest[end..]);
+    }
+    format!("{html_url}/{repository}")
+}
+
 pub fn not_option_like(v: &Value) -> Option<String> {
     v.as_str()
         .is_some_and(|s| s.trim_start().starts_with('-'))
@@ -449,6 +482,32 @@ pub fn application_name_with(git_repository: &str, git_branch: &str, cuid: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sourceRepositoryUrl()` and `httpGitRepositoryUrl()` (v4.7.9).
+    #[test]
+    fn repository_links() {
+        assert_eq!(
+            source_repository_url("https://github.com", "owner/repo"),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(
+            source_repository_url(
+                "https://github.com",
+                "https://user:token@github.com/o/r.git"
+            ),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            source_repository_url("https://github.com", "git@github.com:o/r.git"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            http_git_repository_url(Some("https://x.test/o/r")).as_deref(),
+            Some("https://x.test/o/r")
+        );
+        assert_eq!(http_git_repository_url(Some("javascript:alert(1)")), None);
+        assert_eq!(http_git_repository_url(Some("owner/repo")), None);
+    }
     use serde_json::json;
 
     fn repo(s: &str) -> Option<String> {

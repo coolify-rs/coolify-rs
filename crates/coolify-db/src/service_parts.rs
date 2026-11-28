@@ -46,6 +46,46 @@ pub async fn mark_removed_from_compose(
     Ok(())
 }
 
+/// `markServicePartsRemovedFromCompose($resource, $usedParts)` (v4.7.9, b90a55af3): marks the
+/// applications and databases of a service that its compose file no longer uses: parts whose ids
+/// are not the used ones, among them a duplicate part that another part with the same name
+/// replaces. Nothing changes without used parts.
+pub async fn mark_removed_from_compose_by_ids(
+    db: &Db,
+    service_id: i64,
+    application_ids: &[i64],
+    database_ids: &[i64],
+    now: NaiveDateTime,
+) -> DbResult<()> {
+    if application_ids.is_empty() && database_ids.is_empty() {
+        return Ok(());
+    }
+    db.ensure_writable()?;
+    for (table, ids) in PART_TABLES.iter().zip([application_ids, database_ids]) {
+        sqlx::query(&format!(
+            "UPDATE {table} SET is_removed_from_compose = false, updated_at = $3 \
+             WHERE service_id = $1 AND id = ANY($2) AND is_removed_from_compose = true \
+             AND deleted_at IS NULL"
+        ))
+        .bind(service_id)
+        .bind(ids)
+        .bind(now)
+        .execute(db.pool())
+        .await?;
+        sqlx::query(&format!(
+            "UPDATE {table} SET is_removed_from_compose = true, updated_at = $3 \
+             WHERE service_id = $1 AND NOT (id = ANY($2)) AND is_removed_from_compose = false \
+             AND deleted_at IS NULL"
+        ))
+        .bind(service_id)
+        .bind(ids)
+        .bind(now)
+        .execute(db.pool())
+        .await?;
+    }
+    Ok(())
+}
+
 /// The names of the storage rows (`local_persistent_volumes`) that the applications and databases
 /// of a service still have (`removeContainersWithRemovedVolumesCommands()`).
 pub async fn storage_names(db: &Db, service_id: i64) -> DbResult<Vec<String>> {

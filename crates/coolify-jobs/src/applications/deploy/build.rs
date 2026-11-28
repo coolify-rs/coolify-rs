@@ -294,6 +294,14 @@ impl Run {
             self.save_runtime_environment().await?;
             return self.rolling_update().await;
         }
+        // v4.7.9 (b5445dcbc): the image has no commit tag, so only a restart reuses it. A
+        // deployment builds the Dockerfile again.
+        if self.b.queued_restart_only && !self.b.force_rebuild {
+            self.check_image_locally_or_remotely().await?;
+            if Box::pin(self.should_skip_build()).await? {
+                return Ok(());
+            }
+        }
         self.save_buildtime_environment_variables().await?;
         self.generate_build_env_variables().await?;
         self.add_build_env_variables_to_dockerfile().await?;
@@ -808,27 +816,12 @@ impl Run {
         if !sorted {
             return Ok(vars);
         }
-        let by_key = self.app.setting_bool("is_env_sorting_enabled");
-        if self.b.is_preview() {
-            let mut vars = vars;
-            if by_key {
-                vars.sort_by(|a, b| a.key.cmp(&b.key));
-            } else {
-                vars.sort_by_key(|v| v.id);
-            }
-            return Ok(vars);
-        }
-        let order =
-            git_sources::variable_ids_ordered(&self.jobs.0.db, apps::MORPH, self.app.id, by_key)
-                .await
-                .map_err(|e| Fail::new(e.to_string()))?;
+        // `orderEnvironmentVariables()` (v4.7.9): the order of the Environment Variables page.
         let mut vars = vars;
-        vars.sort_by_key(|v| {
-            order
-                .iter()
-                .position(|id| *id == v.id)
-                .unwrap_or(usize::MAX)
-        });
+        env::order_environment_variables(
+            &mut vars,
+            self.app.setting_bool("is_env_sorting_enabled"),
+        );
         Ok(vars)
     }
 
@@ -876,6 +869,10 @@ impl Run {
             if !for_build && !defined("COOLIFY_CONTAINER_NAME") {
                 out.put("COOLIFY_CONTAINER_NAME", Some(self.container.clone()));
             }
+        } else if !for_build && !defined("COOLIFY_RESOURCE_UUID") {
+            // v4.7.9 (cabf01cc2): the parser sets it in each Compose service; Docker Compose reads
+            // it from .env for ${COOLIFY_RESOURCE_UUID} in the file.
+            out.put("COOLIFY_RESOURCE_UUID", Some(self.app.uuid.clone()));
         }
         Ok(out)
     }
@@ -943,6 +940,7 @@ impl Run {
 
     /// `generate_git_import_commands()`: sets `$this->branch` and `$this->fullRepoUrl`.
     async fn git_import(&mut self) -> Result<GitImport, Fail> {
+        self.ensure_git_source_exists()?;
         let key = if self.b.kind == DeploymentType::DeployKey {
             self.private_key().await?
         } else {
@@ -1040,7 +1038,21 @@ impl Run {
     }
 
     /// `check_git_if_build_needed()`.
+    /// `ensureGitSourceExists()` of `generateGitLsRemoteCommands()` and
+    /// `generateGitImportCommands()` (v4.7.9).
+    fn ensure_git_source_exists(&self) -> Step {
+        match git::missing_git_source_error(
+            self.b.kind == DeploymentType::Other,
+            self.app.str("source_type"),
+            self.app.int("source_id"),
+        ) {
+            Some(message) => Err(Fail::new(message)),
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn check_git_if_build_needed(&mut self) -> Step {
+        self.ensure_git_source_exists()?;
         if git::is_option_like(&self.b.repository) {
             return Err(Fail::new(git::INVALID_REPOSITORY));
         }
@@ -1317,16 +1329,23 @@ impl Run {
         let mkdir = in_docker(&self.dep, &format!("mkdir -p {}", self.workdir));
         let cfg = format!("mkdir -p {}", self.cfg);
         self.exec(vec![Cmd::new(mkdir), Cmd::new(cfg)]).await?;
+        // v4.7.9 (d551f29c7): the commit belongs to the root repository, which is not the base
+        // directory when it is a submodule.
         let log = in_docker(
             &self.dep,
             &format!(
-                "cd {} && git log -1 {} --pretty=%B",
-                self.workdir,
+                "cd /artifacts/{} && git log -1 {} --pretty=%B",
+                self.dep,
                 quote(&self.commit)
             ),
         );
-        self.exec(vec![Cmd::new(log).hidden().save("commit_message", true)])
-            .await?;
+        self.exec(vec![
+            Cmd::new(log)
+                .hidden()
+                .ignore_errors()
+                .save("commit_message", true),
+        ])
+        .await?;
         let message = self
             .saved
             .get("commit_message")
@@ -1348,14 +1367,41 @@ impl Run {
     /// `withGitHostKeyHint($runGitCommands)`: logs the host key hint when a git command of
     /// Coolify fails because of the SSH host key. The hint is logged here and not in `failed()`,
     /// because a git command in the build (for example a Dockerfile RUN step) can fail the same way.
+    ///
+    /// `withGitHints()` (v4.7.9, 67fbec849): also a hint when the helper container cannot connect
+    /// to the Git host.
     async fn with_git_host_key_hint(&mut self, result: Step) -> Step {
-        if let Err(Fail::Error { message, .. }) = &result
-            && message.contains("Host key verification failed")
-        {
-            self.log(git_ssh::GIT_HOST_KEY_CHANGED_HINT, "stderr", false)
-                .await;
+        static UNREACHABLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"ssh: connect to host \S+ port \d+: |ssh: Could not resolve hostname |Could not resolve host: |Failed to connect to \S+ port \d+")
+                .unwrap_or_else(|_| unreachable!())
+        });
+        if let Err(Fail::Error { message, .. }) = &result {
+            if message.contains("Host key verification failed") {
+                self.log(git_ssh::GIT_HOST_KEY_CHANGED_HINT, "stderr", false)
+                    .await;
+            } else if UNREACHABLE.is_match(message) {
+                let hint = self.git_host_unreachable_hint();
+                self.log(&hint, "stderr", false).await;
+            }
         }
         result
+    }
+
+    /// `gitHostUnreachableHint()` (v4.7.9): Coolify reads the Docker Compose file on the server,
+    /// but the deployment runs git in the helper container, which can have a different network
+    /// path to the Git host.
+    fn git_host_unreachable_hint(&self) -> String {
+        let place = if self.use_build_server {
+            format!("on the build server {}", self.server_name)
+        } else {
+            format!(
+                "in the Docker network {} on the server {}",
+                self.network, self.server_name
+            )
+        };
+        format!(
+            "The deployment helper container {place} cannot connect to the Git host. The helper container can reach different hosts than the server itself, so a Docker Compose file can load (Coolify reads it on the server) while the clone fails. Check that the firewall of the server and of the Git host accept connections from Docker networks to the Git host and port, and that the Git host name resolves to an address that the container can reach (Docker containers do not use the /etc/hosts file of the server)."
+        )
     }
 
     /// `save_git_ssh_known_hosts()`: saves the host keys that SSH accepted on first use, so later
@@ -1563,8 +1609,18 @@ impl Run {
             if !diff.requires_build() {
                 self.b.skip_build = true;
                 let img = self.b.production_image.clone();
+                // v4.7.9: an image of a Dockerfile set in Coolify has no commit tag.
+                let same_commit = if self
+                    .app
+                    .str("dockerfile")
+                    .is_some_and(|d| !d.is_empty() && d != "0")
+                {
+                    ""
+                } else {
+                    " with the same Git Commit SHA"
+                };
                 self.info(&format!(
-                    "No build configuration changed & image found ({img}) with the same Git Commit SHA. Build step skipped."
+                    "No build configuration changed & image found ({img}){same_commit}. Build step skipped."
                 ))
                 .await;
                 self.generate_compose_file(&img).await?;
@@ -1587,6 +1643,10 @@ impl Run {
                 self.b.production_image
             ))
             .await;
+        }
+        // v4.7.9: a restart kept the cache on to reuse the image; the build turns it off again.
+        if self.b.disable_build_cache {
+            self.b.force_rebuild = true;
         }
         if self.b.restart_only {
             self.b.restart_only = false;
@@ -1638,6 +1698,7 @@ impl Run {
             }
             .unwrap_or_default()
             .to_owned();
+            let suffix_id = self.preview_service_name_pull_request_id();
             for name in crate::compose_parser::service_names(&text) {
                 dict.put(
                     &format!(
@@ -1646,8 +1707,7 @@ impl Run {
                     ),
                     Some(git::bash_env_value(Some(
                         &crate::compose_parser::volumes::add_preview_deployment_suffix(
-                            &name,
-                            self.b.pull_request_id,
+                            &name, suffix_id,
                         ),
                     ))),
                 );

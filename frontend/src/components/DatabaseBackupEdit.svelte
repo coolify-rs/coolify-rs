@@ -23,7 +23,8 @@
     edit,
     canUpdate,
     onchanged,
-    actionsInHeader = true,
+    ondeleted,
+    onqueued,
   }: {
     record: DatabaseRecord;
     backupUuid: string;
@@ -32,8 +33,10 @@
     edit: BackupEdit;
     canUpdate: boolean;
     onchanged: (e: BackupEdit) => void;
-    /** The page shows the actions in the top header bar above xl; the schedule modal of a service does not. */
-    actionsInHeader?: boolean;
+    /** v4.7.9: the schedule modal of the Backups page closes after a delete instead of navigating. */
+    ondeleted?: () => void;
+    /** A backup was queued and the page shows its executions (v4.7.9 `queueDatabaseBackup()`). */
+    onqueued?: () => void;
   } = $props();
 
   // The inputs hold text, whatever the columns store (`0`, `3600.0`, null).
@@ -96,13 +99,18 @@
 
   async function backupNow() {
     const r = await backupsUi.action(record.uuid, backupUuid, 'backupNow');
+    // A service database goes to the executions of the schedule; a standalone one stays here.
     if (r.redirect_executions) router.go(`${base}/backups/${backupUuid}/executions`);
+    else onqueued?.();
   }
 
   async function remove(password: string, selected: string[]) {
     try {
       const r = await backupsUi.remove(record.uuid, backupUuid, password, selected);
-      if (r.deleted) router.go(`${base}/backups`);
+      if (r.deleted) {
+        if (ondeleted) ondeleted();
+        else router.go(`${base}/backups`);
+      }
     } catch (e) {
       if (e instanceof ApiError && e.message === 'The provided password is incorrect.') return e.message;
       throw e;
@@ -134,7 +142,7 @@
 
       <SettingsSection title="Backup schedule" description="Choose what to back up, when it runs, and how long it may run.">
         {#snippet actions()}
-          <div class="flex items-center gap-2 {actionsInHeader ? 'xl:hidden' : ''}">
+          <div class="flex items-center gap-2">
             {#if !form.enabled}
               <button type="button" class="button button-highlighted" onclick={toggleEnabled}>Enable backup</button>
             {:else}
@@ -282,17 +290,17 @@
           <div>
             <h4 class="mb-2 text-xs! font-medium! text-neutral-500! dark:text-fg-dim!">Local backups</h4>
             <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <FormInput label="Backups to keep" id="databaseBackupRetentionAmountLocally" type="number" min="0" helper="Maximum number of recent local backups." required bind:value={form.database_backup_retention_amount_locally} />
-              <FormInput label="Days to keep" id="databaseBackupRetentionDaysLocally" type="number" min="0" helper="Remove local backups older than this many days." required bind:value={form.database_backup_retention_days_locally} />
-              <FormInput label="Maximum storage (GB)" id="databaseBackupRetentionMaxStorageLocally" type="number" min="0" step="any" helper="Remove oldest local backups after this total size is reached." required bind:value={form.database_backup_retention_max_storage_locally} />
+              <FormInput label="Backups to keep" id="databaseBackupRetentionAmountLocally" type="number" min="0" helper="Maximum number of recent local backups of each database." required bind:value={form.database_backup_retention_amount_locally} />
+              <FormInput label="Days to keep" id="databaseBackupRetentionDaysLocally" type="number" min="0" helper="Remove local backups older than this many days, counted from the newest backup of the same database." required bind:value={form.database_backup_retention_days_locally} />
+              <FormInput label="Maximum storage (GB)" id="databaseBackupRetentionMaxStorageLocally" type="number" min="0" step="any" helper="Remove oldest local backups after the backups of all databases reach this total size. The newest backup of each database stays." required bind:value={form.database_backup_retention_max_storage_locally} />
             </div>
           </div>
           <div>
             <h4 class="mb-2 text-xs! font-medium! text-neutral-500! dark:text-fg-dim!">S3 backups</h4>
             <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <FormInput label="Backups to keep" id="databaseBackupRetentionAmountS3" type="number" min="0" helper="Maximum number of recent S3 backups." required bind:value={form.database_backup_retention_amount_s3} />
-              <FormInput label="Days to keep" id="databaseBackupRetentionDaysS3" type="number" min="0" helper="Remove S3 backups older than this many days." required bind:value={form.database_backup_retention_days_s3} />
-              <FormInput label="Maximum storage (GB)" id="databaseBackupRetentionMaxStorageS3" type="number" min="0" step="any" helper="Remove oldest S3 backups after this total size is reached." required bind:value={form.database_backup_retention_max_storage_s3} />
+              <FormInput label="Backups to keep" id="databaseBackupRetentionAmountS3" type="number" min="0" helper="Maximum number of recent S3 backups of each database." required bind:value={form.database_backup_retention_amount_s3} />
+              <FormInput label="Days to keep" id="databaseBackupRetentionDaysS3" type="number" min="0" helper="Remove S3 backups older than this many days, counted from the newest backup of the same database." required bind:value={form.database_backup_retention_days_s3} />
+              <FormInput label="Maximum storage (GB)" id="databaseBackupRetentionMaxStorageS3" type="number" min="0" step="any" helper="Remove oldest S3 backups after the backups of all databases reach this total size. The newest backup of each database stays." required bind:value={form.database_backup_retention_max_storage_s3} />
             </div>
           </div>
         </div>

@@ -15,6 +15,7 @@ pub mod ip;
 pub mod laravel_url;
 pub mod place_resource;
 mod plugin_bridge;
+mod resource_team;
 pub mod response;
 pub mod routes;
 pub mod rules;

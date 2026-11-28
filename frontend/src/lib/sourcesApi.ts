@@ -49,6 +49,8 @@ export interface GithubSource {
   custom_port: number;
   app_id: number | null;
   installation_id: number | null;
+  /** v4.7.9: the account the App is installed on. */
+  installation_account: string | null;
   client_id: string | null;
   client_secret: string | null;
   webhook_secret: string | null;
@@ -68,6 +70,8 @@ export interface GithubSource {
   is_connected: boolean;
   private_keys: { id: number; name: string }[];
   applications: SourceApplication[];
+  /** v4.7.9 `hasPublicWebhookEndpoint()`. */
+  has_public_webhook_endpoint: boolean;
   endpoints: Endpoints;
   manifest_state: string;
   installation_path: string | null;

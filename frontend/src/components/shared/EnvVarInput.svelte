@@ -34,6 +34,8 @@
   }
 
   let input: HTMLInputElement | undefined = $state();
+  // 4.7.7 `checkEdgeSpace()`: a value that starts or ends with a space keeps it.
+  const hasEdgeSpace = $derived(/^\s|\s$/.test(value || ''));
   let shown = $state(false);
   let showDropdown = $state(false);
   let suggestions = $state<Suggestion[]>([]);
@@ -218,3 +220,6 @@
     </div>
   {/if}
 </div>
+{#if hasEdgeSpace}
+  <p class="mt-1 text-xs text-warning">The value starts or ends with a space. coolify-rs keeps the space.</p>
+{/if}

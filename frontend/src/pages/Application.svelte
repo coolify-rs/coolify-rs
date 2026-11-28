@@ -39,8 +39,7 @@
   import { securityStatus } from '../lib/imageScanApi';
   import { appUi, dbUi, uiApi, ApiError, type ApplicationRecord, type ApplicationState, type DeploymentDetail } from '../lib/api';
   import { applicationBackupNavContext, applicationNavContext, applicationSection, APPLICATION_SECTIONS } from '../lib/applicationMenu';
-  import { setProjectCrumbs } from '../lib/crumbs';
-  import { strnatcmp } from '../lib/natsort';
+  import { resourceSwitchItems, setProjectCrumbs } from '../lib/crumbs';
   import { page } from '../lib/page.svelte';
   import { router } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
@@ -180,14 +179,7 @@
     dbUi
       .resources(uuid, env)
       .then((res) => {
-        const apps = (res.applications ?? []).map((a) => ({
-          label: a.name,
-          uuid: a.uuid,
-          href: `/project/${uuid}/environment/${env}/application/${a.uuid}`,
-          active: a.uuid === app,
-        }));
-        const dbs = res.databases.map((d) => ({ label: d.name, uuid: d.uuid, href: `/project/${uuid}/environment/${env}/database/${d.uuid}`, active: false }));
-        resources = [...apps, ...dbs].sort((a, b) => strnatcmp(a.label.toLowerCase(), b.label.toLowerCase()));
+        resources = resourceSwitchItems(res, uuid, env, app);
       })
       .catch(() => {
         resources = record ? [{ label: record.name, uuid: app, href: base, active: true }] : [];

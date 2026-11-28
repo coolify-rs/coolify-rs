@@ -175,14 +175,28 @@ impl Jobs {
     /// `Server::getContainers()`: the replica counts become a status on a Swarm service.
     async fn server_containers(&self, t: &coolify_remote::Target, swarm: bool) -> Vec<Value> {
         let opts = || RunOptions::op("server.containers").timeout(Duration::from_secs(30));
+        // v4.7.9: both docker commands are bounded by `remoteCommandWithTimeout()`.
+        use coolify_remote::shell::with_timeout;
         let script = if swarm {
-            "docker service inspect $(docker service ls -q) --format '{{json .}}'"
+            with_timeout(
+                &format!(
+                    "docker service inspect $({}) --format '{{{{json .}}}}'",
+                    with_timeout("docker service ls -q", 10)
+                ),
+                15,
+            )
         } else {
-            "docker container inspect $(docker container ls -aq) --format '{{json .}}'"
+            with_timeout(
+                &format!(
+                    "docker container inspect $({}) --format '{{{{json .}}}}'",
+                    with_timeout("docker container ls -aq", 10)
+                ),
+                15,
+            )
         };
         let out = self
             .remote()
-            .run_quiet(t, &[script], opts())
+            .run_quiet(t, &[script.as_str()], opts())
             .await
             .unwrap_or_default();
         let mut containers: Vec<Value> = out
@@ -192,7 +206,11 @@ impl Jobs {
         if swarm {
             let replicas = self
                 .remote()
-                .run_quiet(t, &["docker service ls --format '{{json .}}'"], opts())
+                .run_quiet(
+                    t,
+                    &[with_timeout("docker service ls --format '{{json .}}'", 20).as_str()],
+                    opts(),
+                )
                 .await
                 .unwrap_or_default();
             for line in replicas.lines() {

@@ -44,6 +44,8 @@ export interface CreatableItem {
   logo_default_url?: string;
   amd_only?: boolean;
   arm_only?: boolean;
+  /** 4.7.7: the image of the service has not been updated in the last 2 months. */
+  outdated?: boolean;
 }
 
 export const layoutUi = {

@@ -28,7 +28,7 @@
     // `$deployment->isImageScanBlocked()`: the status stays failed, the badge says "Blocked".
     if (d.image_scan_blocked) return ['Blocked', 'error'];
     const label =
-      { finished: 'Success', in_progress: 'In progress', 'cancelled-by-user': 'Cancelled', queued: 'Queued', failed: 'Failed' }[status] ??
+      { finished: 'Success', in_progress: 'In progress', 'cancelled-by-user': 'Cancelled', skipped: 'Skipped', queued: 'Queued', failed: 'Failed' }[status] ??
       status.replace(/[-_]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const type = status === 'finished' ? 'success' : status === 'in_progress' || status === 'queued' ? 'warning' : status === 'failed' ? 'error' : 'neutral';
     return [label, type];

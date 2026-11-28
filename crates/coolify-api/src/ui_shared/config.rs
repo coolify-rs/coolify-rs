@@ -385,7 +385,26 @@ fn health_errors(body: &Value) -> Map<String, Value> {
         match s(k).unwrap_or_default().parse::<i64>() {
             Err(_) => put(k, format!("The {label} field must be an integer.")),
             Ok(n) if min && n < 1 => put(k, format!("The {label} field must be at least 1.")),
+            // v4.7.9: `integer|between:100,599`.
+            Ok(n) if k == "health_check_return_code" && !(100..=599).contains(&n) => {
+                put(k, format!("The {label} field must be between 100 and 599."))
+            }
             _ => {}
+        }
+    }
+    // v4.7.9: `nullable|string|max:255|not_regex:/[\x00-\x1F\x7F]/`.
+    if let Some(text) = s("health_check_response_text").filter(|t| !t.is_empty()) {
+        if text.chars().count() > 255 {
+            put(
+                "health_check_response_text",
+                "The health check response text field must not be greater than 255 characters."
+                    .into(),
+            );
+        } else if text.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+            put(
+                "health_check_response_text",
+                "The health check response text field format is invalid.".into(),
+            );
         }
     }
     e
@@ -706,12 +725,11 @@ fn secret_of(state: &AppState, res: &Res, column: &str) -> Option<String> {
 /// `$application->gitWebhook` for a repository without a source.
 fn git_webhook(res: &Res) -> Option<String> {
     let repo = res.str("git_repository")?;
-    let https = crate::git_urls::ssh_git_url_to_https(repo)
-        .map(|u| u.strip_suffix(".git").map(str::to_owned).unwrap_or(u));
-    Some(match https {
-        Some(u) => format!("{u}/settings/hooks"),
-        None => repo.to_owned(),
-    })
+    match crate::git_urls::https_url_from_ssh_git_repository(repo) {
+        Some(u) => Some(format!("{u}/settings/hooks")),
+        // `httpGitRepositoryUrl()` (v4.7.9): only an http(s) URL is a link.
+        None => crate::git_urls::http_git_repository_url(Some(repo)),
+    }
 }
 
 async fn webhooks(

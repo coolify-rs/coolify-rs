@@ -8,7 +8,7 @@
   import SettingsSection from './SettingsSection.svelte';
   import SortHeader from './SortHeader.svelte';
   import StatusBadge from './StatusBadge.svelte';
-  import { diffForHumans, parseTimestamp } from '../lib/format';
+  import { diffForHumans, duration, parseTimestamp } from '../lib/format';
   import { downloadBackup, formatBytes, volumeBackupsUi, type ServiceExecution } from '../lib/volumeBackupsApi';
 
   let { service }: { service: string } = $props();
@@ -94,10 +94,16 @@
   {@const e = selected}
   <Modal title="Backup execution" isLarge focusFirstField={false} onclose={() => (selected = null)}>
     <div class="flex flex-col gap-5">
-      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Target</p><p class="mt-1 text-sm font-medium">{e.target}</p></div>
         <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Status</p><p class="mt-1 text-sm font-medium">{headline(e.status)}</p></div>
         <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Started</p><p class="mt-1 text-sm font-medium" title={diffForHumans(e.started_at)}>{serverDate(e.started_at)}</p></div>
+        <div>
+          <p class="text-xs text-neutral-500 dark:text-fg-dim">{e.status === 'running' ? 'Running for' : 'Ended'}</p>
+          <p class="mt-1 text-sm font-medium">
+            {#if e.status === 'running'}{duration(e.started_at, 'now')}{:else}{serverDate(e.finished_at)}<span class="block text-xs font-normal text-neutral-500 dark:text-fg-dim">Took {duration(e.started_at, e.finished_at)}</span>{/if}
+          </p>
+        </div>
         <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Size</p><p class="mt-1 text-sm font-medium">{formatBytes(e.size)}</p></div>
       </div>
       {#if e.filename}
@@ -132,7 +138,7 @@
           <SortHeader server loading={sorting} label="Type" asc="type_asc" desc="type_desc" current={sortBy} onsort={sortExecutions} />
           <SortHeader server loading={sorting} label="Schedule" asc="schedule_asc" desc="schedule_desc" current={sortBy} onsort={sortExecutions} />
           <SortHeader server loading={sorting} label="Status" asc="status_asc" desc="status_desc" current={sortBy} onsort={sortExecutions} />
-          <SortHeader server loading={sorting} label="Started" asc="started_asc" desc="started_desc" first="desc" current={sortBy} onsort={sortExecutions} />
+          <SortHeader server loading={sorting} label="Time" asc="started_asc" desc="started_desc" first="desc" current={sortBy} onsort={sortExecutions} />
           <SortHeader server loading={sorting} label="Size" asc="size_asc" desc="size_desc" first="desc" current={sortBy} onsort={sortExecutions} />
           <span class="text-right">Actions</span>
         </div>
@@ -153,7 +159,19 @@
             <span>{e.type}</span><span>{e.schedule}</span>
             <span><StatusBadge label={headline(e.status)} type={statusType(e.status)} /></span>
             <span>
-              <span tabindex="0" role="note" data-tooltip={serverDate(e.started_at)}>{diffForHumans(e.started_at)}</span>
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+              <span
+                class="block text-[11px] text-neutral-500 dark:text-fg-faint"
+                tabindex="0"
+                title="Started: {serverDate(e.started_at)}{e.status !== 'running' ? `\nEnded: ${serverDate(e.finished_at)}` : ''}"
+              >
+                {#if e.status === 'running'}
+                  Running for {duration(e.started_at, 'now')}
+                {:else}
+                  <span class="block text-[13px] text-black dark:text-fg">{serverDate(e.finished_at)}</span>
+                  {diffForHumans(e.finished_at)} · {duration(e.started_at, e.finished_at)}
+                {/if}
+              </span>
             </span>
             <span>{formatBytes(e.size)}</span>
             <span class="flex justify-end">

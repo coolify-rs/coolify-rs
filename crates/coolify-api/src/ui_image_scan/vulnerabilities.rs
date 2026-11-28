@@ -711,7 +711,7 @@ async fn render(
         "grouped_finding_count": if grouped { Some(list_rows.len()) } else { None },
         "image_options": if shows_image { image_options.clone() } else { Vec::new() },
         "shows_image": shows_image,
-        "can_ignore_for_team": can_update && ctx.is_team_admin(),
+        "can_ignore_for_team": can_update && ctx.allows_team_wide(AccessLevel::Write),
         "has_filters": list.has_filters(),
         "severity_options": SEVERITIES,
         // The normalized state, so the browser shows what the server used.
@@ -1218,7 +1218,8 @@ async fn ignore(
     let resource = &page.resource;
     authorize_update(&ctx, resource)?;
     let team_id = resource.team_id.ok_or_else(not_found)?;
-    if input.scope == "team" && !ctx.is_team_admin() {
+    // v4.7.9: an ignore for the whole team needs team-wide write.
+    if input.scope == "team" && !ctx.allows_team_wide(AccessLevel::Write) {
         return Err(super::forbidden());
     }
 

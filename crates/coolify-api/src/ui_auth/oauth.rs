@@ -1102,6 +1102,7 @@ async fn resolve_identity(
         if db::has_identity(&state.db, user.id).await? {
             return Err(Fail::Login("auth.failed.oauth_already_linked"));
         }
+        claim_invitation_account(state, user).await?;
     }
     let links_existing = existing.is_some();
     let user_id = match &existing {
@@ -1149,6 +1150,25 @@ async fn resolve_identity(
         db::clear_created_before_identities(&state.db, user_id).await?;
     }
     Ok(user_id)
+}
+
+/// `OauthLoginService::claimInvitationAccount` (4.7.7): an account that an invitation created
+/// links its first identity only while nobody has used it, and its temporary password is removed.
+/// A used account links after a password reset through email or `user:allow-sso-link`.
+async fn claim_invitation_account(state: &AppState, user: &users::LoginUser) -> Result<(), Fail> {
+    if !db::created_by_invitation(&state.db, user.id).await? {
+        return Ok(());
+    }
+    let unused = coolify_db::team_pages::needs_initial_invitation_login(&state.db, &user.email)
+        .await?
+        == Some(user.id);
+    if !unused {
+        return Err(Fail::Login("auth.failed.oauth_invitation_account"));
+    }
+    db::claim_invitation_account(&state.db, user.id, &random_text(60), state.now()).await?;
+    // The temporary password is gone: sessions signed in with it end (`deleteAllSessions`).
+    state.sessions.remove_user(user.id);
+    Ok(())
 }
 
 /// `OauthLoginService::login` up to the choice of the session: the user.
@@ -1249,6 +1269,9 @@ fn message_for(fail: &Fail) -> &'static str {
         }
         Fail::Login("auth.failed.oauth_email_unverified") => {
             "Your sign-in provider did not verify your email address. Verify it with the provider and try again."
+        }
+        Fail::Login("auth.failed.oauth_invitation_account") => {
+            "An invitation created this account, and it is already in use. Sign in with its password, or reset the password with the email link, then sign in with this provider. If email is not set up, ask your administrator."
         }
         Fail::Login(_) => "Registration is disabled. Please contact the administrator.",
         Fail::Other(_) => "Failed to process callback from login provider.",
@@ -1895,6 +1918,18 @@ mod tests {
             use_pkce: true,
             clock_skew_seconds: 60,
         }
+    }
+
+    #[test]
+    fn a_used_invitation_account_has_its_own_message() {
+        assert_eq!(
+            message_for(&Fail::Login("auth.failed.oauth_invitation_account")),
+            "An invitation created this account, and it is already in use. Sign in with its password, or reset the password with the email link, then sign in with this provider. If email is not set up, ask your administrator."
+        );
+        assert_eq!(
+            message_for(&Fail::Login("auth.failed.oauth_already_linked")),
+            "This account already uses another sign-in method. Sign in with that method."
+        );
     }
 
     #[test]

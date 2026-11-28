@@ -335,10 +335,13 @@ pub fn traefik(input: &LabelInput, domains: &[String], escape_redirect: bool) ->
         ));
     }
     if input.gzip {
-        labels.push(
-            "traefik.http.middlewares.gzip-sse.compress.excludedcontenttypes=text/event-stream"
-                .into(),
-        );
+        // `TRAEFIK_GZIP_MIDDLEWARE` with `TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES` (v4.7.9): compressed
+        // media breaks seeking and Safari playback (#5222), and event streams must not be buffered.
+        labels.push(format!(
+            "traefik.http.middlewares.{}.compress.excludedcontenttypes={}",
+            crate::compose_parser::labels::TRAEFIK_GZIP_MIDDLEWARE,
+            crate::compose_parser::labels::TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES.join(",")
+        ));
     }
     labels.push("traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https".into());
     let mut redirect_to_https = "redirect-to-https";
@@ -410,7 +413,7 @@ pub fn traefik(input: &LabelInput, domains: &[String], escape_redirect: bool) ->
                 m.push(format!("{label}-stripprefix"));
             }
             if input.gzip {
-                m.push("gzip-sse".into());
+                m.push(crate::compose_parser::labels::TRAEFIK_GZIP_MIDDLEWARE.into());
             }
             if input.redirect == "non-www" && host.starts_with("www.") {
                 labels.extend(redirect_to_non_www.iter().cloned());
@@ -682,18 +685,18 @@ mod tests {
     fn worked_example() {
         let labels = application(&input("https://app.example.com,http://api.example.com"));
         let expected = "traefik.enable=true
-traefik.http.middlewares.gzip-sse.compress.excludedcontenttypes=text/event-stream
+traefik.http.middlewares.gzip-no-media.compress.excludedcontenttypes=text/event-stream,video/mp4,video/webm,video/ogg,video/quicktime,video/x-matroska,video/x-msvideo,video/mpeg,video/mp2t,video/3gpp,video/x-m4v,video/x-flv,audio/mpeg,audio/mp4,audio/aac,audio/ogg,audio/opus,audio/webm,audio/wav,audio/x-wav,audio/flac,audio/x-m4a,image/jpeg,image/png,image/gif,image/webp,image/avif,application/pdf,application/octet-stream,application/zip,application/gzip,application/x-gzip,application/zstd,application/x-7z-compressed,application/x-rar-compressed,application/x-bzip2,application/x-xz,application/x-tar
 traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https
 traefik.http.routers.http-0-vwk8s4gc0cw8kkw4ow8sgcc0.entryPoints=http
 traefik.http.routers.http-0-vwk8s4gc0cw8kkw4ow8sgcc0.middlewares=redirect-to-https
 traefik.http.routers.http-0-vwk8s4gc0cw8kkw4ow8sgcc0.rule=Host(`app.example.com`) && PathPrefix(`/`)
 traefik.http.routers.http-0-vwk8s4gc0cw8kkw4ow8sgcc0.service=http-0-vwk8s4gc0cw8kkw4ow8sgcc0
 traefik.http.routers.http-1-vwk8s4gc0cw8kkw4ow8sgcc0.entryPoints=http
-traefik.http.routers.http-1-vwk8s4gc0cw8kkw4ow8sgcc0.middlewares=gzip-sse
+traefik.http.routers.http-1-vwk8s4gc0cw8kkw4ow8sgcc0.middlewares=gzip-no-media
 traefik.http.routers.http-1-vwk8s4gc0cw8kkw4ow8sgcc0.rule=Host(`api.example.com`) && PathPrefix(`/`)
 traefik.http.routers.http-1-vwk8s4gc0cw8kkw4ow8sgcc0.service=http-1-vwk8s4gc0cw8kkw4ow8sgcc0
 traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.entryPoints=https
-traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.middlewares=gzip-sse
+traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.middlewares=gzip-no-media
 traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.rule=Host(`app.example.com`) && PathPrefix(`/`)
 traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.service=https-0-vwk8s4gc0cw8kkw4ow8sgcc0
 traefik.http.routers.https-0-vwk8s4gc0cw8kkw4ow8sgcc0.tls.certresolver=letsencrypt

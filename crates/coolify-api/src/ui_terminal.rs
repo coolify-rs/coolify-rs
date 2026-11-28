@@ -135,7 +135,11 @@ async fn containers(
         let text = jobs
             .instant_remote(
                 &row,
-                &["docker ps -a --format '{{json .}}'".to_owned()],
+                // v4.7.9 `loadAllContainers()`: bounded by `remoteCommandWithTimeout(..., 30)`.
+                &[coolify_remote::shell::with_timeout(
+                    "docker ps -a --format '{{json .}}'",
+                    30,
+                )],
                 true,
                 "terminal.containers",
             )

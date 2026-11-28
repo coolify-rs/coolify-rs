@@ -105,11 +105,33 @@ async fn process_pull_request(
         }
         _ => None,
     };
+    // `recordSkippedDeployment()` (v4.7.9): a skip leaves a deployment row with the reason.
+    let record_skipped = |reason: &'static str, details: Vec<String>| {
+        let (jobs, a, commit) = (jobs.clone(), a.clone(), pr.commit_sha.clone());
+        let pull_request_id = pr.pull_request_id;
+        async move {
+            if let Err(e) = jobs
+                .record_skipped_deployment(&a, pull_request_id, &commit, "github", reason, &details)
+                .await
+            {
+                tracing::error!(error = %e, "skipped preview deployment could not be recorded");
+            }
+        }
+    };
     if p::should_skip_deploy_any(&[pr.title.as_deref(), head_message.as_deref()]) {
+        record_skipped(
+            "Skipped the preview deployment: the pull request title or the head commit message contains a skip marker ([skip ci] or [skip cd]).",
+            Vec::new(),
+        )
+        .await;
         return;
     }
     if pr.is_fork && !a.setting_bool("is_pr_deployments_public_enabled") {
-        tracing::info!(application = %a.uuid, pull_request_id = pr.pull_request_id, action = %pr.action, "Skipped GitHub pull request preview deployment from a fork because public PR deployments are disabled.");
+        record_skipped(
+            "Skipped the preview deployment: the pull request comes from a fork and public PR deployments are disabled.",
+            Vec::new(),
+        )
+        .await;
         return;
     }
     // `null`: the full list is unknown. Manual webhooks have no App: an empty list.
@@ -139,17 +161,54 @@ async fn process_pull_request(
                 tracing::warn!(application = %a.uuid, pull_request_id = pr.pull_request_id, "Could not get the full list of changed files from GitHub. Deploying the pull request preview without the watch paths check.");
             }
             Some(files) if !p::matches_watch_paths(&a, Some(files)) => {
-                tracing::info!(application = %a.uuid, pull_request_id = pr.pull_request_id, "Skipped GitHub pull request preview deployment because no changed file matches the watch paths.");
+                let watch_paths = a
+                    .str("watch_paths")
+                    .unwrap_or_default()
+                    .split('\n')
+                    .map(|l| l.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B']))
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let shown = files
+                    .iter()
+                    .take(50)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if files.len() > 50 { ", ..." } else { "" };
+                record_skipped(
+                    "Skipped the preview deployment: no changed file matches the watch paths.",
+                    vec![
+                        format!("Watch paths: {watch_paths}"),
+                        format!("Changed files ({}): {shown}{more}", files.len()),
+                    ],
+                )
+                .await;
                 return;
             }
             Some(_) => {}
         }
     }
     if let Err(e) =
-        ensure_preview(&state, &a, pr.pull_request_id, Some(&pr.html_url), "github").await
+        // `recordSameRepository(! $this->isForkPullRequest)` (4.7.7).
+        ensure_preview(
+            &state,
+            &a,
+            pr.pull_request_id,
+            Some(&pr.html_url),
+            "github",
+            !pr.is_fork,
+        )
+        .await
     {
         tracing::error!(error = %e, "preview could not be created");
         return;
+    }
+    // `($found ?? $preview)->recordSameRepository(! $this->isForkPullRequest)` (v4.7.9).
+    if let Ok(Some(preview)) = jobs.find_preview(a.id, pr.pull_request_id).await
+        && let Err(e) = jobs.record_same_repository(&preview, !pr.is_fork).await
+    {
+        tracing::warn!(error = %e, "is_same_repository of the preview could not be saved");
     }
     if let Err(e) = queue_deployment(
         &state,
@@ -765,7 +824,10 @@ async fn handle_workflow_job(
             store::set_conclusion(&state.db, e.id, &details, conclusion.as_deref(), now).await?;
             let fresh = store::execution_by_id(&state.db, e.id).await?;
             let status = fresh.map(|f| f.status).unwrap_or_default();
-            if is_active(&status) || status == "failed" {
+            // 4.7.7: a run that Coolify cancelled after the runner container failed stays failed.
+            if is_active(&status)
+                || (status == "failed" && conclusion.as_deref() != Some("cancelled"))
+            {
                 store::finish_execution(&state.db, e.id, "completed", "", now).await?;
                 store::clear_error(&state.db, e.id).await?;
                 if let Some(j) = jobs {

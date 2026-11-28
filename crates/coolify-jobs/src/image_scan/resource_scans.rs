@@ -37,21 +37,28 @@ fn err(e: coolify_db::DbError) -> String {
 
 /// `ResourceScans::scanTargets($resource)`: the images Coolify scans for a resource without a
 /// deployment: each application and database of a service, or the resource itself (a standalone
-/// database), with its image. Owners excluded from the status and owners without an image are
-/// not scanned.
+/// database), with its image as [`configured_image`] resolves it (v4.7.9). Owners excluded from
+/// the status and owners without an image are not scanned.
 pub async fn scan_targets(
-    db: &Db,
+    jobs: &Jobs,
     resource: &ScanOwner,
 ) -> Result<Vec<(ScanOwner, String)>, String> {
+    let owners = image_scans::owners(&jobs.0.db, resource)
+        .await
+        .map_err(err)?;
+    let mut targets = Vec::new();
+    for owner in owners.into_iter().filter(is_scan_target) {
+        let image = configured_image(jobs, &owner).await?;
+        targets.push((owner, image));
+    }
+    Ok(targets)
+}
+
+/// The owners of [`scan_targets`], without resolving their images
+/// (`array_map(fn ($target) => $target[0], ResourceScans::scanTargets($resource))`).
+pub async fn scan_target_owners(db: &Db, resource: &ScanOwner) -> Result<Vec<ScanOwner>, String> {
     let owners = image_scans::owners(db, resource).await.map_err(err)?;
-    Ok(owners
-        .into_iter()
-        .filter(is_scan_target)
-        .map(|owner| {
-            let image = owner.image();
-            (owner, image)
-        })
-        .collect())
+    Ok(owners.into_iter().filter(is_scan_target).collect())
 }
 
 /// `ResourceScans::isScanTarget($owner)`: whether Coolify scans the image of an application or
@@ -132,13 +139,13 @@ fn is_compose(owner: &ScanOwner) -> bool {
 
 /// `ResourceScans::uncheckedComposeImages()`: the number of [`unchecked_compose_refs`].
 pub async fn unchecked_compose_images(
-    db: &Db,
+    jobs: &Jobs,
     owner: &ScanOwner,
     current_scans: &[ImageScanRow],
     deployment_rows: Option<&[ImageScanRow]>,
 ) -> Result<usize, String> {
     Ok(
-        unchecked_compose_refs(db, owner, current_scans, deployment_rows)
+        unchecked_compose_refs(jobs, owner, current_scans, deployment_rows)
             .await?
             .len(),
     )
@@ -147,11 +154,10 @@ pub async fn unchecked_compose_images(
 /// `ResourceScans::uncheckedComposeRefs()`: the images of a Compose application without a
 /// completed result in its current deployment: rows of that deployment that failed or did not
 /// finish (their image ref), and images of the stored Compose file without a row of it (the
-/// image as the file writes it). Images set with a variable are left out. Empty for other
-/// resources. `deployment_rows` are the rows of [`compose_deployment_rows`] for lists, else one
-/// query here.
+/// image as the file starts it, see [`resolve_compose_images`]). Empty for other resources.
+/// `deployment_rows` are the rows of [`compose_deployment_rows`] for lists, else one query here.
 pub async fn unchecked_compose_refs(
-    db: &Db,
+    jobs: &Jobs,
     owner: &ScanOwner,
     current_scans: &[ImageScanRow],
     deployment_rows: Option<&[ImageScanRow]>,
@@ -165,7 +171,7 @@ pub async fn unchecked_compose_refs(
         (None, _) => current_scans,
         (Some(_), Some(rows)) => rows,
         (Some(id), None) => {
-            fetched = image_scans::deployment_scan_rows(db, &[id])
+            fetched = image_scans::deployment_scan_rows(&jobs.0.db, &[id])
                 .await
                 .map_err(err)?
                 .into_iter()
@@ -174,21 +180,28 @@ pub async fn unchecked_compose_refs(
             &fetched
         }
     };
-    Ok(unchecked_refs_of(owner, deployment_id.is_some(), rows))
+    let images = compose_images(jobs, owner).await?;
+    Ok(unchecked_refs_of(
+        owner,
+        deployment_id.is_some(),
+        rows,
+        &images,
+    ))
 }
 
 /// The pure part of [`unchecked_compose_refs`]: `rows` are the scan rows of the current
-/// deployment, or the current scans when they have no deployment.
+/// deployment, or the current scans when they have no deployment; `images` are the
+/// [`compose_images`] of the owner.
 pub fn unchecked_refs_of(
     owner: &ScanOwner,
     has_deployment: bool,
     rows: &[ImageScanRow],
+    images: &[(String, String)],
 ) -> Vec<UncheckedRef> {
     if !is_compose(owner) {
         return Vec::new();
     }
-    let images = compose_images(owner);
-    let service_of = compose_service_names(owner);
+    let service_of = service_names_of(images);
     let mut unchecked = Vec::new();
     // Current scans are completed; only the rows of a deployment can be unfinished.
     if has_deployment {
@@ -278,11 +291,15 @@ fn php_get<'a>(value: &'a PhpValue, key: &str) -> Option<&'a PhpValue> {
 /// The stored Compose file of an application (`docker_compose ?: docker_compose_raw`), parsed.
 /// `None` when it is not valid YAML.
 pub(crate) fn parsed_compose(application: &ScanOwner) -> Option<PhpValue> {
-    let yaml = match application.str("docker_compose") {
+    coolify_compat::yaml_parse::parse(stored_compose(application), 1024).ok()
+}
+
+/// `$application->docker_compose ?: $application->docker_compose_raw`.
+pub(crate) fn stored_compose(application: &ScanOwner) -> &str {
+    match application.str("docker_compose") {
         Some(compose) if !compose.is_empty() && compose != "0" => compose,
         _ => application.str("docker_compose_raw").unwrap_or_default(),
-    };
-    coolify_compat::yaml_parse::parse(yaml, 1024).ok()
+    }
 }
 
 /// The services of a parsed Compose file, by name.
@@ -301,23 +318,116 @@ pub(crate) fn service_value<'a>(service: &'a PhpValue, key: &str) -> Option<&'a 
     php_get(service, key).filter(|v| !matches!(v, PhpValue::Null))
 }
 
-/// `ResourceScans::composeImages($application)`: the images of the services of the stored
-/// Compose file of an application, by service name, in the order of the file. Images set with a
-/// variable are left out.
-pub fn compose_images(application: &ScanOwner) -> Vec<(String, String)> {
+/// The images of the services of the stored Compose file of an application as the file writes
+/// them, by service name, in the order of the file: `composeImages()` before
+/// `resolveComposeImages()`. Services without an image are left out.
+pub fn stored_compose_images(application: &ScanOwner) -> Vec<(String, String)> {
     if !is_compose(application) {
         return Vec::new();
     }
     let Some(compose) = parsed_compose(application) else {
         return Vec::new();
     };
-    compose_services(&compose)
+    service_images(&compose)
+}
+
+/// The image of each service of a parsed Compose file that names one, by service name, as the
+/// file writes it (`is_string($image) && trim($image) !== ''`).
+pub fn service_images(compose: &PhpValue) -> Vec<(String, String)> {
+    compose_services(compose)
         .into_iter()
         .filter_map(|(name, service)| match service_value(service, "image") {
-            Some(PhpValue::Str(image)) if !image.trim().is_empty() && !image.contains('$') => {
-                Some((name, image.trim().to_owned()))
-            }
+            Some(PhpValue::Str(image)) if !image.trim().is_empty() => Some((name, image.clone())),
             _ => None,
+        })
+        .collect()
+}
+
+/// `ResourceScans::composeImages($application)`: the images that the services of the stored
+/// Compose file of an application start, by service name, in the order of the file (see
+/// [`resolve_compose_images`]).
+pub async fn compose_images(
+    jobs: &Jobs,
+    application: &ScanOwner,
+) -> Result<Vec<(String, String)>, String> {
+    let images = stored_compose_images(application);
+    resolve_compose_images(jobs, application, images, false).await
+}
+
+/// v4.7.9 `ResourceScans::resolveComposeImages($application, $images, $preview)`: the images
+/// that Compose services of an application start, keyed like `images`. A variable that sets the
+/// image (`${APP_IMAGE:-app:1.0}`, `app:${APP_VERSION}`) gets the value of the environment
+/// variable of the application, else its default, as the deploy resolves it. A preview takes its
+/// preview variable, else the variable of the application. Images with a variable in another
+/// form, or without a value and default, are left out.
+pub async fn resolve_compose_images(
+    jobs: &Jobs,
+    application: &ScanOwner,
+    images: Vec<(String, String)>,
+    preview: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let variables: Vec<Option<ComposeImageVariable>> = images
+        .iter()
+        .map(|(_, image)| ComposeImageVariable::parse(image))
+        .collect();
+    let mut values: HashMap<String, Option<String>> = HashMap::new();
+    let flags: &[bool] = if preview { &[false, true] } else { &[false] };
+    for variable in variables.iter().flatten() {
+        if values.contains_key(&variable.key) {
+            continue;
+        }
+        // The preview value comes last, so it replaces the value of the application.
+        let mut found = None;
+        for is_preview in flags {
+            if let Some(row) = environment_variables::first_by_key(
+                &jobs.0.db,
+                application.morph,
+                application.id,
+                &variable.key,
+                *is_preview,
+            )
+            .await
+            .map_err(err)?
+            {
+                found = Some(decrypted_value(jobs, &row));
+            }
+        }
+        if let Some(value) = found {
+            values.insert(variable.key.clone(), value);
+        }
+    }
+    Ok(resolved_images(images, &variables, &values))
+}
+
+/// The decrypted `value` of an environment variable row; `None` when it is null or does not
+/// decrypt.
+fn decrypted_value(jobs: &Jobs, row: &coolify_db::records::Record) -> Option<String> {
+    row.get("value").and_then(Value::as_str).and_then(|cipher| {
+        jobs.encrypter()
+            .and_then(|enc| enc.decrypt_maybe_serialized(cipher).ok())
+    })
+}
+
+/// The pure part of [`resolve_compose_images`]: `variables` are `ComposeImageVariable::parse()`
+/// of each image, `values` the values of the environment variables by key.
+fn resolved_images(
+    images: Vec<(String, String)>,
+    variables: &[Option<ComposeImageVariable>],
+    values: &HashMap<String, Option<String>>,
+) -> Vec<(String, String)> {
+    images
+        .into_iter()
+        .zip(variables)
+        .filter_map(|((name, image), variable)| {
+            let reference = match variable {
+                Some(variable) => variable
+                    .resolve(values.get(&variable.key).and_then(Option::as_deref))
+                    .unwrap_or_default(),
+                None => image,
+            };
+            let reference = coolify_remote::text::php_trim(&reference);
+            (!reference.is_empty() && !ComposeImageVariable::has_variable(reference))
+                .then(|| (name, reference.to_owned()))
         })
         .collect()
 }
@@ -325,12 +435,23 @@ pub fn compose_images(application: &ScanOwner) -> Vec<(String, String)> {
 /// `ResourceScans::composeServiceNames($owner)`: the Compose service of each image name (without
 /// tag) of the stored Compose file, the first service when several use the image, as
 /// `(image name, service)` in the order of the file. Empty for other resources.
-pub fn compose_service_names(owner: &ScanOwner) -> Vec<(String, String)> {
+pub async fn compose_service_names(
+    jobs: &Jobs,
+    owner: &ScanOwner,
+) -> Result<Vec<(String, String)>, String> {
+    if !is_compose(owner) {
+        return Ok(Vec::new());
+    }
+    Ok(service_names_of(&compose_images(jobs, owner).await?))
+}
+
+/// The pure part of [`compose_service_names`], from the [`compose_images`] of the owner.
+fn service_names_of(images: &[(String, String)]) -> Vec<(String, String)> {
     let mut service_of: Vec<(String, String)> = Vec::new();
-    for (service, image) in compose_images(owner) {
-        let name = scan_image::image_name(&image);
+    for (service, image) in images {
+        let name = scan_image::image_name(image);
         if !service_of.iter().any(|(n, _)| *n == name) {
-            service_of.push((name, service));
+            service_of.push((name, service.clone()));
         }
     }
     service_of
@@ -735,34 +856,86 @@ pub(crate) mod tests {
         )
     }
 
+    /// [`compose_images`] without a database: the variables resolve to `values`.
+    fn resolved_compose_images(
+        app: &ScanOwner,
+        values: &[(&str, Option<&str>)],
+    ) -> Vec<(String, String)> {
+        let images = stored_compose_images(app);
+        let variables: Vec<Option<ComposeImageVariable>> = images
+            .iter()
+            .map(|(_, image)| ComposeImageVariable::parse(image))
+            .collect();
+        let values = values
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.map(str::to_owned)))
+            .collect();
+        resolved_images(images, &variables, &values)
+    }
+
     #[test]
-    fn compose_images_leave_out_variables_and_services_without_an_image() {
+    fn compose_images_resolve_variables_and_leave_out_services_without_an_image() {
+        let images = resolved_compose_images(&compose_app(), &[]);
         assert_eq!(
-            compose_images(&compose_app()),
+            images,
             vec![
                 ("web".to_owned(), "nginx:1.27".to_owned()),
                 ("worker".to_owned(), "ghcr.io/acme/worker:2".to_owned()),
                 ("cache".to_owned(), "nginx:1.28".to_owned()),
+                // v4.7.9: the default of a variable without a value.
+                ("db".to_owned(), "postgres:16".to_owned()),
             ]
         );
         // The first service that uses an image names it.
         assert_eq!(
-            compose_service_names(&compose_app()),
+            service_names_of(&images),
             vec![
                 ("nginx".to_owned(), "web".to_owned()),
                 ("ghcr.io/acme/worker".to_owned(), "worker".to_owned()),
+                ("postgres".to_owned(), "db".to_owned()),
             ]
         );
         let other = owner(
             APPLICATION_MORPH,
             json!({"build_pack": "nixpacks", "docker_compose_raw": COMPOSE}),
         );
-        assert!(compose_images(&other).is_empty());
+        assert!(stored_compose_images(&other).is_empty());
         let broken = owner(
             APPLICATION_MORPH,
             json!({"build_pack": "dockercompose", "docker_compose_raw": "services: [unclosed"}),
         );
-        assert!(compose_images(&broken).is_empty());
+        assert!(stored_compose_images(&broken).is_empty());
+    }
+
+    #[test]
+    fn compose_images_take_the_value_of_the_variable_of_the_application() {
+        let app = owner(
+            APPLICATION_MORPH,
+            json!({"build_pack": "dockercompose", "docker_compose_raw": "services:\n  app:\n    image: '${APP_IMAGE:-ghcr.io/example/app:1.0}'\n  db:\n    image: '${DB_IMAGE:-mariadb:13}'\n  cache:\n    image: 'redis:${CACHE_VERSION}'\n  other:\n    image: '${REGISTRY}/app:${TAG}'\n"}),
+        );
+        assert_eq!(
+            resolved_compose_images(
+                &app,
+                &[
+                    ("APP_IMAGE", Some("ghcr.io/example/app:2.0")),
+                    ("CACHE_VERSION", Some("7"))
+                ]
+            ),
+            vec![
+                ("app".to_owned(), "ghcr.io/example/app:2.0".to_owned()),
+                ("db".to_owned(), "mariadb:13".to_owned()),
+                ("cache".to_owned(), "redis:7".to_owned()),
+            ]
+        );
+        // Without a value and a default, or with a variable in another form, the image is left
+        // out.
+        assert_eq!(
+            resolved_compose_images(&app, &[("APP_IMAGE", None)]),
+            vec![
+                ("app".to_owned(), "ghcr.io/example/app:1.0".to_owned()),
+                ("db".to_owned(), "mariadb:13".to_owned()),
+            ]
+        );
     }
 
     #[test]
@@ -772,7 +945,7 @@ pub(crate) mod tests {
             json!({"build_pack": "dockercompose", "docker_compose": "services:\n  web:\n    image: caddy:2\n", "docker_compose_raw": COMPOSE}),
         );
         assert_eq!(
-            compose_images(&app),
+            resolved_compose_images(&app, &[]),
             vec![("web".to_owned(), "caddy:2".to_owned())]
         );
     }
@@ -780,10 +953,14 @@ pub(crate) mod tests {
     #[test]
     fn unchecked_compose_refs_list_unfinished_rows_and_images_without_a_row() {
         let app = compose_app();
+        let images = resolved_compose_images(&app, &[]);
         // Without a deployment only the images of the file without a scan are unchecked.
-        let current = [scan("nginx:1.27", STATUS_COMPLETED, None)];
+        let current = [
+            scan("nginx:1.27", STATUS_COMPLETED, None),
+            scan("postgres:16", STATUS_COMPLETED, None),
+        ];
         assert_eq!(
-            unchecked_refs_of(&app, false, &current),
+            unchecked_refs_of(&app, false, &current, &images),
             vec![UncheckedRef {
                 name: Some("worker".to_owned()),
                 image_ref: "ghcr.io/acme/worker:2".to_owned()
@@ -794,9 +971,10 @@ pub(crate) mod tests {
             scan("nginx:1.27", STATUS_COMPLETED, Some(9)),
             scan("ghcr.io/acme/worker:2", STATUS_FAILED, Some(9)),
             scan("appuuid_job:abc", STATUS_FAILED, Some(9)),
+            scan("postgres:16", STATUS_COMPLETED, Some(9)),
         ];
         assert_eq!(
-            unchecked_refs_of(&app, true, &rows),
+            unchecked_refs_of(&app, true, &rows, &images),
             vec![
                 UncheckedRef {
                     name: Some("worker".to_owned()),
@@ -812,7 +990,8 @@ pub(crate) mod tests {
             unchecked_refs_of(
                 &owner(APPLICATION_MORPH, json!({"build_pack": "nixpacks"})),
                 true,
-                &rows
+                &rows,
+                &images
             )
             .is_empty()
         );

@@ -704,6 +704,7 @@ impl<'a> Exporter<'a> {
             "private_key_uuid": private_key_uuid,
             "had_git_source": !super::blank(app.get("source_id")),
             "had_private_key": !super::blank(app.get("private_key_id")),
+            "checks_health_check_response_text": true,
         }))
     }
 
@@ -753,6 +754,7 @@ impl<'a> Exporter<'a> {
                 "domain_port_overrides": p["domain_port_overrides"],
                 "max_restart_count": p["max_restart_count"],
                 "keeps_production_values": p["keeps_production_values"],
+                "is_same_repository": p["is_same_repository"],
                 "persistent_storages": persistent,
             }));
         }
@@ -1723,6 +1725,7 @@ impl<'a> Exporter<'a> {
                     "custom_port",
                     "app_id",
                     "installation_id",
+                    "installation_account",
                     "client_id",
                 ],
             );

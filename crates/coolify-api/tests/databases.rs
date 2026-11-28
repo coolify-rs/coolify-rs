@@ -253,7 +253,7 @@ async fn create_show_list_and_lifecycle() {
         .find(|s| s.contains("docker compose -f"))
         .expect("start script");
     assert!(start.contains(&format!("mkdir -p /data/coolify/databases/{uuid}")));
-    assert!(start.contains("docker stop --timeout=10"));
+    assert!(start.contains("docker stop --timeout=30"));
     assert!(start.contains(&format!(
         "docker compose -f /data/coolify/databases/{uuid}/docker-compose.yml up -d"
     )));

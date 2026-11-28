@@ -18,6 +18,72 @@ pub async fn github_app(db: &Db, id: i64) -> DbResult<Option<Record>> {
         .transpose()
 }
 
+/// `GithubApp::where('team_id', ...)->where('api_url', ...)->where('app_id', ...)
+/// ->where('installation_id', ...)->first()` of `sourceForGithubInstallation()` (4.7.7): the
+/// source of this installation, if one exists already.
+pub async fn github_installation_source(
+    db: &Db,
+    team_id: i64,
+    api_url: &str,
+    app_id: i64,
+    installation_id: i64,
+) -> DbResult<Option<Record>> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT row_to_json(g)::text FROM github_apps g \
+         WHERE team_id = $1 AND api_url = $2 AND app_id = $3::integer AND installation_id = $4::integer \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(team_id)
+    .bind(api_url)
+    .bind(app_id)
+    .bind(installation_id)
+    .fetch_optional(db.pool())
+    .await?;
+    row.map(|t| parse_row(&t).map_err(|e| DbError::Schema(format!("decoding github app: {e}"))))
+        .transpose()
+}
+
+/// `$github_app->replicate(['uuid', 'installation_id', 'installation_account', 'deployments',
+/// 'runner_group_id'])` and its `save()` with the new installation (4.7.7): a new source for an
+/// installation on another account. Runner groups and approved permissions belong to one
+/// installation. The id of the new row.
+#[allow(clippy::too_many_arguments)]
+pub async fn replicate_github_app(
+    db: &Db,
+    source_id: i64,
+    uuid: &str,
+    is_system_wide: bool,
+    installation_id: i64,
+    installation_account: Option<&str>,
+    deployments: Option<&str>,
+    now: NaiveDateTime,
+) -> DbResult<i64> {
+    use crate::servers::ColumnValue;
+    db.ensure_writable()?;
+    // A column left out of the copy keeps its default (NULL), so an empty value is dropped
+    // rather than set: `replicate` binds only the values it writes.
+    let mut drop = vec!["runner_group_id"];
+    let mut set = vec![
+        ("uuid", ColumnValue::Text(Some(uuid.to_owned()))),
+        ("is_system_wide", ColumnValue::Bool(is_system_wide)),
+        ("installation_id", ColumnValue::Int(installation_id)),
+    ];
+    for (column, value) in [
+        ("installation_account", installation_account),
+        ("deployments", deployments),
+    ] {
+        match value {
+            Some(v) => set.push((column, ColumnValue::Text(Some(v.to_owned())))),
+            None => drop.push(column),
+        }
+    }
+    let mut tx = db.pool().begin().await?;
+    let id = crate::application_ops::replicate(&mut tx, "github_apps", source_id, &drop, &set, now)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// A row of `github_apps`, `gitlab_apps` or `gitea_apps` (raw attributes).
 pub async fn source_row(db: &Db, table: &str, id: i64) -> DbResult<Option<Record>> {
     debug_assert!(matches!(
@@ -93,7 +159,8 @@ pub async fn latest_commit_message(
     commit: &str,
 ) -> DbResult<Option<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT commit_message FROM application_deployment_queues WHERE application_id = $1 AND commit = $2 AND commit_message IS NOT NULL AND commit_message != '' ORDER BY id DESC LIMIT 1",
+        // v4.7.9 (809fd6bb3): a skipped deployment has its reason as the message.
+        "SELECT commit_message FROM application_deployment_queues WHERE application_id = $1 AND commit = $2 AND status != 'skipped' AND commit_message IS NOT NULL AND commit_message != '' ORDER BY id DESC LIMIT 1",
     )
     .bind(application_id.to_string())
     .bind(commit)
@@ -111,7 +178,7 @@ pub async fn set_commit_message_for_commit(
 ) -> DbResult<()> {
     db.ensure_writable()?;
     sqlx::query(
-        "UPDATE application_deployment_queues SET commit_message = $1, updated_at = $2 WHERE commit = $3 AND application_id = $4",
+        "UPDATE application_deployment_queues SET commit_message = $1, updated_at = $2 WHERE commit = $3 AND application_id = $4 AND status != 'skipped'",
     )
     .bind(message)
     .bind(now)
@@ -156,7 +223,8 @@ pub async fn fail_in_progress_for_worker(
         return Ok(Vec::new());
     }
     let ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE application_deployment_queues SET status = 'failed', updated_at = $1 WHERE status = 'in_progress' AND horizon_job_worker = $2 RETURNING id",
+        // v4.7.9 `Init`: `'finished_at' => Carbon::now()` with the status.
+        "UPDATE application_deployment_queues SET status = 'failed', finished_at = $1, updated_at = $1 WHERE status = 'in_progress' AND horizon_job_worker = $2 RETURNING id",
     )
     .bind(now)
     .bind(worker)

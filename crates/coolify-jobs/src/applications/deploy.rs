@@ -161,6 +161,9 @@ struct BuildState {
     /// environment for build secrets.
     helper_build_secret_keys: Vec<String>,
     restart_only: bool,
+    /// `$this->application_deployment_queue->restart_only`: the restart button, also for the
+    /// build packs that run a regular deployment for it.
+    queued_restart_only: bool,
     rollback: bool,
     force_rebuild: bool,
     disable_build_cache: bool,
@@ -214,6 +217,9 @@ struct BuildState {
     compose_build_command: Option<String>,
     /// `$this->skip_build`: the image of an earlier build is used.
     skip_build: bool,
+    /// `$this->application->usesPullRequestComposeFile` (v4.7.9): the Compose file of the pull
+    /// request that this preview deploys (`loadPullRequestComposeFile()`), never saved.
+    pull_request_compose: Option<String>,
 }
 
 impl BuildState {
@@ -531,9 +537,19 @@ impl Run {
                     )
                     .await;
                 let (chunks, stdout) = writer.await.unwrap_or_default();
+                // v4.7.9 `sshAttemptLimit()`: a refused SSH handshake is retried longer.
+                let attempt_limit = result.as_ref().err().map_or(
+                    coolify_remote::retry::DEFAULT_MAX_ATTEMPTS,
+                    |e| {
+                        coolify_remote::retry::ssh_attempt_limit(
+                            &e.message,
+                            coolify_remote::retry::DEFAULT_MAX_ATTEMPTS,
+                        )
+                    },
+                );
                 if let Err(e) = &result
                     && !cmd.ignore_errors
-                    && attempt + 1 < coolify_remote::retry::DEFAULT_MAX_ATTEMPTS
+                    && attempt + 1 < attempt_limit
                     && coolify_remote::retry::is_retryable_failure(e.code, &e.message)
                 {
                     // `addRetryLogEntry` and the cancellation check while waiting.
@@ -542,8 +558,7 @@ impl Run {
                     attempt += 1;
                     self.log(
                     &format!(
-                        "SSH connection failed. Retrying... (Attempt {attempt}/{}, waiting {}s)\nError: {message}",
-                        coolify_remote::retry::DEFAULT_MAX_ATTEMPTS,
+                        "SSH connection failed. Retrying... (Attempt {attempt}/{attempt_limit}, waiting {}s)\nError: {message}",
                         delay.as_secs()
                     ),
                     "stdout",
@@ -615,8 +630,9 @@ impl Run {
         };
         (
             format!(
-                "Command execution failed (exit code {code}): {shown}\nError: {}{}",
+                "Command execution failed (exit code {code}): {shown}\nError: {}{}{}",
                 self.redact(&error),
+                registry_login_hint(&error, &self.server.user, &self.server_name),
                 ssh_connection_lost_hint(code)
             ),
             code,
@@ -758,9 +774,31 @@ const HOST_CA_BUNDLE_PATHS: [&str; 6] = [
 ];
 
 /// `ApplicationDeploymentJob::HELPER_HOST_CA_BUNDLE_PATH`: Go programs in the helper (the Docker
-/// CLI, which fetches registry tokens for BuildKit) read every file in /etc/ssl/certs, so this
-/// file adds the server CAs to the helper CAs. OpenSSL (git, curl) ignores it.
+/// CLI, which fetches registry tokens for BuildKit, and Git LFS) read every file in
+/// /etc/ssl/certs, so this file adds the server CAs to the helper CAs. OpenSSL (git, curl) reads
+/// only `HELPER_CA_BUNDLE_PATH`, so the helper start appends this file to it.
 const HELPER_HOST_CA_BUNDLE_PATH: &str = "/etc/ssl/certs/coolify-host-ca-certificates.crt";
+
+/// `PREVIEW_REPOSITORY_FILE_COPY_SCRIPT` (v4.7.9): copies one file or folder of the checkout of
+/// a preview (`$2`, inside `$1`) to its mount path (`$3`). An empty folder that Docker created at
+/// the path of a file is replaced; a path of another type is left alone.
+const PREVIEW_REPOSITORY_FILE_COPY_SCRIPT: &str = concat!(
+    "base=$1; src=$2; dest=$3; ",
+    "[ -e \"$src\" ] && [ ! -L \"$src\" ] || exit 0; ",
+    "real=$(readlink -f \"$src\") && root=$(readlink -f \"$base\") || exit 0; ",
+    "case \"$real\" in \"$root\"/*) ;; *) exit 0 ;; esac; ",
+    "if [ -L \"$dest\" ]; then rm -f \"$dest\"; fi; ",
+    "if [ -d \"$src\" ]; then ",
+    "if [ -e \"$dest\" ] && [ ! -d \"$dest\" ]; then exit 0; fi; ",
+    "mkdir -p \"$dest\" && cp -a \"$src/.\" \"$dest/\"; ",
+    "else ",
+    "if [ -d \"$dest\" ]; then rmdir \"$dest\" 2>/dev/null || exit 0; fi; ",
+    "mkdir -p \"${dest%/*}\" && cp -f \"$src\" \"$dest\"; ",
+    "fi"
+);
+
+/// `HELPER_CA_BUNDLE_PATH` (v4.7.9): the bundle that OpenSSL (git, curl) in the helper reads.
+const HELPER_CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// The flag of `hostCaBundleMount()` for the bundle path the server answered, or nothing when
 /// the answer is not one of `HOST_CA_BUNDLE_PATHS`.
@@ -842,6 +880,8 @@ fn redact_base64_payloads(text: &str) -> String {
 impl Jobs {
     /// Runs the queued deployment `queue_id` (the `ApplicationDeploymentJob` queue worker).
     pub async fn run_application_deployment(&self, queue_id: i64) {
+        // v4.7.9 `fail_deployments_of_stopped_workers()` leaves the deployments of this process.
+        let _running = super::stopped_workers::RunningDeployment::start(queue_id);
         let Ok(Some(q)) = apps::deployment_by_id(&self.0.db, queue_id).await else {
             return;
         };
@@ -909,8 +949,12 @@ impl Jobs {
         let disable_build_cache = app.setting_bool("disable_build_cache");
         let b = BuildState {
             restart_only,
+            queued_restart_only: q.bool("restart_only"),
             rollback: q.bool("rollback"),
-            force_rebuild: q.bool("force_rebuild") || disable_build_cache,
+            // v4.7.9: a restart reuses the existing image. When a restart must build, the build
+            // turns the cache off again.
+            force_rebuild: q.bool("force_rebuild")
+                || (disable_build_cache && !q.bool("restart_only")),
             disable_build_cache,
             dockerfile_location: "/Dockerfile".into(),
             compose_location: "/docker-compose.yaml".into(),
@@ -930,7 +974,13 @@ impl Jobs {
             },
             commit: q.str("commit").unwrap_or("HEAD").to_owned(),
             workdir: format!("/artifacts/{}{base}", q.uuid),
-            cfg: format!("/data/coolify/applications/{}", app.uuid),
+            // `Application::deploymentWorkdir($pull_request_id)` (v4.7.9): a preview keeps its
+            // checkout, Compose file and .env in its own folder, so it never replaces the files of
+            // the application.
+            cfg: crate::compose_parser::volumes::add_preview_deployment_suffix(
+                &format!("/data/coolify/applications/{}", app.uuid),
+                pull_request_id,
+            ),
             stop_timeout: u32::try_from(grace).unwrap_or(30),
             network: destination_network,
             destination_id: q.int("destination_id").unwrap_or_default(),
@@ -985,6 +1035,19 @@ impl Jobs {
         if q.status == "cancelled-by-user" {
             run.info("Deployment was cancelled before starting.").await;
             run.handle_cancelled_deployment().await;
+            return;
+        }
+        // `ensureWebhookPreviewDeploymentsAreEnabled()` (v4.7.9, 7b666d986): public PR deployments
+        // apply only while previews are on, so a webhook preview that starts after they were
+        // turned off would give a fork pull request the production values.
+        if pull_request_id != 0
+            && q.bool("is_webhook")
+            && !run.app.setting_bool("is_preview_deployments_enabled")
+        {
+            run.failed(&Fail::new(
+                "Preview deployments were disabled after the webhook queued this deployment, so it did not start.",
+            ))
+            .await;
             return;
         }
         if let Err(e) = run.warn_about_preview_variables_not_passed().await {
@@ -1643,15 +1706,27 @@ impl Run {
             .unwrap_or_default();
         self.instant(&[&format!("mkdir -p {home}/.docker/buildx")], true)
             .await?;
-        let config = self
-            .instant(
-                &[&format!(
-                    "test -f {home}/.docker/config.json && echo 'OK' || echo 'NOK'"
-                )],
-                true,
-            )
-            .await?
-            .unwrap_or_default();
+        // `dockerConfigPath()` (v4.7.9): the Docker config with the registry logins that the helper
+        // mounts. It is the config of the SSH user. On a non-root server without that config, it
+        // is the config of root, where `sudo docker login` saves the login. Host pulls use the
+        // same order (`serverDockerConfigPrefix`), so both pull with the same credentials.
+        let mut candidates = vec![format!("{home}/.docker/config.json")];
+        if self.server.is_non_root() {
+            candidates.push("/root/.docker/config.json".to_owned());
+        }
+        let mut config: Option<String> = None;
+        for path in candidates {
+            let found = self
+                .instant(
+                    &[&format!("test -f {path} && echo 'OK' || echo 'NOK'")],
+                    true,
+                )
+                .await?;
+            if found.as_deref() == Some("OK") {
+                config = Some(path);
+                break;
+            }
+        }
         // Build secrets put user variables such as HOME or DOCKER_CONFIG into the helper environment.
         // DOCKER_CONFIG comes after them, so the Docker CLI keeps its plugins. Without build secrets the
         // helper environment stays empty, so Docker Compose interpolates the user DOCKER_CONFIG from the env file.
@@ -1672,18 +1747,18 @@ impl Run {
             docker_run::seccomp_profile_mount_flags(self.app.str("custom_docker_run_options"))
         };
         let run_command = if self.use_build_server {
-            if config == "NOK" {
+            let Some(config) = &config else {
                 return Err(Fail::new(format!(
-                    "Docker config file (~/.docker/config.json) of the SSH user ({}) not found on the build server ({}). Log in to your registry under Server \u{2192} Docker Registries on the build server. On a non-root server, a login made with \"sudo docker login\" is saved for root and is not used for builds.",
+                    "Docker config file (~/.docker/config.json) of the SSH user ({}) not found on the build server ({}). Log in to your registry under Server \u{2192} Docker Registries on the build server.",
                     self.server.user, self.server_name
                 )));
-            }
+            };
             format!(
-                "docker run -d --name {dep} {env_flags} --rm -v {home}/.docker/config.json:/root/.docker/config.json:ro {buildx}{ca} -v /var/run/docker.sock:/var/run/docker.sock {helper}"
+                "docker run -d --name {dep} {env_flags} --rm -v {config}:/root/.docker/config.json:ro {buildx}{ca} -v /var/run/docker.sock:/var/run/docker.sock {helper}"
             )
-        } else if config == "OK" {
+        } else if let Some(config) = &config {
             format!(
-                "docker run -d --network {net} --name {dep} {env_flags} --rm -v {home}/.docker/config.json:/root/.docker/config.json:ro {buildx}{ca} -v /var/run/docker.sock:/var/run/docker.sock {seccomp} {helper}"
+                "docker run -d --network {net} --name {dep} {env_flags} --rm -v {config}:/root/.docker/config.json:ro {buildx}{ca} -v /var/run/docker.sock:/var/run/docker.sock {seccomp} {helper}"
             )
         } else {
             format!(
@@ -1714,8 +1789,21 @@ impl Run {
         if !secret_env_flags.trim().is_empty() {
             run = run.skip_command_log();
         }
-        self.exec(vec![run, Cmd::new(mkdir), Cmd::new(git_ssh_setup).hidden()])
-            .await?;
+        let mut helper_commands = vec![run];
+        if !ca.is_empty() {
+            // v4.7.9: git and curl use OpenSSL, which reads only the helper bundle
+            // (`HELPER_CA_BUNDLE_PATH`), so the server CAs are appended to it.
+            helper_commands.push(
+                Cmd::new(in_docker(
+                    &dep,
+                    &format!("cat {HELPER_HOST_CA_BUNDLE_PATH} >> {HELPER_CA_BUNDLE_PATH}"),
+                ))
+                .hidden(),
+            );
+        }
+        helper_commands.push(Cmd::new(mkdir));
+        helper_commands.push(Cmd::new(git_ssh_setup).hidden());
+        self.exec(helper_commands).await?;
         self.run_pre_deployment_command().await
     }
 
@@ -1803,6 +1891,10 @@ impl Run {
         };
         if self.b.is_preview() {
             labels = self.generated_labels(&server_row)?;
+            // v4.7.9: with the custom labels that are not proxy labels (`previewCustomLabels()`).
+            labels.extend(compose::preview_custom_labels(
+                self.app.str("custom_labels"),
+            ));
         }
         // useDestinationNetworkInCaddyLabels()
         let primary = format!("caddy_ingress_network={}", self.app.network());
@@ -2219,18 +2311,8 @@ impl Run {
                     // The gate pulled and scanned the pinned image.
                     self.exec(vec![up]).await?;
                 } else {
-                    self.info("Pulling latest images from the registry.").await;
-                    self.exec(vec![
-                        Cmd::new(in_docker(
-                            &dep,
-                            &format!(
-                                "docker compose --project-name {u} --project-directory {w} pull"
-                            ),
-                        ))
-                        .hidden(),
-                        up,
-                    ])
-                    .await?;
+                    self.pull_docker_image(&u, &w).await?;
+                    self.exec(vec![up]).await?;
                 }
             } else if self.use_build_server {
                 let loc = self.b.compose_location.clone();
@@ -2302,7 +2384,13 @@ impl Run {
         }
         self.info("Waiting for healthcheck to pass on the new container.")
             .await;
-        if let Some((_, full)) = compose::healthcheck_command(&self.app).filter(|_| enabled) {
+        if let Some((_, full, warnings)) =
+            compose::healthcheck_command_with_warnings(&self.app).filter(|_| enabled)
+        {
+            // The warnings of `expectedHealthCheckResponseText()` (v4.7.9).
+            for warning in warnings {
+                self.info(&warning).await;
+            }
             let what = if self.app.str("health_check_type") == Some("cmd") {
                 "command"
             } else {
@@ -2407,7 +2495,8 @@ impl Run {
         let cn = quote(&self.container);
         let _ = self
             .exec(vec![
-                Cmd::new(format!("docker logs -n 100 {cn}"))
+                // `remoteCommandWithTimeout(..., 30)` (v4.7.9, 8119eaaab).
+                Cmd::new(format!("timeout -k 5s 30s docker logs -n 100 {cn}"))
                     .kind("stderr")
                     .ignore_errors(),
             ])
@@ -2715,6 +2804,26 @@ impl Run {
         // A failed remote command can store the failed status with a query update, which fires no
         // model event.
         self.jobs.sync_github_deployment(self.queue_id);
+        // `queueHelperContainerCleanup()` (v4.7.9, 28f7d91ac): a worker that kills the job skips
+        // the `finally` block, so the helper keeps running. The cleanup waits
+        // (`FAILED_HELPER_CLEANUP_DELAY_MINUTES`), because `finally` still uses the helper.
+        let mut server_ids = vec![self.main_server.id];
+        if let Some((build, _, _)) = &self.build_server
+            && !server_ids.contains(&build.id)
+        {
+            server_ids.push(build.id);
+        }
+        let jobs = self.jobs.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            for id in server_ids {
+                if let Ok(Some(row)) = servers::find_by_id(&jobs.0.db, id).await
+                    && let Err(e) = jobs.cleanup_helper_containers(&row).await
+                {
+                    tracing::warn!(server = id, error = %e, "Queueing the helper container cleanup failed");
+                }
+            }
+        });
         self.log("========================================", "stderr", false)
             .await;
         if logged {
@@ -2779,6 +2888,7 @@ impl Run {
                 Cmd::new(format!("docker cp {dep}:{w}/. {c}")),
             ])
             .await?;
+            self.copy_repository_files_to_preview_mounts().await?;
             let (files, owner) = self.file_storages().await?;
             for file in files
                 .iter()
@@ -2823,6 +2933,100 @@ impl Run {
             if self.use_build_server {
                 self.switch_to_build_server();
             }
+        }
+        Ok(())
+    }
+
+    /// `pull_docker_image()` (v4.7.9, 7aafa3729): an image that is only on the server (built
+    /// there, or loaded with `docker load`) cannot be pulled. When the pull fails, the deployment
+    /// starts the image that is on the server. Without that image, the pull error stops it.
+    async fn pull_docker_image(&mut self, project_name: &str, workdir: &str) -> Step {
+        self.info("Pulling latest images from the registry.").await;
+        let dep = self.dep.clone();
+        let pulled = self
+            .exec(vec![
+                Cmd::new(in_docker(
+                    &dep,
+                    &format!(
+                        "docker compose --project-name {project_name} --project-directory {workdir} pull"
+                    ),
+                ))
+                .hidden(),
+            ])
+            .await;
+        let Err(error) = pulled else {
+            return Ok(());
+        };
+        if matches!(error, Fail::Cancelled) {
+            return Err(error);
+        }
+        let image = self.b.production_image.clone();
+        self.exec(vec![
+            Cmd::new(in_docker(
+                &dep,
+                &format!(
+                    "docker image inspect --format {} {} 2>/dev/null || true",
+                    quote("{{.Id}}"),
+                    quote(&image)
+                ),
+            ))
+            .hidden()
+            .save("local_docker_image", false),
+        ])
+        .await?;
+        if self
+            .saved
+            .get("local_docker_image")
+            .is_none_or(|o| o.trim().is_empty())
+        {
+            return Err(error);
+        }
+        self.log(
+            &format!(
+                "Could not pull the image ({image}) from the registry. Using the image that is already on the server."
+            ),
+            "stderr",
+            false,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// `$this->application->workdir()`: the folder of the application, also in a preview.
+    pub(super) fn app_workdir(&self) -> String {
+        format!("/data/coolify/applications/{}", self.app.uuid)
+    }
+
+    /// `PREVIEW_REPOSITORY_FILE_COPY_SCRIPT` with `copyRepositoryFilesToPreviewMounts()`
+    /// (v4.7.9): a preview mounts its file storages at their `-pr-<id>` paths, outside of its own
+    /// folder. Like `docker cp` puts the files of the repository at the paths of the application,
+    /// this copies them from the checkout of the pull request in the folder of the preview to
+    /// these paths. A source that is a symbolic link, or that resolves outside of the folder of the
+    /// preview, is not copied, so the code of a pull request cannot mount host files.
+    async fn copy_repository_files_to_preview_mounts(&mut self) -> Step {
+        if !self.b.is_preview() {
+            return Ok(());
+        }
+        let app_workdir = self.app_workdir();
+        let (files, _) = self.file_storages().await?;
+        for storage in files {
+            let application_path =
+                crate::storages::resolved_fs_path(&storage.fs_path, &app_workdir);
+            if storage.is_host_file
+                || storage.preview_pull_request_id == 0
+                || !application_path.starts_with(&format!("{app_workdir}/"))
+            {
+                continue;
+            }
+            let source = format!("{}{}", self.cfg, &application_path[app_workdir.len()..]);
+            let command = format!(
+                "sh -c {} sh {} {} {}",
+                quote(PREVIEW_REPOSITORY_FILE_COPY_SCRIPT),
+                quote(&self.cfg),
+                quote(&source),
+                quote(&storage.resolved_path(&app_workdir))
+            );
+            self.exec(vec![Cmd::new(command).hidden()]).await?;
         }
         Ok(())
     }
@@ -3019,6 +3223,42 @@ mod tests {
             old_generated_container_names(vec!["app-pr-4".to_owned()], "app-pr-4", 4, None),
             vec!["app-pr-4"]
         );
+    }
+}
+
+/// `ExecuteRemoteCommand::registryLoginHint()` (v4.7.9): a registry that refuses a pull or push
+/// gives only a generic Docker error, which does not tell on which server the login is missing.
+/// Upstream matches the redacted error.
+fn registry_login_hint(error: &str, ssh_user: &str, server_name: &str) -> String {
+    static REFUSED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)pull access denied|requested access to the resource is denied|no basic auth credentials|unauthorized: authentication required|/v2/[^"\s]*": (?:unauthorized|denied)"#)
+            .unwrap_or_else(|_| unreachable!())
+    });
+    if !REFUSED.is_match(error) {
+        return String::new();
+    }
+    format!(
+        "\nThe registry refused access to the image. Deployments use the Docker registry logins of the SSH user ({ssh_user}) on the server {server_name}. Log in to the registry on the Registries page of this server, then deploy again. If a 'docker pull' of the image on the server also fails, the token cannot read the image: check its scopes."
+    )
+}
+
+#[cfg(test)]
+mod registry_login_hint_tests {
+    use super::registry_login_hint;
+
+    #[test]
+    fn a_refused_pull_names_the_server_and_user() {
+        let hint = registry_login_hint(
+            "Error response from daemon: pull access denied for acme/app, repository does not exist or may require 'docker login'",
+            "root",
+            "web-1",
+        );
+        assert!(hint.starts_with("\nThe registry refused access to the image. Deployments use the Docker registry logins of the SSH user (root) on the server web-1."));
+        assert!(
+            !registry_login_hint("Get \"https://r.example.com/v2/\": unauthorized", "u", "s")
+                .is_empty()
+        );
+        assert!(registry_login_hint("no space left on device", "root", "web-1").is_empty());
     }
 }
 

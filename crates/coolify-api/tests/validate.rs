@@ -126,6 +126,9 @@ async fn outcome(h: &Harness, id: i64) -> Outcome {
 
 const DOCS: &str = r#"<a target="_blank" class="text-black underline dark:text-white" href="https://docs.docker.com/engine/install/#server" rel="noreferrer noopener">documentation</a>"#;
 
+/// v4.7.9 `Server::UNSUPPORTED_OS_MESSAGE` as the purified validation logs keep it.
+const UNSUPPORTED_OS: &str = r#"Server OS type is not supported. See the <a target="_blank" class="underline" href="https://coolify.io/docs/start-with-self-hosted#2-supported-operating-systems" rel="noreferrer noopener">supported operating systems</a>. Amazon Linux 2 reached its end of life: use Amazon Linux 2023."#;
+
 fn unreachable(error: &str) -> String {
     format!(
         "Server is not reachable. Please validate your configuration and connection.<br>Check this <a target=\"_blank\" class=\"text-black underline dark:text-white\" href=\"https://coolify.io/docs/knowledge-base/server/openssh\" rel=\"noreferrer noopener\">documentation</a> for further help. <br><br><div class=\"text-error\">Error: {error}</div>"
@@ -226,12 +229,7 @@ async fn job_follows_upstream_with_scripted_ssh() {
 
     let (id, uuid) = add_server(&h, &key, "203.0.113.24", "gentoo").await;
     validate_and_wait(&h, id, &uuid).await;
-    assert_eq!(
-        outcome(&h, id).await.logs,
-        Some(format!(
-            "Server OS type is not supported. Please install Docker manually before continuing: {DOCS}."
-        ))
-    );
+    assert_eq!(outcome(&h, id).await.logs, Some(UNSUPPORTED_OS.to_string()));
 
     // A placeholder IP is skipped without touching the reachability flag.
     let (id, uuid) = add_server(&h, &key, "203.0.113.25", "root").await;
@@ -408,7 +406,7 @@ async fn live_matrix_against_the_test_host() {
         (
             "gentoo",
             Outcome {
-                logs: Some(format!("Server OS type is not supported. Please install Docker manually before continuing: {DOCS}.")),
+                logs: Some(UNSUPPORTED_OS.to_string()),
                 reachable: true,
                 usable: false,
                 docker: None,

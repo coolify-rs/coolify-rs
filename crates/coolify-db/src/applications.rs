@@ -208,7 +208,7 @@ pub async fn other_application_building_same_image(
 /// `Application::sharedImageNameMessage()`.
 pub fn shared_image_name_message(other_name: Option<&str>, image_name: &str) -> String {
     format!(
-        "The application {} also builds the Docker image {image_name}. Both push the same image tags, so one application can run the image of the other. Set a different Docker image name for each application in the General settings.",
+        "The application {} also builds the Docker image {image_name}. Coolify tags each build with the commit SHA (latest for a Dockerfile set in Coolify, pr-<id>-<commit> for previews) and pushes the Docker image tag only in addition. A different Docker image tag does not keep the images apart, so one application can run the image of the other. Set a different Docker image name for each application in the General settings, for example {image_name}-staging.",
         other_name.unwrap_or_default()
     )
 }
@@ -1066,6 +1066,22 @@ pub async fn last_finished_deployment_with_snapshot(
     t.as_deref().map(deployment).transpose()
 }
 
+/// `ApplicationDeploymentStatus::isFinal()` (v4.7.9): a deployment in a final status does not
+/// run anymore, so it has an end time.
+pub const FINAL_DEPLOYMENT_STATUSES: [&str; 4] =
+    ["finished", "failed", "cancelled-by-user", "skipped"];
+
+/// The `saving` hook of `ApplicationDeploymentQueue` (v4.7.9, 6f0bb2a5c) as SQL: a status that
+/// changes to a final status sets `finished_at` when it has none. A worker that kills the job at
+/// the timeout skips the `finally` block of `handle()`, which records the end time. `$status` is
+/// the placeholder of the new status.
+fn finished_at_on_final_status(status: &str, now: &str) -> String {
+    format!(
+        "finished_at = CASE WHEN finished_at IS NULL AND status IS DISTINCT FROM {status} \
+         AND {status} IN ('finished', 'failed', 'cancelled-by-user', 'skipped') THEN {now} ELSE finished_at END"
+    )
+}
+
 /// `$queue->update($values)` (always writes, bumps `updated_at`).
 pub async fn update_deployment(
     db: &Db,
@@ -1077,13 +1093,27 @@ pub async fn update_deployment(
         return Ok(());
     }
     db.ensure_writable()?;
+    let new_status = values.iter().find_map(|(k, v)| match (k, v) {
+        (&"status", ColumnValue::Text(Some(s))) => Some(s.clone()),
+        _ => None,
+    });
+    let sets_finished_at = values.iter().any(|(k, _)| *k == "finished_at");
+    let hook = match &new_status {
+        Some(_) if !sets_finished_at => format!(
+            ", {}",
+            finished_at_on_final_status(&format!("${}", 3 + values.len()), "$1")
+        ),
+        _ => String::new(),
+    };
     let sql = format!(
-        "UPDATE application_deployment_queues SET {}, updated_at = $1 WHERE id = $2",
+        "UPDATE application_deployment_queues SET {}{hook}, updated_at = $1 WHERE id = $2",
         set_clause(values, 3)
     );
-    bind_all(sqlx::query(&sql).bind(now).bind(id), values)
-        .execute(db.pool())
-        .await?;
+    let mut q = bind_all(sqlx::query(&sql).bind(now).bind(id), values);
+    if !hook.is_empty() {
+        q = q.bind(new_status);
+    }
+    q.execute(db.pool()).await?;
     Ok(())
 }
 
@@ -1111,9 +1141,10 @@ pub async fn transition_status(
         tx.commit().await?;
         return Ok(current);
     }
-    sqlx::query(
-        "UPDATE application_deployment_queues SET status = $1, updated_at = $2 WHERE id = $3",
-    )
+    sqlx::query(&format!(
+        "UPDATE application_deployment_queues SET status = $1, {}, updated_at = $2 WHERE id = $3",
+        finished_at_on_final_status("$1", "$2")
+    ))
     .bind(status)
     .bind(now)
     .bind(id)

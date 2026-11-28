@@ -1,17 +1,13 @@
 //! `EnvironmentVariable` accessors the API shows: `real_value` and `displayRealValue()`.
 
-use std::sync::LazyLock;
-
 use coolify_compat::Encrypter;
 use coolify_db::Db;
 use coolify_db::databases::DatabaseRow;
 use coolify_db::environment_variables as vars;
-use regex::Regex;
 
-use super::env::{Owner, escape_env_variables, resolve_references};
-
-static REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{(.*?)\}\}").unwrap_or_else(|_| unreachable!()));
+use super::env::{
+    Owner, REFERENCE, escape_env_variables, resolve_references, without_edge_whitespace,
+};
 
 /// `resolveRealValue(revealLockedSharedVariables: false)`: references to shown-once shared
 /// variables keep their text.
@@ -54,16 +50,14 @@ pub async fn display_real_value_of(
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         return Ok(value.map(str::to_owned));
     };
-    let mut out = value.trim().to_owned();
-    let found: Vec<String> = REFERENCE
+    // `withoutEdgeLineBreaks()` and `SHARED_VARIABLE_REFERENCE_PATTERN` (v4.7.9).
+    let mut out = without_edge_whitespace(value).to_owned();
+    let found: Vec<(String, String, String)> = REFERENCE
         .captures_iter(&out.clone())
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
         .collect();
-    for inner in found {
-        let trimmed = inner.trim();
-        let Some((kind, key)) = trimmed.split_once('.') else {
-            continue;
-        };
+    for (reference, kind, key) in found {
+        let (kind, key) = (kind.as_str(), key.as_str());
         let owner_id = match kind {
             "environment" => owner.environment_id,
             "project" => owner.project_id,
@@ -79,7 +73,7 @@ pub async fn display_real_value_of(
             let plain = enc
                 .decrypt_string(&cipher)
                 .map_err(|_| "The MAC is invalid.".to_owned())?;
-            out = out.replace(&format!("{{{{{inner}}}}}"), &plain);
+            out = out.replace(&reference, &plain);
         }
     }
     if !legacy {

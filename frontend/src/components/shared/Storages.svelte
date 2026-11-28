@@ -35,6 +35,8 @@
     is_preview_suffix_enabled: boolean;
     is_read_only: boolean;
     is_shared: boolean;
+    /** v4.7.9 `replacedComposeHostPath()`: the host path a Compose variable now gives this kept volume. */
+    replaced_host_path?: string | null;
   }
 
   let data = $state<any>(null);
@@ -74,6 +76,8 @@
   const directories = $derived<any[]>((data?.files ?? []).filter((f: any) => f.is_directory));
   const hasAny = $derived(volumes.length > 0 || files.length > 0 || directories.length > 0);
   const canUpdate = $derived(data?.can_update ?? false);
+  /** `$isComposeOrService`: a service part or a Docker Compose application. */
+  const isComposeOrService = $derived(!!data?.is_stack || data?.build_pack === 'dockercompose');
   const hasSourcePaths = $derived(volumes.some((v) => !!v.host_path));
   const gridClass = $derived(data?.supports_preview_suffix ? 'volumes-table-grid-with-pr' : canUpdate ? 'volumes-table-grid' : 'volumes-table-grid-readonly');
   const hostPath = $derived<string>(data?.host_path ?? '');
@@ -231,6 +235,11 @@
                 <div class="flex min-w-0 items-center gap-2">
                   <span class="min-w-0 truncate text-[13px] font-medium text-neutral-950 dark:text-fg" title={v.name}>{v.name}</span>
                 </div>
+                {#if v.replaced_host_path}
+                  <span class="block text-xs text-amber-800 dark:text-amber-300/90">
+                    Stays in use, so its data does not move. The variable in the Compose file gives the host path '{v.replaced_host_path}'. Copy the data to that path, then delete this entry to use it.
+                  </span>
+                {/if}
               </div>
               {#if hasSourcePaths}
                 <div class="volumes-cell-source min-w-0">
@@ -254,10 +263,19 @@
               </div>
               {#if data.show_backup_action}
                 <div class="volumes-col-actions volumes-cell-actions flex flex-nowrap items-center justify-end gap-1.5">
-                  {#if canUpdate}
+                  {#if canUpdate && !isComposeOrService}
                     <button type="button" class="icon-button shrink-0" title="Configure volume backup" aria-label="Configure backup for {v.name}" onclick={() => openBackup(v.id)}>
                       <Reicon name="database" class="size-3.5" />
                     </button>
+                  {:else if canUpdate}
+                    {#snippet composeVolumeActions()}
+                      <RowAction onclick={() => openBackup(v.id)}>Backup</RowAction>
+                    {/snippet}
+                    <RowActions label="Storage actions" children={composeVolumeActions}>
+                      {#snippet danger()}
+                        <RowAction ariaDisabled class="listbox-option-disabled" tooltip="Remove this volume from the Docker Compose file first, then delete it here.">Delete</RowAction>
+                      {/snippet}
+                    </RowActions>
                   {:else}
                     <span class="text-neutral-400 dark:text-fg-faint">—</span>
                   {/if}

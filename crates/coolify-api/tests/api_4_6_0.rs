@@ -814,7 +814,7 @@ async fn shared_docker_image_names_are_rejected() {
         )
         .await,
     );
-    let message = "The application first also builds the Docker image registry.example.test/app. Both push the same image tags, so one application can run the image of the other. Set a different Docker image name for each application in the General settings.";
+    let message = "The application first also builds the Docker image registry.example.test/app. Coolify tags each build with the commit SHA (latest for a Dockerfile set in Coolify, pr-<id>-<commit> for previews) and pushes the Docker image tag only in addition. A different Docker image tag does not keep the images apart, so one application can run the image of the other. Set a different Docker image name for each application in the General settings, for example registry.example.test/app-staging.";
     let expected = json!({"message": "Validation failed.", "errors": {"docker_registry_image_name": [message]}});
     let r = h
         .call(

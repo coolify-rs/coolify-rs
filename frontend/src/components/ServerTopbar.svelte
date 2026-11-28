@@ -63,7 +63,7 @@
 />
 
 {#snippet statusSummary()}
-  <div class="relative shrink-0" bind:this={status}>
+  <div class="relative shrink-0 not-first:ml-1.5" bind:this={status}>
     <button
       type="button"
       onclick={() => (statusOpen = !statusOpen)}
@@ -95,11 +95,11 @@
             </button>
           {/if}
         </div>
-        <div class="listbox-option cursor-default! gap-2.5!">
+        <a href="/server/{server.uuid}" use:link class="listbox-option gap-2.5!" onclick={() => (statusOpen = false)} role="menuitem">
           <span class="size-1.5 shrink-0 rounded-full {server.functional ? 'bg-success' : 'bg-error'}"></span>
           <span class="flex-1">Server</span>
           <span>{server.functional ? 'Ready' : 'Unavailable'}</span>
-        </div>
+        </a>
         {#if server.proxySet}
           <a href="/server/{server.uuid}/proxy" use:link class="listbox-option gap-2.5!" onclick={() => (statusOpen = false)} role="menuitem">
             <span
@@ -138,18 +138,18 @@
   <span class="shrink-0 px-0.5 text-neutral-300 dark:text-fg-faint">/</span>
   <span class="relative flex min-w-0 shrink items-center gap-2 px-1" bind:this={switcher}>
     <!-- v4.7.5: the name links to the server, the chevrons open the switcher. -->
-    <div class="flex h-8 max-w-56 min-w-0 items-center rounded-md xl:max-w-72">
+    <div class="flex h-8 max-w-56 min-w-0 items-center rounded-md transition-colors hover:bg-neutral-100 xl:max-w-72 dark:hover:bg-white/[0.05]">
       <a
         href="/server/{server.uuid}"
         use:link
         title="Go to server"
-        class="flex h-8 min-w-0 items-center rounded-l-md pr-1 pl-2 transition-colors hover:bg-neutral-100 dark:hover:bg-white/[0.05]"
+        class="flex h-8 min-w-0 items-center pr-1 pl-2"
       >
         <span class="min-w-0 truncate font-semibold text-black dark:text-fg">{server.name}</span>
       </a>
       <button
         type="button"
-        class="flex h-8 shrink-0 items-center rounded-r-md px-0.5 transition-colors hover:bg-neutral-100 dark:hover:bg-white/[0.05]"
+        class="flex h-8 shrink-0 items-center px-0.5"
         onclick={() => (open = !open)}
         aria-expanded={open}
         aria-label="Switch server"

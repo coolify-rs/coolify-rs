@@ -26,7 +26,7 @@
 
   let { uuid }: { uuid: string } = $props();
 
-  type Form = { name: string; description: string; ip: string; user: string; port: string; connectionTimeout: string; serverTimezone: string; wildcardDomain: string };
+  type Form = { name: string; description: string; ip: string; user: string; port: string; connectionTimeout: string; serverTimezone: string; wildcardDomain: string; publicIpv4: string; publicIpv6: string };
 
   let facts = $state<ServerFacts | null>(null);
   let missing = $state(false);
@@ -65,6 +65,8 @@
       connectionTimeout: String(d.settings.connection_timeout),
       serverTimezone: d.settings.server_timezone,
       wildcardDomain: d.settings.wildcard_domain ?? '',
+      publicIpv4: d.settings.public_ipv4 ?? '',
+      publicIpv6: d.settings.public_ipv6 ?? '',
     };
     saved = { ...f };
     form = { ...f };
@@ -129,6 +131,13 @@
         connection_timeout: form.connectionTimeout === '' ? null : Number(form.connectionTimeout),
         server_timezone: form.serverTimezone,
         wildcard_domain: form.wildcardDomain === '' ? null : form.wildcardDomain,
+        // `Server/Show::syncData()`: the public IPs of localhost are the instance settings.
+        ...(facts?.is_localhost
+          ? {}
+          : {
+              public_ipv4: form.publicIpv4.trim() === '' ? null : form.publicIpv4,
+              public_ipv6: form.publicIpv6.trim() === '' ? null : form.publicIpv6,
+            }),
       });
       if (form.wildcardDomain === '' && saved?.wildcardDomain) await post(`/server-page/${encodeURIComponent(uuid)}/clear-wildcard`);
       notify.success('Server settings updated.');
@@ -502,6 +511,28 @@
               />
             {/if}
           </div>
+          {#if !facts.is_swarm_worker && role !== 'build'}
+            <div class="mt-4 grid gap-4 lg:grid-cols-3">
+              <FormInput
+                id="publicIpv4"
+                label="Public IPv4"
+                placeholder="203.0.113.10"
+                helper="Set this when coolify-rs connects to the server over a private network. DNS checks and DNS records use this address instead of the IP address above."
+                disabled={!canEdit || validating}
+                bind:value={form.publicIpv4}
+                error={err('public_ipv4')}
+              />
+              <FormInput
+                id="publicIpv6"
+                label="Public IPv6"
+                placeholder="2001:db8::10"
+                helper="Set this when coolify-rs connects to the server over a private network. DNS checks and DNS records use this address instead of the IP address above."
+                disabled={!canEdit || validating}
+                bind:value={form.publicIpv6}
+                error={err('public_ipv6')}
+              />
+            </div>
+          {/if}
           <div class="mt-4 border-t border-neutral-200 pt-4 dark:border-white/[0.08]">
             <Listbox
               id="serverRole"
@@ -512,8 +543,8 @@
               onchange={(v) => requestRole(v)}
               options={[
                 { value: 'deployment', label: 'Deployments only', description: 'Runs your resources. Images are built on a build server.' },
-                { value: 'build', label: 'Builds only', description: 'Builds images for other servers and runs GitHub Actions runners.' },
-                { value: 'both', label: 'Deployments and builds', description: 'Builds and runs your resources on this server. Can also run GitHub Actions runners.' },
+                { value: 'build', label: 'Builds only', description: 'The only role that builds images for other servers. Can also run GitHub Actions runners.' },
+                { value: 'both', label: 'Deployments and builds', description: 'Builds and runs only the resources on this server. Not used as a build server for other servers. Can also run GitHub Actions runners.' },
               ]}
             />
           </div>

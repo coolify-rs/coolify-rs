@@ -133,12 +133,12 @@
               <FormInput required={form.is_logdrain_cloudwatch_enabled} id="logDrainCloudwatchRegion" label="Region" placeholder="us-east-1" disabled={active || !canEdit} bind:value={form.logdrain_cloudwatch_region} error={err('logdrain_cloudwatch_region')} />
             </div>
           </SettingsSection>
-          <SettingsSection id="server-custom-drain-section" title="Custom Fluent Bit" description="Provide a custom Fluent Bit output and optional parser configuration.">
+          <SettingsSection id="server-custom-drain-section" title="Custom Fluent Bit" description="Provide the full Fluent Bit configuration and an optional parser configuration. The configuration must have an [INPUT] section with Name forward: containers send their logs to this input on port 24224. To use credential or certificate files, copy them to /data/coolify/log-drains/files on the server. Fluent Bit reads them at /files, for example: google_service_credentials /files/gcp.json">
             <div class="mb-4 max-w-sm">
               <Listbox id="isLogDrainCustomEnabled" label="Status" bind:value={form.is_logdrain_custom_enabled} onchange={toggle} options={onoff} disabled={form.is_logdrain_newrelic_enabled || form.is_logdrain_axiom_enabled || form.is_logdrain_cloudwatch_enabled || !canEdit} />
             </div>
             <div class="grid gap-4 lg:grid-cols-2">
-              <FormTextarea rows={8} required={form.is_logdrain_custom_enabled} id="logDrainCustomConfig" label="Fluent Bit configuration" disabled={active || !canEdit} bind:value={form.logdrain_custom_config} error={err('logdrain_custom_config')} />
+              <FormTextarea rows={8} required={form.is_logdrain_custom_enabled} id="logDrainCustomConfig" label="Fluent Bit configuration" placeholder={"[INPUT]\n    Name forward\n\n[OUTPUT]\n    Name  stdout\n    Match *"} disabled={active || !canEdit} bind:value={form.logdrain_custom_config} error={err('logdrain_custom_config')} />
               <FormTextarea rows={8} id="logDrainCustomConfigParser" label="Parser configuration" disabled={active || !canEdit} bind:value={form.logdrain_custom_config_parser} error={err('logdrain_custom_config_parser')} />
             </div>
           </SettingsSection>

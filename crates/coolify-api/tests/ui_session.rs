@@ -623,6 +623,10 @@ async fn cookies_are_secure_behind_an_https_proxy() {
         !secure.is_empty() && secure.iter().all(|c| c.contains("; Secure")),
         "{secure:?}"
     );
+    assert!(
+        secure.iter().any(|c| c.starts_with("coolify_rs_session=")),
+        "{secure:?}"
+    );
     // Plain http, or a forged header from an untrusted client: unchanged.
     for (peer, proto) in [("10.0.1.5:5000", "http"), ("203.0.113.9:5000", "https")] {
         let plain = cookie(login(peer, proto).await.unwrap());
@@ -630,7 +634,49 @@ async fn cookies_are_secure_behind_an_https_proxy() {
             plain.iter().all(|c| !c.contains("Secure")),
             "{peer} {proto} {plain:?}"
         );
+        // 4.7.7 `TrustProxies`: plain HTTP has its own session cookie name.
+        assert!(
+            plain
+                .iter()
+                .any(|c| c.starts_with("coolify_rs_session_http=")),
+            "{peer} {proto} {plain:?}"
+        );
     }
+    // The plain HTTP session is read from its own cookie; the HTTPS name is ignored there.
+    let plain = cookie(login("10.0.1.5:5000", "http").await.unwrap());
+    let pair = plain
+        .iter()
+        .find(|c| c.starts_with("coolify_rs_session_http="))
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_owned();
+    let current = |peer: &str, proto: &str, cookie: String| {
+        let mut req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/ui/session")
+            .header("x-forwarded-proto", proto)
+            .header("cookie", cookie)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
+        app.clone().oneshot(req)
+    };
+    assert_eq!(
+        current("10.0.1.5:5000", "http", pair.clone())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let https_name = pair.replacen("coolify_rs_session_http=", "coolify_rs_session=", 1);
+    assert_eq!(
+        current("10.0.1.5:5000", "http", https_name)
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
     h.finish().await;
 }
 

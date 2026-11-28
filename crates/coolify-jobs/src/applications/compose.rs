@@ -98,6 +98,36 @@ pub fn stored_labels(stored: Option<&str>) -> Option<Result<String, ()>> {
     })
 }
 
+/// `Application::previewCustomLabels()` (v4.7.9, e69e7521c): the custom container labels that a
+/// preview container also gets. Proxy labels are left out, because they route the domains of the
+/// main application; previews get their own proxy labels.
+pub fn preview_custom_labels(stored: Option<&str>) -> Vec<String> {
+    const PHP_TRIM: [char; 6] = [' ', '\t', '\n', '\r', '\0', '\x0B'];
+    let Some(raw) = stored.filter(|s| !s.trim_matches(PHP_TRIM).is_empty()) else {
+        return Vec::new();
+    };
+    let text = match stored_labels(Some(raw)) {
+        Some(Ok(text)) => text,
+        _ => raw.to_owned(),
+    };
+    text.split("\r\n")
+        .flat_map(|l| l.split(['\n', '\r']))
+        .map(|l| l.trim_matches(PHP_TRIM).to_owned())
+        .filter(|label| {
+            let key = label
+                .split('=')
+                .next()
+                .unwrap_or_default()
+                .trim_matches(PHP_TRIM)
+                .to_lowercase();
+            !key.is_empty()
+                && !key.starts_with("traefik.")
+                && !key.starts_with("caddy")
+                && !key.starts_with("coolify.")
+        })
+        .collect()
+}
+
 /// `escapeComposeEnvFileValue`.
 pub fn escape_env_file_value(value: Option<&str>, allow_interpolation: bool) -> String {
     let mut v = value
@@ -258,11 +288,8 @@ pub fn runtime_env(
             .into_iter()
             .filter(|v| !excluded_runtime_key(&v.key) && !excluded.contains(&v.id))
             .collect();
-        if sort_by_key {
-            vars.sort_by(|x, y| x.key.cmp(&y.key));
-        } else {
-            vars.sort_by_key(|v| v.id);
-        }
+        // `orderEnvironmentVariables()` (v4.7.9).
+        crate::databases::env::order_environment_variables(&mut vars, sort_by_key);
         vars.into_iter().filter(|v| v.is_runtime).collect()
     }
     let sort_by_key = a.setting_bool("is_env_sorting_enabled");
@@ -333,6 +360,59 @@ pub fn runtime_env(
 
 /// `generate_healthcheck_commands()`: `(command, full_healthcheck_url)`.
 pub fn healthcheck_command(a: &ApplicationRow) -> Option<(String, String)> {
+    healthcheck_command_with_warnings(a).map(|(command, full, _)| (command, full))
+}
+
+/// `expectedHealthCheckErrorCode()` (v4.7.9): a 2xx or 3xx response always passes the HTTP
+/// healthcheck. An expected code of 400-599 also passes, for example a 401 from an endpoint
+/// behind authentication.
+fn expected_health_check_error_code(a: &ApplicationRow) -> Option<i64> {
+    let code = a.int("health_check_return_code").or_else(|| {
+        a.str("health_check_return_code")
+            .and_then(|c| c.trim().parse::<f64>().ok())
+            .map(|f| f as i64)
+    })?;
+    (400..=599).contains(&code).then_some(code)
+}
+
+/// `expectedHealthCheckResponseText($method)` (v4.7.9): the text and the warning to log. A HEAD
+/// response has no body, so the text is not checked for HEAD.
+fn expected_health_check_response_text(
+    a: &ApplicationRow,
+    method: &str,
+) -> (Option<String>, Option<&'static str>) {
+    let Some(text) = a
+        .str("health_check_response_text")
+        .filter(|t| !t.is_empty())
+    else {
+        return (None, None);
+    };
+    if method == "HEAD" {
+        return (
+            None,
+            Some(
+                "Warning: A HEAD response has no body, so the healthcheck does not check the expected response text.",
+            ),
+        );
+    }
+    if text.bytes().any(|b| b <= 0x1F || b == 0x7F) || text.len() > 255 {
+        return (
+            None,
+            Some(
+                "Warning: The expected response text of the healthcheck contains control characters or is longer than 255 characters, so the healthcheck does not check it.",
+            ),
+        );
+    }
+    (Some(text.to_owned()), None)
+}
+
+/// `generate_healthcheck_commands()` (v4.7.9): `(command, full_healthcheck_url, warnings)`.
+/// curl -X HEAD waits for a response body that never comes, so HEAD uses -I; the check accepts a
+/// self-signed certificate over HTTPS, an expected error code and an expected response text.
+#[allow(clippy::too_many_lines)]
+pub fn healthcheck_command_with_warnings(
+    a: &ApplicationRow,
+) -> Option<(String, String, Vec<String>)> {
     if a.str("health_check_type") == Some("cmd")
         && let Some(cmd) = a
             .str("health_check_command")
@@ -344,7 +424,7 @@ pub fn healthcheck_command(a: &ApplicationRow) -> Option<(String, String)> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || " -_./:=@,+".contains(c));
         if ok {
-            return Some((cmd.clone(), cmd));
+            return Some((cmd.clone(), cmd, Vec::new()));
         }
     }
     let port = match a.str("health_check_port").filter(|p| !p.is_empty()) {
@@ -412,14 +492,63 @@ pub fn healthcheck_command(a: &ApplicationRow) -> Option<(String, String)> {
             }
         })
         .unwrap_or_default();
-    let url = format!("{scheme}://{host}:{port}{path}");
     let shown_path = if path.is_empty() { "/" } else { path.as_str() };
-    let full = format!("{method}: {scheme}://{host}:{port}{shown_path}");
+    let url = crate::compose_parser::php::escapeshellarg(&format!(
+        "{scheme}://{host}:{port}{shown_path}"
+    ));
+    let mut curl_options = if method == "HEAD" {
+        " -I".to_owned()
+    } else {
+        format!(" -X '{method}'")
+    };
+    // The wget fallback always sends GET. Existing apps whose endpoint rejects the configured
+    // method pass only through this GET, and BusyBox wget cannot send most other methods.
+    let mut wget_options = String::new();
+    // The check runs inside the container, where apps often serve HTTPS with a self-signed
+    // certificate.
+    if scheme == "https" {
+        curl_options.push_str(" -k");
+        wget_options.push_str(" --no-check-certificate");
+    }
+    let mut full = format!("{method}: {scheme}://{host}:{port}{shown_path}");
+    let mut warnings = Vec::new();
+    let mut status_check = format!(
+        "curl -s{curl_options} -f {url} > /dev/null || wget -q{wget_options} -O- {url} > /dev/null"
+    );
+    let expected_code = expected_health_check_error_code(a);
+    if let Some(code) = expected_code {
+        full.push_str(&format!(" (or HTTP {code})"));
+        // curl does not follow redirects, so its code is the final one. wget follows redirects, so
+        // the code must be in the last response: a 3xx response is never the last one.
+        status_check = format!(
+            "curl -s -o /dev/null -w '%{{http_code}}'{curl_options} {url} | grep -qxE '[23][0-9][0-9]|{code}' || wget -S{wget_options} -O /dev/null {url} 2>&1 | grep -qE 'HTTP/[0-9.]+ (2[0-9][0-9]|{code})'"
+        );
+    }
+    let (expected_text, warning) = expected_health_check_response_text(a, method);
+    if let Some(w) = warning {
+        warnings.push(w.to_owned());
+    }
+    let Some(expected_text) = expected_text else {
+        return Some((format!("{status_check} || exit 1"), full, warnings));
+    };
+    // The text can contain credentials, so the deployment log does not show it.
+    full.push_str(", and the response must contain the expected text");
+    // Docker Compose interpolates $ in the healthcheck, so $$ keeps a literal $.
+    let grep_text = crate::compose_parser::php::escapeshellarg(&expected_text).replace('$', "$$");
+    let mut text_check = format!(
+        "curl -s{curl_options} {url} | grep -qF -- {grep_text} || wget -q{wget_options} -O- {url} 2>/dev/null | grep -qF -- {grep_text}"
+    );
+    if expected_code.is_some() {
+        // wget writes the body of a 4xx or 5xx response only with --content-on-error. BusyBox
+        // wget rejects that option, so it is a separate fallback after the plain wget.
+        text_check.push_str(&format!(
+            " || wget -q{wget_options} --content-on-error -O- {url} 2>/dev/null | grep -qF -- {grep_text}"
+        ));
+    }
     Some((
-        format!(
-            "curl -s -X '{method}' -f '{url}' > /dev/null || wget -q -O- '{url}' > /dev/null || exit 1"
-        ),
+        format!("{{ {status_check}; }} && {{ {text_check}; }} || exit 1"),
         full,
+        warnings,
     ))
 }
 
@@ -709,6 +838,18 @@ pub fn compose(c: &ComposeInput<'_>) -> String {
 mod tests {
     use super::*;
 
+    /// `previewCustomLabels()` (v4.7.9): previews keep the custom labels that do not route.
+    #[test]
+    fn previews_keep_the_custom_labels_that_are_not_proxy_labels() {
+        let text = "traefik.enable=true\ncom.example.team=web\n  caddy_0=example.com\ncoolify.managed=true\n\nlogging=json ";
+        assert_eq!(
+            preview_custom_labels(Some(text)),
+            vec!["com.example.team=web".to_owned(), "logging=json".to_owned()]
+        );
+        assert!(preview_custom_labels(None).is_empty());
+        assert!(preview_custom_labels(Some("  ")).is_empty());
+    }
+
     fn var(id: i64, key: &str, value: &str, is_preview: bool) -> Var {
         Var {
             id,
@@ -726,6 +867,7 @@ mod tests {
             remote: false,
             preserve_compose_null: false,
             cipher: None,
+            order: None,
         }
     }
 

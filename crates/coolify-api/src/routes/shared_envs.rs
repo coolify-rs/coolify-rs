@@ -39,8 +39,26 @@ const ALLOWED: &[&str] = &[
 static ENV_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z_][A-Za-z0-9_.]*\z").unwrap_or_else(|_| unreachable!()));
 
+/// `canReadResourceSecretsFromApi($env)` (4.7.7): `SharedEnvironmentVariablePolicy::viewSensitive`.
+/// A project or environment variable follows the `read:sensitive` grant on its project or
+/// environment; a team variable needs an admin, as before.
+fn can_read_secrets(ctx: &AuthCtx, r: &Record) -> bool {
+    use coolify_domain::grants::{AccessLevel, Target};
+    let id = |k: &str| r.get(k).and_then(Value::as_i64);
+    let target = match r.get("type").and_then(Value::as_str) {
+        Some("project") => id("project_id").map(Target::project),
+        Some("environment") => id("environment_id").map(Target::environment),
+        _ => None,
+    };
+    ctx.can_read_sensitive
+        || target.is_some_and(|t| {
+            ctx.has_read_sensitive_ability() && ctx.can(AccessLevel::ReadSensitive, &t)
+        })
+}
+
 /// `removeSensitiveData` + `serializeApiResponse`.
 pub(crate) fn present(state: &AppState, ctx: &AuthCtx, mut r: Record) -> Result<Value, ApiError> {
+    let readable = can_read_secrets(ctx, &r);
     for k in [
         "team_id",
         "project_id",
@@ -52,7 +70,7 @@ pub(crate) fn present(state: &AppState, ctx: &AuthCtx, mut r: Record) -> Result<
     }
     let shown_once = r.get("is_shown_once").is_some_and(php_truthy);
     let cipher = r.shift_remove("value");
-    if ctx.can_read_sensitive && !shown_once {
+    if readable && !shown_once {
         let plain = cipher
             .as_ref()
             .and_then(Value::as_str)
@@ -170,6 +188,8 @@ async fn create_env(
     let Some(value) = input.str("value") else {
         return Err(ApiError::Internal);
     };
+    // 4.7.7 `SharedEnvironmentVariable::saving`.
+    crate::validation::reject_nul_byte_in_env_value(Some(value))?;
     let cipher = enc.encrypt_string(value);
     let n = NewShared {
         team_id: ctx.team_id,
@@ -272,6 +292,8 @@ async fn update_env(
             let Some(new) = new else {
                 return Err(ApiError::Internal);
             };
+            // 4.7.7 `SharedEnvironmentVariable::saving`: a changed value.
+            crate::validation::reject_nul_byte_in_env_value(Some(new))?;
             changed.push("value");
             changes.push(("value", C::Text(Some(enc.encrypt_string(new)))));
         }

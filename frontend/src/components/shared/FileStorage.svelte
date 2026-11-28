@@ -36,7 +36,7 @@
   let saved = $state('');
   let isBasedOnGit = $state(false);
   let suffix = $state(true);
-  let confirm = $state<'delete' | 'to-file' | 'to-directory' | null>(null);
+  let confirm = $state<'delete' | 'to-file' | 'to-directory' | 'variable-path' | null>(null);
   let saving = $state(false);
 
   $effect(() => {
@@ -100,6 +100,18 @@
     onchange();
   }
 
+  // `FileStorage::useVariablePath()` (v4.7.9).
+  async function useVariablePath() {
+    try {
+      const r = await request<{ message: string }>('POST', `${base}/use-variable-path`, {});
+      notify.success(r.message);
+    } catch (err) {
+      failure(err);
+    }
+    confirm = null;
+    onchange();
+  }
+
   async function convert(to: 'file' | 'directory') {
     try {
       await request('POST', `${base}/convert`, { to });
@@ -132,6 +144,17 @@
         <FormInput id="fs-{fs.id}-destination" label="Destination Path" value={fs.mount_path} readonly />
       </div>
     </div>
+    {#if fs.variable_fs_path}
+      <Callout type="warning" title="Saved host path">
+        This storage keeps its saved host path, so its data does not move. The variable in the Compose file
+        gives <span class="font-mono">{fs.variable_fs_path}</span>.
+        {#if canUpdate}
+          <div class="pt-2">
+            <button type="button" class="button" onclick={() => (confirm = 'variable-path')}>Use the variable path</button>
+          </div>
+        {/if}
+      </Callout>
+    {/if}
     {#if isApplication && gitBased && canUpdate}
       <div class="w-full sm:w-96">
         <Listbox
@@ -219,6 +242,19 @@
       confirm = null;
       onchange();
     }}
+    onclose={() => (confirm = null)}
+  />
+{:else if confirm === 'variable-path'}
+  <ConfirmModal
+    title="Use the Variable Path?"
+    actions={[
+      `From the next deployment, the storage mounts ${fs.variable_fs_path}.`,
+      `coolify-rs does not move the data from ${fs.fs_path}. Copy it yourself if you need it.`,
+    ]}
+    warningMessage="The data stays at the saved host path. coolify-rs does not copy or delete it."
+    confirmWithText={false}
+    step2ButtonText="Use the variable path"
+    onconfirm={() => useVariablePath()}
     onclose={() => (confirm = null)}
   />
 {:else if confirm === 'to-file'}

@@ -325,7 +325,8 @@
                   </div>
                 {/if}
                 <div class="flex justify-end">
-                  {#if manage && m.id !== data.me}
+                  <!-- The root user stays an owner of the root team. -->
+                  {#if manage && m.id !== data.me && !(m.id === 0 && data.team.id === 0)}
                     {#if m.role === 'owner' && data.my_role !== 'owner'}
                       <button
                         type="button"

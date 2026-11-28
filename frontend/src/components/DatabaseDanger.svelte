@@ -37,6 +37,13 @@
     { id: 'delete_connected_networks', label: 'Permanently delete all non-predefined networks associated with this resource.', checked: true },
     { id: 'delete_configurations', label: 'Permanently delete all configuration files from the server.', checked: true },
     { id: 'docker_cleanup', label: 'Run Docker Cleanup (remove unused images and builder cache).', checked: true },
+    // v4.7.9: `delete_backups` starts unselected; without it the backups stay.
+    {
+      id: 'delete_backups',
+      label: 'Permanently delete all database and storage backups of this resource, on the server and on S3.',
+      checked: false,
+      defaultWarning: 'The database and storage backups of this resource stay on the server and on S3. coolify-rs no longer manages them, so you must delete them yourself.',
+    },
   ];
 
   // `Shared\Danger::flush($password)`.
@@ -58,6 +65,7 @@
         delete_volumes: selected.includes('delete_volumes'),
         delete_configurations: selected.includes('delete_configurations'),
         docker_cleanup: selected.includes('docker_cleanup'),
+        delete_backups: selected.includes('delete_backups'),
       };
       if (kind === 'application') await appUi.remove(record.uuid, { ...body, delete_connected_networks: selected.includes('delete_connected_networks') });
       else if (kind === 'service')

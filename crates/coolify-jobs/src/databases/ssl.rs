@@ -12,7 +12,7 @@ use p521::ecdsa::signature::Signer as _;
 use rand::Rng as _;
 use sha1::Digest as _;
 
-use super::common::{CONFIGURATION_DIR, b64};
+use super::common::CONFIGURATION_DIR;
 use crate::Jobs;
 use crate::server::ServerInfo;
 
@@ -381,20 +381,9 @@ fn generate_leaf(
     })
 }
 
-/// `SslHelper::caCertificateFileCommands`.
+/// `SslHelper::caCertificateFileCommands` (v4.7.9: the file is rewritten in place).
 pub fn ca_certificate_file_commands(certificate: &str) -> Vec<String> {
-    let dir = "/data/coolify/ssl/";
-    vec![
-        format!("mkdir -p {dir}"),
-        format!("chown -R 9999:root {dir}"),
-        format!("chmod -R 700 {dir}"),
-        format!("rm -rf {dir}/coolify-ca.crt"),
-        format!(
-            "echo '{}' | base64 -d | tee {dir}/coolify-ca.crt > /dev/null",
-            b64(certificate)
-        ),
-        format!("chmod 644 {dir}/coolify-ca.crt"),
-    ]
+    crate::server_ops::certificate::ca_certificate_file_commands(certificate)
 }
 
 /// The mount path of a kind's certificate files.

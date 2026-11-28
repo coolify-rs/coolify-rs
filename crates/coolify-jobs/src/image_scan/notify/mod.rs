@@ -319,7 +319,7 @@ pub async fn digest_plan(jobs: &Jobs, owner: &ScanOwner) -> Result<Option<Digest
     // While an image of a Compose app has no result (a failed scan), its findings are not "gone":
     // keep them, so they are not reported again once its scan works.
     let prunable = !is_deploying(jobs, owner).await?
-        && resource_scans::unchecked_compose_images(db, owner, &current.scans, None).await? == 0;
+        && resource_scans::unchecked_compose_images(jobs, owner, &current.scans, None).await? == 0;
     Ok(Some(state::plan_digest(
         owner.morph,
         owner.id,

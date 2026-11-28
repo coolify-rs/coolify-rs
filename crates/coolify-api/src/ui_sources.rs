@@ -291,6 +291,47 @@ async fn endpoints(state: &AppState, headers: &HeaderMap) -> Result<Value, ApiEr
     Ok(json!({"fqdn": fqdn, "ipv4": ipv4, "ipv6": ipv6, "app_url": app_url(headers)}))
 }
 
+/// v4.7.9 `Github\Change::hasPublicWebhookEndpoint()`: whether GitHub can reach one of the
+/// instance endpoints. `app_url` is the address of the request in coolify-rs
+/// (`config('app.url')` stays `http://localhost` on a default upstream install).
+fn has_public_webhook_endpoint(endpoints: &Value) -> bool {
+    let filled = |key: &str| {
+        endpoints
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    if filled("fqdn") || filled("ipv4") || filled("ipv6") {
+        return true;
+    }
+    let host = url_host(
+        endpoints
+            .get("app_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+    .trim_matches(['[', ']'])
+    .to_lowercase();
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+    host.parse::<std::net::IpAddr>().is_err()
+        || coolify_jobs::integrations::cloudflare::is_public_address(&host)
+}
+
+/// `parse_url($url, PHP_URL_HOST)` of an `http(s)://host[:port][/path]` URL.
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(end) = authority.find(']').filter(|_| authority.starts_with('[')) {
+        return &authority[..=end];
+    }
+    authority.split(':').next().unwrap_or_default()
+}
+
 /// `$this->applications` with what the Resources lists show.
 async fn applications_of(
     state: &AppState,
@@ -338,6 +379,15 @@ async fn applications_of(
 // source.all
 // ---------------------------------------------------------------------------
 
+/// `GithubApp::accountName()` (4.7.7): the account that installed the App, or the organization
+/// that owns it when the installation account is not known yet.
+pub(crate) fn github_account_name(row: &Record) -> Option<String> {
+    str_of(row, "installation_account")
+        .map(str::to_owned)
+        .or_else(|| coolify_jobs::github::normalize_organization(str_of(row, "organization")))
+        .filter(|a| !a.is_empty())
+}
+
 /// `Team::sources()` as `source/all.blade.php` shows them.
 pub async fn index(State(state): State<AppState>, Extension(ctx): Extension<AuthCtx>) -> ApiResult {
     let mut out = Vec::new();
@@ -352,12 +402,20 @@ pub async fn index(State(state): State<AppState>, Extension(ctx): Extension<Auth
         .map_err(db_err)?;
         for t in rows {
             let r = coolify_db::records::parse_row(&t).map_err(|_| ApiError::Internal)?;
+            // 4.7.7: a GitHub App shows `accountName()`, the account of its installation.
+            let organization = match p {
+                Provider::Github => github_account_name(&r).map_or(Value::Null, Value::String),
+                _ => r
+                    .get(p.organization_column())
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            };
             out.push(json!({
                 "uuid": r.get("uuid"),
                 "name": r.get("name"),
                 "type": p.slug(),
                 "provider": p.display(),
-                "organization": r.get(p.organization_column()),
+                "organization": organization,
                 "is_connected": is_connected(p, &r),
             }));
         }
@@ -722,6 +780,7 @@ pub async fn show_github(
         "custom_port": row.get("custom_port"),
         "app_id": row.get("app_id"),
         "installation_id": row.get("installation_id"),
+        "installation_account": row.get("installation_account"),
         "client_id": row.get("client_id"),
         "client_secret": if update { secret(&state, &row, "client_secret") } else { None },
         "webhook_secret": if update { secret(&state, &row, "webhook_secret") } else { None },
@@ -741,6 +800,7 @@ pub async fn show_github(
         "is_connected": is_connected(Provider::Github, &row),
         "private_keys": keys.iter().map(|(id, n)| json!({"id": id, "name": n})).collect::<Vec<_>>(),
         "applications": applications_of(&state, &ctx, Provider::Github, id_of(&row)).await?,
+        "has_public_webhook_endpoint": has_public_webhook_endpoint(&endpoints),
         "endpoints": endpoints,
         "manifest_state": manifest_state,
         "installation_path": (update || !has_installation).then(|| installation_path(&row)),
@@ -1486,9 +1546,14 @@ fn redirect(to: &str) -> Response {
 
 /// `redirect()->route(...)->with('error', $message)`: the page shows the flash as a toast.
 fn redirect_with_error(to: &str, message: &str) -> Response {
+    redirect_with_flash(to, "error", message)
+}
+
+/// `redirect()->route(...)->with($kind, $message)`: the page shows the flash as a toast.
+fn redirect_with_flash(to: &str, kind: &str, message: &str) -> Response {
     let sep = if to.contains('?') { '&' } else { '?' };
     redirect(&format!(
-        "{to}{sep}error={}",
+        "{to}{sep}{kind}={}",
         coolify_jobs::gitea::raw_url_encode(message)
     ))
 }
@@ -1633,6 +1698,11 @@ pub async fn github_redirect(
         );
     };
     let team = row.get("team_id").and_then(Value::as_i64).unwrap_or(-1);
+    // 4.7.7 `syncGithubAppOwner()`: the account GitHub registered the App on.
+    let owner = coolify_jobs::github::synced_owner(
+        str_of(&row, "organization"),
+        data.get("owner").unwrap_or(&Value::Null),
+    );
     let now = state.now();
     let stored = format_private_key(&pem);
     let key_name = format!("github-app-{slug}");
@@ -1661,34 +1731,139 @@ pub async fn github_redirect(
     let Ok(key_id) = key_id else {
         return abort(StatusCode::INTERNAL_SERVER_ERROR, "Server Error");
     };
-    let saved = coolify_db::database_parts::update_row(
-        &state.db,
-        "github_apps",
-        id_of(&row),
-        &[
-            ("name", ColumnValue::Text(Some(slug))),
-            ("app_id", ColumnValue::Int(app_id.unwrap_or_default())),
-            ("client_id", ColumnValue::Text(Some(client_id))),
-            (
-                "client_secret",
-                ColumnValue::Text(Some(enc.encrypt_string(&client_secret))),
-            ),
-            (
-                "webhook_secret",
-                ColumnValue::Text(Some(enc.encrypt_string(&webhook_secret))),
-            ),
-            ("private_key_id", ColumnValue::Int(key_id)),
-        ],
-        now,
-    )
-    .await;
+    let mut values = vec![
+        ("name", ColumnValue::Text(Some(slug))),
+        ("app_id", ColumnValue::Int(app_id.unwrap_or_default())),
+        ("client_id", ColumnValue::Text(Some(client_id))),
+        (
+            "client_secret",
+            ColumnValue::Text(Some(enc.encrypt_string(&client_secret))),
+        ),
+        (
+            "webhook_secret",
+            ColumnValue::Text(Some(enc.encrypt_string(&webhook_secret))),
+        ),
+        ("private_key_id", ColumnValue::Int(key_id)),
+    ];
+    let mut owner_mismatch = None;
+    if let Some((organization, warning)) = owner {
+        values.push(("organization", ColumnValue::Text(organization)));
+        owner_mismatch = warning;
+    }
+    let saved =
+        coolify_db::database_parts::update_row(&state.db, "github_apps", id_of(&row), &values, now)
+            .await;
     if saved.is_err() {
         return abort(StatusCode::INTERNAL_SERVER_ERROR, "Server Error");
     }
-    redirect(&format!(
+    let page = format!(
         "/source/github/{}",
         str_of(&row, "uuid").unwrap_or_default()
-    ))
+    );
+    match owner_mismatch {
+        Some(warning) => redirect_with_error(&page, &warning),
+        None => redirect(&page),
+    }
+}
+
+/// `sourceForGithubInstallation()` (4.7.7): one GitHub App can be installed on several accounts.
+/// Each installation is its own source, so an installation on another account must not replace
+/// the installation that applications already use. The uuid of the source that gets the
+/// installation, and whether it is another source than the one being set up.
+async fn source_for_installation(
+    state: &AppState,
+    enc: &coolify_compat::Encrypter,
+    user: &crate::session::WebUser,
+    row: &Record,
+    installation_id: &str,
+    installation: &Value,
+) -> Result<(String, bool), ApiError> {
+    let id: i64 = installation_id.parse().unwrap_or_default();
+    let account = installation
+        .pointer("/account/login")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let deployments = installation
+        .pointer("/permissions/deployments")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let installation_values = |row_id: i64| {
+        (
+            row_id,
+            [
+                ("installation_id", ColumnValue::Int(id)),
+                ("installation_account", ColumnValue::Text(account.clone())),
+                ("deployments", ColumnValue::Text(deployments.clone())),
+            ],
+        )
+    };
+    // `installationReplacesSourceInstallation()`.
+    let current = row
+        .get("installation_id")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
+    let replaces = match current.as_deref() {
+        None | Some("") => true,
+        Some(c) if c == installation_id => true,
+        Some(c) => {
+            let answer = coolify_jobs::github::request_installation(&state.db, enc, row, c)
+                .await
+                .ok();
+            coolify_jobs::github::installation_replaces(answer.as_ref(), installation)
+        }
+    };
+    let own_uuid = str_of(row, "uuid").unwrap_or_default().to_owned();
+    if replaces {
+        let (row_id, values) = installation_values(id_of(row));
+        coolify_db::database_parts::update_row(
+            &state.db,
+            "github_apps",
+            row_id,
+            &values,
+            state.now(),
+        )
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        return Ok((own_uuid, false));
+    }
+    let team = row.get("team_id").and_then(Value::as_i64).unwrap_or(-1);
+    let app_id = row.get("app_id").and_then(Value::as_i64).unwrap_or(-1);
+    let api_url = str_of(row, "api_url").unwrap_or_default();
+    let existing =
+        coolify_db::git_sources::github_installation_source(&state.db, team, api_url, app_id, id)
+            .await
+            .map_err(|_| ApiError::Internal)?;
+    if let Some(existing) = existing {
+        let (row_id, values) = installation_values(id_of(&existing));
+        coolify_db::database_parts::update_row(
+            &state.db,
+            "github_apps",
+            row_id,
+            &values,
+            state.now(),
+        )
+        .await
+        .map_err(|_| ApiError::Internal)?;
+        let uuid = str_of(&existing, "uuid").unwrap_or_default().to_owned();
+        return Ok((uuid.clone(), uuid != own_uuid));
+    }
+    // `$user->can('makeSystemWide', GithubApp::class)`.
+    let system_wide = row.get("is_system_wide").and_then(Value::as_bool) == Some(true)
+        && can_access_system_resources(state, user.user_id).await?;
+    let uuid = coolify_domain::new_public_id();
+    coolify_db::git_sources::replicate_github_app(
+        &state.db,
+        id_of(row),
+        &uuid,
+        system_wide,
+        id,
+        account.as_deref(),
+        deployments.as_deref(),
+        state.now(),
+    )
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    Ok((uuid, true))
 }
 
 /// `Webhook\Github::install()`.
@@ -1743,29 +1918,30 @@ pub async fn github_install(
         "/source/github/{}",
         str_of(&row, "uuid").unwrap_or_default()
     );
-    if let Some(reason) =
-        coolify_jobs::github::installation_verification_error(&state.db, enc, &row, &installation)
-            .await
-    {
-        tracing::warn!(github_app_id = id_of(&row), installation_id = %installation, reason = %reason, "GitHub App installation could not be verified.");
-        return redirect_with_error(
+    let verified =
+        coolify_jobs::github::verified_installation(&state.db, enc, &row, &installation).await;
+    let details = match verified {
+        Ok(details) => details,
+        Err(reason) => {
+            tracing::warn!(github_app_id = id_of(&row), installation_id = %installation, reason = %reason, "GitHub App installation could not be verified.");
+            return redirect_with_error(
+                &page,
+                &format!("GitHub App installation could not be verified: {reason}"),
+            );
+        }
+    };
+    let (uuid, other_source) =
+        match source_for_installation(&state, enc, &user, &row, &installation, &details).await {
+            Ok(r) => r,
+            Err(_) => return abort(StatusCode::INTERNAL_SERVER_ERROR, "Server Error"),
+        };
+    let page = format!("/source/github/{uuid}");
+    if other_source {
+        return redirect_with_flash(
             &page,
-            &format!("GitHub App installation could not be verified: {reason}"),
+            "success",
+            "Added a new source for this installation. Each account that installs the GitHub App has its own source.",
         );
-    }
-    let saved = coolify_db::database_parts::update_row(
-        &state.db,
-        "github_apps",
-        id_of(&row),
-        &[(
-            "installation_id",
-            ColumnValue::Int(installation.parse().unwrap_or_default()),
-        )],
-        state.now(),
-    )
-    .await;
-    if saved.is_err() {
-        return abort(StatusCode::INTERNAL_SERVER_ERROR, "Server Error");
     }
     redirect(&page)
 }
@@ -1919,4 +2095,57 @@ pub async fn gitea_redirect(
     Query(q): QueryMap,
 ) -> Response {
     oauth_redirect(state, headers, q, Provider::Gitea).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoints(fqdn: Option<&str>, ipv4: Option<&str>, app_url: &str) -> Value {
+        json!({"fqdn": fqdn, "ipv4": ipv4, "ipv6": null, "app_url": app_url})
+    }
+
+    #[test]
+    fn warns_when_github_cannot_reach_the_instance() {
+        assert!(has_public_webhook_endpoint(&endpoints(
+            Some("https://coolify.example.com"),
+            None,
+            "http://localhost"
+        )));
+        assert!(has_public_webhook_endpoint(&endpoints(
+            None,
+            Some("http://203.0.114.10:8000"),
+            "http://localhost"
+        )));
+        assert!(!has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://localhost:8000"
+        )));
+        assert!(!has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://app.localhost"
+        )));
+        assert!(!has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://192.168.1.5:8000"
+        )));
+        assert!(!has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://[::1]:8000"
+        )));
+        assert!(has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://8.8.8.8:8000"
+        )));
+        assert!(has_public_webhook_endpoint(&endpoints(
+            None,
+            None,
+            "http://coolify.example.com"
+        )));
+    }
 }

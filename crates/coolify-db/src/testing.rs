@@ -1,5 +1,5 @@
 //! Per-test databases loaded with an upstream baseline schema (default: Coolify
-//! v4.7.5, built as the v4.6.0 dump plus `bootstrap::MIGRATIONS`, which is what
+//! v4.7.9, built as the v4.6.0 dump plus `bootstrap::MIGRATIONS`, which is what
 //! `coolify-rs boot` does on an empty database; v4.6.0, v4.5.3 and upstream `main` @
 //! b5823c7 are kept to test the upgrade of databases created by earlier coolify-rs
 //! builds, 4.5.0 to test older databases).
@@ -19,7 +19,7 @@ use sqlx::{Connection, Executor, PgConnection};
 use crate::{Db, DbConfig};
 
 /// The dump [`TestDb::new`] loads before it applies `bootstrap::MIGRATIONS`: Coolify v4.6.0 until
-/// a v4.7.5 dump is captured (then this is that dump, and the migrations are all listed).
+/// a v4.7.9 dump is captured (then this is that dump, and the migrations are all listed).
 pub const BASELINE_SCHEMA: &str =
     include_str!("../../../compat/baseline/upstream-4.6.0-schema.sql");
 pub const BASELINE_MIGRATIONS: &str =
@@ -63,7 +63,7 @@ fn with_database(url: &str, name: &str) -> String {
 }
 
 impl TestDb {
-    /// Creates a fresh database with the current upstream schema (Coolify v4.7.5: the baseline
+    /// Creates a fresh database with the current upstream schema (Coolify v4.7.9: the baseline
     /// dump, its migrations table, then `bootstrap::MIGRATIONS`), and `seed_sql` applied.
     pub async fn new(seed_sql: &str) -> Self {
         Self::create(BASELINE_SCHEMA, BASELINE_MIGRATIONS, true, seed_sql).await

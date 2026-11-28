@@ -26,6 +26,11 @@ static WRONG_DIGEST_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| re(r"(?i):sha2
 static NAME_AT_DIGEST: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)\A(.+)@sha256:([a-f0-9]{64})\z"));
 static OFFICIAL_REPOSITORY: LazyLock<Regex> = LazyLock::new(|| re(r"\Alibrary/[^/]+\z"));
+/// v4.7.9: `name:tag@digest`.
+static TAG_AND_DIGEST: LazyLock<Regex> = LazyLock::new(|| re(r"\A([^@]+):([^:/@]+)(@[^@]+)\z"));
+/// v4.7.9: the repository of a GitLab dependency proxy reference.
+static DEPENDENCY_PROXY: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\A(?:[^/]+/)+dependency_proxy/containers/([^/]+(?:/[^/]+)*)\z"));
 
 /// Laravel `blank()` of a string.
 fn blank(value: &str) -> bool {
@@ -87,6 +92,19 @@ pub struct ImageRef {
 impl ImageRef {
     /// `ImageRef::parse($ref)`.
     pub fn parse(reference: &str) -> Result<Self, InvalidImageRef> {
+        // v4.7.9: Docker reads `name:tag@digest` by its digest alone, so the tag only has to be
+        // valid.
+        let without_tag;
+        let reference = match TAG_AND_DIGEST.captures(reference) {
+            Some(c) => {
+                if !Self::is_valid_tag(&c[2]) {
+                    return Err(InvalidImageRef("Invalid image tag."));
+                }
+                without_tag = format!("{}{}", &c[1], &c[3]);
+                without_tag.as_str()
+            }
+            None => reference,
+        };
         if reference.is_empty() || !passes_docker_image_format(reference) {
             return Err(InvalidImageRef("Invalid image reference."));
         }
@@ -156,6 +174,29 @@ impl ImageRef {
             registry: self.registry.clone(),
             repository: self.repository.clone(),
             tag: Some(tag.to_owned()),
+            digest: None,
+        })
+    }
+
+    /// v4.7.9 `dockerHubUpstream()`: the Docker Hub image behind a GitLab dependency proxy
+    /// reference (`gitlab.example.com/group/dependency_proxy/containers/redis` →
+    /// `docker.io/library/redis`), with the same tag. The proxy has no tag list, so the tags are
+    /// read upstream. `None` for every other reference.
+    pub fn docker_hub_upstream(&self) -> Option<Self> {
+        if self.registry == "docker.io" {
+            return None;
+        }
+        let captures = DEPENDENCY_PROXY.captures(&self.repository)?;
+        let image = &captures[1];
+        let repository = if image.contains('/') {
+            image.to_owned()
+        } else {
+            format!("library/{image}")
+        };
+        Some(Self {
+            registry: "docker.io".to_owned(),
+            repository,
+            tag: self.tag.clone(),
             digest: None,
         })
     }
@@ -282,6 +323,10 @@ mod tests {
         ] {
             assert!(ImageRef::parse(bad).is_err(), "{bad}");
         }
+        // A bad or empty tag before a digest.
+        for bad in [format!("nginx:$(id)@{DIGEST}"), format!("nginx:@{DIGEST}")] {
+            assert!(ImageRef::parse(&bad).is_err(), "{bad}");
+        }
         assert_eq!(
             ImageRef::parse(""),
             Err(InvalidImageRef("Invalid image reference."))
@@ -290,6 +335,68 @@ mod tests {
             parsed("nginx").with_tag("bad tag"),
             Err(InvalidImageRef("Invalid image tag."))
         );
+    }
+
+    #[test]
+    fn reads_a_tag_and_digest_reference_by_its_digest() {
+        for (input, registry, repository, short) in [
+            ("redis:7-alpine", "docker.io", "library/redis", "redis"),
+            (
+                "localhost:5000/team/app:1.2",
+                "localhost:5000",
+                "team/app",
+                "localhost:5000/team/app",
+            ),
+            (
+                "localhost:5000/team/app",
+                "localhost:5000",
+                "team/app",
+                "localhost:5000/team/app",
+            ),
+        ] {
+            let r = parsed(&format!("{input}@{DIGEST}"));
+            assert_eq!(r.registry, registry, "{input}");
+            assert_eq!(r.repository, repository, "{input}");
+            assert_eq!(r.tag, None, "{input}");
+            assert_eq!(r.digest.as_deref(), Some(DIGEST), "{input}");
+            assert_eq!(r.to_string(), format!("{short}@{DIGEST}"), "{input}");
+        }
+    }
+
+    #[test]
+    fn maps_a_gitlab_dependency_proxy_reference_to_its_docker_hub_image() {
+        for (input, upstream) in [
+            (
+                "gitlab.example.com/group/dependency_proxy/containers/redis:7.4",
+                "redis:7.4",
+            ),
+            (
+                "gitlab.example.com/group/dependency_proxy/containers/library/redis:7.4",
+                "redis:7.4",
+            ),
+            (
+                "gitlab.example.com/group/dependency_proxy/containers/temporalio/server:1.30.9",
+                "temporalio/server:1.30.9",
+            ),
+            (
+                "gitlab.example.com:443/group/sub/dependency_proxy/containers/postgres",
+                "postgres",
+            ),
+        ] {
+            assert_eq!(
+                parsed(input).docker_hub_upstream().map(|r| r.to_string()),
+                Some(upstream.to_owned()),
+                "{input}"
+            );
+        }
+        for input in [
+            "redis:7.4",
+            "ghcr.io/acme/api:1.0",
+            "gitlab.example.com:5050/group/api:1.0",
+            "gitlab.example.com/group/dependency_proxy/other/redis",
+        ] {
+            assert_eq!(parsed(input).docker_hub_upstream(), None, "{input}");
+        }
     }
 
     #[test]

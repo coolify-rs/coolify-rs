@@ -602,6 +602,9 @@
                             {#if item.arm_only}
                               <span class="command-palette-arch-badge" title="This service only supports ARM64/aarch64 architecture">ARM only</span>
                             {/if}
+                            {#if item.outdated}
+                              <span class="command-palette-arch-badge" title="The image of this service has not been updated in the last 2 months">Outdated</span>
+                            {/if}
                             {#if item.quickcommand}
                               <span class="command-palette-quickcommand">{item.quickcommand.replace(/^\(type:\s*/i, '').replace(/\)$/, '')}</span>
                             {/if}

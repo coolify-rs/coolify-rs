@@ -437,7 +437,8 @@ async fn backup_database(jobs: &Jobs) -> Result<(), String> {
     let Some((backup, _)) = backup.filter(|(_, on)| enabled && *on == Some(true)) else {
         return Ok(());
     };
-    jobs.run_database_backup(backup).await;
+    // `$job->beforeUpdate = true`: the notifications name the update as the trigger.
+    jobs.run_database_backup_before_update(backup).await;
     let execution: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT status::text, message::text FROM scheduled_database_backup_executions \
          WHERE scheduled_database_backup_id = $1 ORDER BY id DESC LIMIT 1",

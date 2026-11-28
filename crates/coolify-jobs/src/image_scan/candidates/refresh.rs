@@ -350,24 +350,27 @@ pub fn message_on(scan: &ImageScanRow, base: bool, server_name: Option<&str>) ->
                 .to_owned(),
         ),
         "auth_required" => Some(format!(
-            "Coolify cannot read the tags of {name}. Log in to {} on {server}.",
+            "Cannot read the tags of {name}. Log in to {} on {server}.",
             image.registry
         )),
-        "failed" => {
-            let daily_limit = result
+        "failed" => Some(
+            match result
                 .and_then(|result| result.get("error"))
                 .and_then(Value::as_str)
-                == Some("daily_limit");
-            Some(if daily_limit {
-                format!(
-                    "Coolify reached the daily limit of version checks on {server}. It checks again tomorrow."
-                )
-            } else {
-                format!(
+            {
+                Some("daily_limit") => format!(
+                    "Daily limit of version checks reached on {server}. Coolify checks again tomorrow."
+                ),
+                // v4.7.9: the server does not trust the certificate of the registry.
+                Some("registry_tls") => format!(
+                    "Untrusted certificate on {}. Install its CA on {server}.",
+                    image.registry
+                ),
+                _ => format!(
                     "Coolify could not check for newer versions of {name}. It tries again tomorrow."
-                )
-            })
-        }
+                ),
+            },
+        ),
         _ => None,
     }
 }
@@ -566,6 +569,11 @@ impl RegistryState {
             }
         }
     }
+}
+
+/// v4.7.9 `$result['tls']`: the tool of the step failed on TLS (`coolify-scan-tls {step}`).
+fn failed_on_tls(result: &StepResult, step: &str) -> bool {
+    result.parsed.tls.iter().any(|s| s == step)
 }
 
 /// A registry command of [`Check::registry`].
@@ -879,7 +887,7 @@ impl<B: Backend> Check<B> {
         let is_version = tag_selector::is_version(&tag);
         let mut selected = Selection::default();
         if is_version {
-            let Some(tags) = self.registry(&image, RegistryCall::Tags).await? else {
+            let Some(tags) = self.tags(&image).await? else {
                 return Ok(self.failure());
             };
             let tags = tag_lines(&tags);
@@ -1085,7 +1093,7 @@ impl<B: Backend> Check<B> {
             ));
         }
 
-        let Some(tags) = self.registry(&image, RegistryCall::Tags).await? else {
+        let Some(tags) = self.tags(&image).await? else {
             return Ok(self.base_failure(None, None));
         };
         let tags = tag_lines(&tags);
@@ -1324,7 +1332,8 @@ impl<B: Backend> Check<B> {
             .run_step(
                 &create,
                 "sbom",
-                scan_image::sbom_step_timeout(&self.commands.host),
+                // v4.7.9: a registry SBOM has no `docker save`.
+                scan_image::registry_sbom_step_timeout(&self.commands.host),
             )
             .await;
         let packages = match created {
@@ -1391,6 +1400,25 @@ impl<B: Backend> Check<B> {
         Ok(self.backend.has_disk_space(&self.commands, size).await)
     }
 
+    /// v4.7.9 `tags()`: the tag list of the image. A GitLab dependency proxy has none, so its
+    /// tags are read anonymously from the Docker Hub image behind it; a failure there is a
+    /// registry error, never a missing login.
+    async fn tags(&mut self, image: &ImageRef) -> Result<Option<String>, Stop> {
+        let Some(upstream) = image.docker_hub_upstream() else {
+            return self.registry(image, RegistryCall::Tags).await;
+        };
+        let commands = self.commands.tags(&upstream.qualified_name(), None)?;
+        let result = self
+            .backend
+            .run_step(&commands, RegistryCall::Tags.step(), TIMEOUT_REGISTRY)
+            .await;
+        if let Some(result) = result.filter(|result| result.code == 0) {
+            return Ok(Some(scan_image::read_payload(&result).0));
+        }
+        self.fail("registry");
+        Ok(None)
+    }
+
     /// `digest($tag)`: the registry digest of a tag of the image.
     async fn digest(&mut self, image: &ImageRef, tag: &str) -> Result<Option<String>, Stop> {
         let payload = self.registry(image, RegistryCall::Digest(tag)).await?;
@@ -1428,6 +1456,13 @@ impl<B: Backend> Check<B> {
             .backend
             .run_step(&commands, call.step(), TIMEOUT_REGISTRY)
             .await;
+        // v4.7.9: a TLS failure (an untrusted registry certificate) is not a missing login.
+        if result.as_ref().is_some_and(|r| {
+            r.code != 0 && !EXIT_TIMEOUT.contains(&r.code) && failed_on_tls(r, call.step())
+        }) {
+            self.fail("registry_tls");
+            return Ok(None);
+        }
         match self.registry.after_first_call(result.as_ref()) {
             FirstCall::Payload(payload) => return Ok(Some(payload)),
             FirstCall::Failed => {
@@ -1448,6 +1483,13 @@ impl<B: Backend> Check<B> {
             .backend
             .run_step(&commands, call.step(), TIMEOUT_REGISTRY)
             .await;
+        if result
+            .as_ref()
+            .is_some_and(|r| r.code != 0 && failed_on_tls(r, call.step()))
+        {
+            self.fail("registry_tls");
+            return Ok(None);
+        }
         let payload = self.registry.after_second_call(result.as_ref());
         if payload.is_none() {
             self.fail("registry");
@@ -2413,13 +2455,13 @@ mod tests {
         assert_eq!(
             message_on(&row, false, Some("server-1")).as_deref(),
             Some(
-                "Coolify reached the daily limit of version checks on server-1. It checks again tomorrow."
+                "Daily limit of version checks reached on server-1. Coolify checks again tomorrow."
             )
         );
         assert_eq!(
             message(&row, false).as_deref(),
             Some(
-                "Coolify reached the daily limit of version checks on the server. It checks again tomorrow."
+                "Daily limit of version checks reached on the server. Coolify checks again tomorrow."
             )
         );
     }
@@ -2481,9 +2523,7 @@ mod tests {
         assert!(check.backend.configs.is_empty());
         assert_eq!(
             message_on(&stored(&scan, &outcome, None), false, Some("server-1")).as_deref(),
-            Some(
-                "Coolify cannot read the tags of ghcr.io/acme/api. Log in to ghcr.io on server-1."
-            )
+            Some("Cannot read the tags of ghcr.io/acme/api. Log in to ghcr.io on server-1.")
         );
     }
 
@@ -2949,7 +2989,7 @@ mod tests {
                 )
                 .as_deref(),
                 Some(
-                    "Coolify reached the daily limit of version checks on server-1. It checks again tomorrow."
+                    "Daily limit of version checks reached on server-1. Coolify checks again tomorrow."
                 )
             );
         }
@@ -3292,9 +3332,7 @@ mod tests {
         with(&mut scan, "auth_required", json!("registry_auth"));
         assert_eq!(
             message(&scan, false).as_deref(),
-            Some(
-                "Coolify cannot read the tags of ghcr.io/acme/api. Log in to ghcr.io on the server."
-            )
+            Some("Cannot read the tags of ghcr.io/acme/api. Log in to ghcr.io on the server.")
         );
         with(&mut scan, "failed", json!("registry"));
         assert_eq!(
@@ -3310,7 +3348,7 @@ mod tests {
         assert_eq!(message(&scan, false), None);
         assert_eq!(
             message_on(&scan, true, Some("server-1")).as_deref(),
-            Some("Coolify cannot read the tags of node. Log in to docker.io on server-1.")
+            Some("Cannot read the tags of node. Log in to docker.io on server-1.")
         );
         // An image reference that cannot be read has no message.
         scan.image_ref = "Not An Image".to_owned();

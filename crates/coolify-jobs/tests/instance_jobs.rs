@@ -583,6 +583,33 @@ async fn stuck_resources_go_and_attached_ones_stay() {
     );
 }
 
+/// v4.7.9: a deleted server goes after 24 hours; a newer one can still wait for its
+/// `DeleteServer` job.
+#[tokio::test]
+async fn stuck_servers_go_a_day_after_their_delete() {
+    let (t, jobs, _endpoint, _dir) = setup().await;
+    let db = &t.db;
+    sqlx::raw_sql(
+        "INSERT INTO servers (id, uuid, name, ip, team_id, private_key_id, deleted_at) VALUES \
+         (50, 'old-deleted', 'old', '10.0.0.50', 1, 1, (now() AT TIME ZONE 'UTC') - interval '25 hours'), \
+         (51, 'new-deleted', 'new', '10.0.0.51', 1, 1, (now() AT TIME ZONE 'UTC') - interval '1 hour');",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    kernel::run_job(&jobs, KernelJob::CleanupStuckedResources, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        count(db, "SELECT count(*) FROM servers WHERE id = 50").await,
+        0
+    );
+    assert_eq!(
+        count(db, "SELECT count(*) FROM servers WHERE id = 51").await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn certificates_near_their_end_are_selected() {
     let (t, _jobs, _endpoint, _dir) = setup().await;
@@ -930,4 +957,51 @@ async fn pull_request_comments_go_to_the_source_of_the_application() {
         .await,
         1
     );
+}
+
+/// v4.7.9 `fail_deployments_of_stopped_workers()` (CleanupInstanceStuffsJob): a reserved
+/// deployment without an update for longer than the deployment timeout of its server and ten
+/// minutes fails; a newer one, one that waits for a worker, and one this process runs stay.
+#[tokio::test]
+async fn deployments_of_stopped_workers_fail() {
+    let (t, jobs, _endpoint, _dir) = setup().await;
+    let db = &t.db;
+    sqlx::raw_sql(
+        "UPDATE server_settings SET dynamic_timeout = 600 WHERE server_id = 1; \
+         INSERT INTO application_deployment_queues (id, deployment_uuid, application_id, server_id, status, horizon_job_worker, updated_at) VALUES \
+           (11, 'stopped', '1', 1, 'in_progress', 'host-a', now() - interval '30 minutes'), \
+           (12, 'recent', '1', 1, 'in_progress', 'host-a', now() - interval '15 minutes'), \
+           (13, 'waiting', '1', 1, 'in_progress', NULL, now() - interval '3 hours'), \
+           (14, 'running-here', '1', 1, 'in_progress', 'host-a', now() - interval '3 hours');",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let _running = coolify_jobs::applications::stopped_workers::RunningDeployment::start(14);
+
+    assert_eq!(jobs.fail_deployments_of_stopped_workers().await.unwrap(), 1);
+
+    let statuses: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT id, status::text, finished_at IS NOT NULL FROM application_deployment_queues WHERE id BETWEEN 11 AND 14 ORDER BY id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (11, "failed".to_owned(), true),
+            (12, "in_progress".to_owned(), false),
+            (13, "in_progress".to_owned(), false),
+            (14, "in_progress".to_owned(), false),
+        ]
+    );
+    let logs: String =
+        sqlx::query_scalar("SELECT logs FROM application_deployment_queues WHERE id = 11")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(logs.contains(coolify_jobs::applications::stopped_workers::STOPPED_WORKER_REASON));
+    // A deployment that is no longer in progress is not failed again.
+    assert_eq!(jobs.fail_deployments_of_stopped_workers().await.unwrap(), 0);
 }

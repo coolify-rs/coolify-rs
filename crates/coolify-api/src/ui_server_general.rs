@@ -861,7 +861,11 @@ async fn unmanaged(
         let out = match jobs
             .instant_remote(
                 &s,
-                &["docker ps -a --format '{{json .}}'".to_string()],
+                // v4.7.9 `loadAllContainers()` / `loadUnmanagedContainers()`: bounded by `remoteCommandWithTimeout(..., 30)`.
+                &[coolify_remote::shell::with_timeout(
+                    "docker ps -a --format '{{json .}}'",
+                    30,
+                )],
                 true,
                 "server.resources.unmanaged",
             )

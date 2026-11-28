@@ -1078,6 +1078,19 @@ pub async fn successful_local_executions(
     rows(texts, "scheduled_database_backup_executions")
 }
 
+/// `$backup->executions()->whereNotNull('database_name')->value('database_name')`: the name of the
+/// newest execution that has one (the relation sorts by `created_at` descending).
+pub async fn newest_execution_database_name(db: &Db, backup_id: i64) -> DbResult<Option<String>> {
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT database_name FROM scheduled_database_backup_executions \
+         WHERE scheduled_database_backup_id = $1 AND database_name IS NOT NULL \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(backup_id)
+    .fetch_optional(db.pool())
+    .await?)
+}
+
 pub async fn executions_by_ids(db: &Db, backup_id: i64, ids: &[i64]) -> DbResult<Vec<Record>> {
     let texts: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(e)::text FROM scheduled_database_backup_executions e \

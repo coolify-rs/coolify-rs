@@ -391,16 +391,30 @@ async fn zone_positions(
     Ok(ok(json!({"positions": saved})).into_response())
 }
 
+/// `$token->can('root') || $token->can('write')` of the canvas controllers' `canEdit()`.
+pub(crate) fn token_writes(ctx: &AuthCtx) -> bool {
+    ctx.abilities.can(Ability::Root) || ctx.abilities.can(Ability::Write)
+}
+
+/// `canEdit()` (4.7.7): users with write access and a write token move cards and draw links.
+pub(crate) fn can_edit(ctx: &AuthCtx, has_write_access: bool) -> bool {
+    has_write_access && token_writes(ctx)
+}
+
 async fn projects_canvas(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
     headers: HeaderMap,
 ) -> ApiResult {
+    // 4.7.7: `allowsTeamWide($user, AccessLevel::Write, $teamId)` instead of a team admin.
     let p = graph::projects_payload(
         &state,
         ctx.team_id,
         ctx.can_read_sensitive,
-        ctx.is_team_admin(),
+        can_edit(
+            &ctx,
+            ctx.allows_team_wide(coolify_domain::AccessLevel::Write),
+        ),
         &base(&headers),
     )
     .await?;
@@ -416,11 +430,16 @@ async fn project_canvas(
     let Some(project) = db::project_by_uuid(&state.db, ctx.team_id, &uuid).await? else {
         return Ok(message(StatusCode::NOT_FOUND, "Project not found."));
     };
+    // 4.7.7: `can('update', $project)`.
+    let writes = ctx.can(
+        coolify_domain::AccessLevel::Write,
+        &coolify_domain::Target::project(int(&project, "id")),
+    );
     let p = graph::project_payload(
         &state,
         &project,
         ctx.can_read_sensitive,
-        ctx.is_team_admin(),
+        can_edit(&ctx, writes),
         &base(&headers),
     )
     .await?;
@@ -505,12 +524,17 @@ async fn environment_canvas(
         Ok(found) => found,
         Err(r) => return Ok(r),
     };
+    // 4.7.7: `can('update', $environment)`.
+    let writes = ctx.can(
+        coolify_domain::AccessLevel::Write,
+        &coolify_domain::Target::environment(int(&env, "id")),
+    );
     let p = graph::environment_payload(
         &state,
         &project,
         &env,
         ctx.can_read_sensitive,
-        ctx.is_team_admin(),
+        can_edit(&ctx, writes),
         &base(&headers),
     )
     .await?;
@@ -886,7 +910,11 @@ async fn server_containers(
         let out = jobs
             .instant_remote(
                 &server,
-                &["docker ps -a --format '{{json .}}'".to_string()],
+                // v4.7.9 `loadAllContainers()` / `loadUnmanagedContainers()`: bounded by `remoteCommandWithTimeout(..., 30)`.
+                &[coolify_remote::shell::with_timeout(
+                    "docker ps -a --format '{{json .}}'",
+                    30,
+                )],
                 true,
                 "server.canvas.containers",
             )

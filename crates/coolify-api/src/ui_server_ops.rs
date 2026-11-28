@@ -461,14 +461,25 @@ async fn images(
     if !coolify_jobs::server::ServerInfo::from_row(&s).is_functional() {
         return Ok(ok(json!({"images": [], "usage": null})).into_response());
     }
-    let run = async |command: &str| {
-        jobs.instant_remote(&s, &[command.to_string()], false, "server.images")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+    // v4.7.9: each docker command is bounded by `remoteCommandWithTimeout(..., 30)` and the
+    // local wait is 45 seconds.
+    let srv = coolify_jobs::server_ops::Srv::from_row(jobs, s.clone());
+    let bounded = |command: &str| coolify_remote::shell::with_timeout(command, 30);
+    let run = async |command: String| {
+        srv.run_timeout(
+            &[command],
+            "server.images",
+            std::time::Duration::from_secs(45),
+        )
+        .await
+        .unwrap_or_default()
     };
-    let inspect = run("docker ps -a --no-trunc --format '{{.ID}}' | xargs -r docker container inspect --format '{{.Image}}#{{.Name}}' 2>/dev/null || true").await;
+    let inspect = run(format!(
+        "{} | xargs -r {} 2>/dev/null || true",
+        bounded("docker ps -a --no-trunc --format '{{.ID}}'"),
+        bounded("docker container inspect --format '{{.Image}}#{{.Name}}'")
+    ))
+    .await;
     let mut used: std::collections::HashMap<String, Vec<String>> = Default::default();
     for line in inspect.lines() {
         if let Some((image, name)) = line.trim().split_once('#')
@@ -480,7 +491,7 @@ async fn images(
         }
     }
     used.values_mut().for_each(|v| v.sort());
-    let listed = run("docker image ls --no-trunc --format '{{json .}}'").await;
+    let listed = run(bounded("docker image ls --no-trunc --format '{{json .}}'")).await;
     let mut items = Vec::new();
     for line in listed.lines() {
         let Ok(image) = serde_json::from_str::<Value>(line.trim()) else {
@@ -515,7 +526,7 @@ async fn images(
             "containers": used.get(&id).cloned().unwrap_or_default(),
         }));
     }
-    let df = run("docker system df --format '{{json .}}'").await;
+    let df = run(bounded("docker system df --format '{{json .}}'")).await;
     let usage = df
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())

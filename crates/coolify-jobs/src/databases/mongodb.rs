@@ -6,8 +6,8 @@ use serde_json::Value;
 
 use super::StartContext;
 use super::common::{
-    CONFIGURATION_DIR, b64, ca_mount, cpuset, database_labels, finish_commands, healthcheck,
-    limits, networks, php_filled, ports, volume_entries,
+    CONFIGURATION_DIR, b64, ca_mount, cpuset, database_labels, finish_commands,
+    health_check_port_arguments, healthcheck, limits, networks, php_filled, ports, volume_entries,
 };
 use super::env::{add_coolify_variables, has_key};
 
@@ -16,14 +16,23 @@ fn json_string(v: &str) -> String {
     coolify_compat::php_json::encode(&Value::String(v.to_owned())).replace("\\/", "/")
 }
 
-/// `health_check_shell_command`: the shell's ping, each word `escapeshellarg`ed.
-fn health_shell(legacy: bool, uuid: &str, ssl: bool, ssl_mode: Option<&str>) -> String {
+/// `health_check_shell_command`: the shell's ping, each word `escapeshellarg`ed. v4.7.9: on the
+/// port of a custom `mongod.conf` (`healthCheckPortArguments($this->database->mongo_conf, '--port')`).
+fn health_shell(
+    legacy: bool,
+    uuid: &str,
+    ssl: bool,
+    ssl_mode: Option<&str>,
+    mongo_conf: Option<&str>,
+) -> String {
+    let port = health_check_port_arguments(mongo_conf, "--port");
     let mut words: Vec<&str> = vec![
         if legacy { "mongo" } else { "mongosh" },
         "--quiet",
         "--host",
         uuid,
     ];
+    words.extend(port.iter().map(String::as_str));
     if ssl {
         words.extend([
             if legacy { "--ssl" } else { "--tls" },
@@ -112,8 +121,20 @@ pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
 
     let test = format!(
         "if command -v mongosh >/dev/null 2>&1; then {}; else {}; fi",
-        health_shell(false, name, d.bool("enable_ssl"), d.str("ssl_mode")),
-        health_shell(true, name, d.bool("enable_ssl"), d.str("ssl_mode"))
+        health_shell(
+            false,
+            name,
+            d.bool("enable_ssl"),
+            d.str("ssl_mode"),
+            d.str("mongo_conf")
+        ),
+        health_shell(
+            true,
+            name,
+            d.bool("enable_ssl"),
+            d.str("ssl_mode"),
+            d.str("mongo_conf")
+        )
     );
     let mut service = PhpValue::map([
         ("image", PhpValue::from(s("image"))),
@@ -162,6 +183,12 @@ pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
     commands.push(format!(
         "echo '{}' | base64 -d | tee {dir}/docker-entrypoint-initdb.d/01-default-database.js > /dev/null",
         b64(&content)
+    ));
+    // v4.7.9: the entrypoint lists and reads the init directory as the mongodb user; a strict
+    // server umask hides it.
+    commands.push(format!("chmod 755 {dir}/docker-entrypoint-initdb.d"));
+    commands.push(format!(
+        "chmod 644 {dir}/docker-entrypoint-initdb.d/01-default-database.js"
     ));
     volumes.push(PhpValue::map([
         ("type", PhpValue::from("bind")),

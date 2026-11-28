@@ -1078,6 +1078,13 @@ async fn add(
         .get("value")
         .and_then(Value::as_str)
         .map(|v| without_edge_whitespace(v).to_owned());
+    // 4.7.7 `EnvironmentVariable::saving`: no value with a NUL byte (`handleError()` toasts it).
+    if value.as_deref().is_some_and(|v| v.contains('\0')) {
+        return Ok(toast_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            crate::validation::NUL_IN_VALUE,
+        ));
+    }
     let cipher = value.as_deref().map(|v| enc.encrypt_serialized(v));
     let n = NewEnv {
         morph: &res.morph,
@@ -1222,11 +1229,19 @@ pub fn parse_env_format(contents: &str) -> Vec<(String, String, Option<String>)>
                 }
                 None => value = inner.to_owned(),
             }
-        } else if let Some(m) = UNQUOTED_COMMENT.find(rest) {
-            remainder = &rest[m.start()..];
-            value = rest[..m.start()].trim_end().to_owned();
         } else {
-            value = rest.to_owned();
+            let unquoted = match UNQUOTED_COMMENT.find(rest) {
+                Some(m) => {
+                    remainder = &rest[m.start()..];
+                    &rest[..m.start()]
+                }
+                None => rest,
+            };
+            // v4.7.9 (f73cbb972): like a .env file, an unquoted value loses its edge whitespace.
+            // Quotes keep it.
+            value = unquoted
+                .trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
+                .to_owned();
         }
         let comment = remainder
             .find('#')
@@ -1301,7 +1316,7 @@ async fn update_or_create(
     res: &Res,
     is_preview: bool,
     variables: &[Parsed],
-) -> Result<usize, ApiError> {
+) -> Result<Result<usize, &'static str>, ApiError> {
     let enc = state.encrypter.as_ref().ok_or(ApiError::Internal)?;
     let mut count = 0;
     for parsed in variables {
@@ -1328,6 +1343,10 @@ async fn update_or_create(
             let mut changed: Vec<&str> = Vec::new();
             let mut changes = Map::new();
             if current.as_deref() != Some(value.as_str()) {
+                // 4.7.7 `EnvironmentVariable::saving`: the save stops at a value with a NUL byte.
+                if current.as_deref() != Some(trimmed) && trimmed.contains('\0') {
+                    return Ok(Err(crate::validation::NUL_IN_VALUE));
+                }
                 values.push(("value", C::Text(Some(enc.encrypt_serialized(trimmed)))));
                 if current.as_deref() != Some(trimmed) {
                     changed.push("value");
@@ -1397,6 +1416,9 @@ async fn update_or_create(
             }
         }
         if is_new {
+            if without_edge_whitespace(value).contains('\0') {
+                return Ok(Err(crate::validation::NUL_IN_VALUE));
+            }
             let cipher = enc.encrypt_serialized(without_edge_whitespace(value));
             let n = NewEnv {
                 morph: &res.morph,
@@ -1420,7 +1442,7 @@ async fn update_or_create(
             count += 1;
         }
     }
-    Ok(count)
+    Ok(Ok(count))
 }
 
 /// `updateOrder`.
@@ -1483,14 +1505,20 @@ async fn bulk(
         Ok(n) => changes_made |= n > 0,
         Err(key) => error = Some(key),
     }
-    changes_made |= update_or_create(&state, &ctx, &meta, &res, false, &variables).await? > 0;
+    // A value with a NUL byte stops the save there (`handleError()` toasts the message).
+    match update_or_create(&state, &ctx, &meta, &res, false, &variables).await? {
+        Ok(n) => changes_made |= n > 0,
+        Err(m) => return Ok(toast_error(StatusCode::UNPROCESSABLE_ENTITY, m)),
+    }
     if preview {
         match delete_removed(&state, &res, true, &preview_variables).await? {
             Ok(n) => changes_made |= n > 0,
             Err(key) => error = Some(key),
         }
-        changes_made |=
-            update_or_create(&state, &ctx, &meta, &res, true, &preview_variables).await? > 0;
+        match update_or_create(&state, &ctx, &meta, &res, true, &preview_variables).await? {
+            Ok(n) => changes_made |= n > 0,
+            Err(m) => return Ok(toast_error(StatusCode::UNPROCESSABLE_ENTITY, m)),
+        }
     }
     update_order(&state, &res, false, &variables).await?;
     if preview {
@@ -1608,8 +1636,16 @@ pub fn snake(s: &str) -> String {
 /// saved before exact escaping keeps the old escaping, except on a service or an application when
 /// its old line is one Docker Compose cannot read, or when the resource parses its Compose file
 /// and the old parser wrote the stored value into the container.
-fn uses_exact_escaping(res: &Res, r: &Record, resolved: Option<&str>) -> bool {
-    if !flag(r, "uses_legacy_escaping") {
+fn uses_exact_escaping(
+    res: &Res,
+    r: &Record,
+    stored: Option<&str>,
+    resolved: Option<&str>,
+) -> bool {
+    // v4.7.9 `hasSingleLineEdgeWhitespace($environmentVariable->value)`.
+    if !flag(r, "uses_legacy_escaping")
+        || coolify_jobs::databases::env::has_single_line_edge_whitespace(stored)
+    {
         return true;
     }
     if !res.is_application() && !res.is_service() {
@@ -1636,8 +1672,8 @@ fn uses_exact_escaping(res: &Res, r: &Record, resolved: Option<&str>) -> bool {
 }
 
 /// `legacyEscapingChangesValue`.
-fn legacy_changes_value(res: &Res, r: &Record, value: Option<&str>) -> bool {
-    if uses_exact_escaping(res, r, value) {
+fn legacy_changes_value(res: &Res, r: &Record, stored: Option<&str>, value: Option<&str>) -> bool {
+    if uses_exact_escaping(res, r, stored, value) {
         return false;
     }
     let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
@@ -1695,7 +1731,7 @@ async fn values(
             &res,
             value.as_deref(),
             // `getRealValue`: the old escaping only where the resource does not use exact escaping.
-            !uses_exact_escaping(&res, &r, resolved.as_deref()),
+            !uses_exact_escaping(&res, &r, value.as_deref(), resolved.as_deref()),
             flag(&r, "is_literal"),
             flag(&r, "is_multiline"),
         )
@@ -1709,7 +1745,7 @@ async fn values(
         } else {
             value.as_deref().unwrap_or_default().trim().is_empty()
         };
-    let legacy = legacy_changes_value(&res, &r, resolved.as_deref());
+    let legacy = legacy_changes_value(&res, &r, value.as_deref(), resolved.as_deref());
     let locked = flag(&r, "is_shown_once");
     Ok(ok(json!({
         "value": if locked { None } else { value },
@@ -1975,6 +2011,10 @@ async fn save(
         changes.insert("key".into(), json!({"old": stored_key, "new": key}));
     }
     if (!locked || new_locked_value.is_some()) && new_value != current {
+        // 4.7.7 `EnvironmentVariable::saving`: the `ValidationException` goes to the field.
+        if let Some(errors) = crate::validation::nul_byte_in_env_value(new_value.as_deref()) {
+            return Ok(field_errors(errors));
+        }
         values.push((
             "value",
             C::Text(new_value.as_deref().map(|v| enc.encrypt_serialized(v))),

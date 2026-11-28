@@ -356,10 +356,23 @@ async fn payload(
         }));
     }
     nodes.extend(resource_nodes(state, &l, base).await?);
+    // 4.7.7 `canEdit()`: `can('update', $owner)` and a write token.
+    let writes = match scope {
+        "project" => ctx.can(
+            coolify_domain::AccessLevel::Write,
+            &coolify_domain::Target::project(int(&o.row, "id")),
+        ),
+        "environment" => ctx.can(
+            coolify_domain::AccessLevel::Write,
+            &coolify_domain::Target::environment(int(&o.row, "id")),
+        ),
+        // `TeamPolicy::update` and `ServerPolicy::update`: an admin of the team.
+        _ => ctx.is_team_admin(),
+    };
     Ok(json!({
         "title": title(scope, o),
         "title_link": page_link(scope, o, base),
-        "can_edit": ctx.is_team_admin(),
+        "can_edit": super::can_edit(ctx, writes),
         "can_move": false,
         "layout": "connect",
         "scope": scope,
@@ -725,7 +738,11 @@ pub(super) async fn tags_canvas(
     Ok(ok(json!({
         "title": "Tags",
         "title_link": format!("{base}/tags"),
-        "can_edit": ctx.is_team_admin(),
+        // 4.7.7: `allowsTeamWide($user, AccessLevel::Write, $teamId)` and a write token.
+        "can_edit": super::can_edit(
+            &ctx,
+            ctx.allows_team_wide(coolify_domain::AccessLevel::Write),
+        ),
         "can_move": false,
         "layout": "connect",
         "zones": [

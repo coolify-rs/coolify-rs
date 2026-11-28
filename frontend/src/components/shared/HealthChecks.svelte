@@ -103,10 +103,10 @@
           </div>
           <div class="mt-4 grid gap-4 md:grid-cols-[minmax(0,1fr)_10rem]">
             <FormInput disabled={!canUpdate} id="healthCheckPath" placeholder="/health" label="Path" required bind:value={form.health_check_path} />
-            <FormInput disabled={!canUpdate} type="number" id="healthCheckReturnCode" placeholder="200" label="Expected code" required bind:value={form.health_check_return_code} />
+            <FormInput disabled={!canUpdate} type="number" id="healthCheckReturnCode" placeholder="200" helper="Any 2xx or 3xx response always passes. Set a 4xx or 5xx code (for example 401) to also pass that response." label="Expected code" required bind:value={form.health_check_return_code} />
           </div>
           <div class="mt-4">
-            <FormInput disabled={!canUpdate} id="healthCheckResponseText" placeholder="OK" label="Expected response text" helper="Leave empty when the response body does not need to contain specific text." bind:value={form.health_check_response_text} />
+            <FormInput disabled={!canUpdate} id="healthCheckResponseText" placeholder="OK" label="Expected response text" helper="The response body must contain this text. Leave empty to check only the response code. A HEAD response has no body, so HEAD does not check the text." bind:value={form.health_check_response_text} />
           </div>
         </SettingsSubsection>
       {:else}

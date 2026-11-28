@@ -1065,6 +1065,11 @@ pub async fn delete(
         d.clone(),
         flag("delete_volumes"),
         flag("delete_configurations"),
+        // v4.7.9 `deleteBackups`: off unless selected.
+        input
+            .get("delete_backups")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     );
     tracing::info!(target: "audit", event = "database.deleted", team_id = ctx.team_id, database_uuid = %d.uuid, "database deletion queued");
     Ok(ok(json!({"message": "Database deletion request queued."})).into_response())

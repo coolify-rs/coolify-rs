@@ -40,6 +40,23 @@ pub struct Var {
     pub preserve_compose_null: bool,
     /// The stored ciphertext (upstream's configuration hash sorts by it).
     pub cipher: Option<String>,
+    /// The `order` column: the place on the Environment Variables page.
+    pub order: Option<i64>,
+}
+
+/// `ApplicationDeploymentJob::orderEnvironmentVariables($query)` (v4.7.9, e2bb747a4): variables
+/// in the order of the Environment Variables page, so a variable written to the .env file can
+/// reference the variables listed before it: by key when sorting is on, else by `order` (nulls
+/// last, as PostgreSQL sorts them) and then by id.
+pub fn order_environment_variables<V: std::borrow::Borrow<Var>>(vars: &mut [V], by_key: bool) {
+    if by_key {
+        vars.sort_by(|a, b| a.borrow().key.cmp(&b.borrow().key));
+    } else {
+        vars.sort_by_key(|v| {
+            let v = v.borrow();
+            (v.order.is_none(), v.order, v.id)
+        });
+    }
 }
 
 impl std::fmt::Debug for Var {
@@ -57,12 +74,31 @@ fn is_json_container(v: &str, trim_left: bool) -> bool {
 }
 
 /// The rule of `legacyEnvFileLineIsUnreadable()` for a resolved value. `quoted` is whether the
-/// variable is literal or multiline, which the old escaping puts in single quotes.
+/// variable is literal or multiline, which the old escaping puts in single quotes. v4.7.9: other
+/// values get no quotes, so Docker Compose ends them at the first line break, for example a plain
+/// variable that references a multiline shared variable (#4595). Trailing line breaks are not
+/// counted: Docker Compose drops them from the old line, and that line works.
 pub fn legacy_line_is_unreadable(value: &str, quoted: bool) -> bool {
     if is_json_container(value, false) {
         return value.contains('\n');
     }
-    quoted && value.contains('\'')
+    if quoted {
+        return value.contains('\'');
+    }
+    php_rtrim(value).contains('\n')
+}
+
+/// PHP `rtrim($value)`.
+fn php_rtrim(value: &str) -> &str {
+    value.trim_end_matches([' ', '\t', '\n', '\r', '\0', '\x0B'])
+}
+
+/// v4.7.9 `HasSecretManager::hasSingleLineEdgeWhitespace($value)` of the stored value:
+/// single-line values were saved without edge whitespace before #4734, so such a value is a new
+/// save. The old escaping writes it without quotes, and Docker Compose removes the spaces, so it
+/// uses exact escaping on every resource.
+pub fn has_single_line_edge_whitespace(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.contains('\n') && coolify_remote::text::php_trim(v) != v)
 }
 
 /// `escapeEnvVariables`.
@@ -97,22 +133,33 @@ pub fn apply_resource_exact_escaping(
         Vec::new()
     };
     for v in vars.iter_mut().filter(|v| v.uses_legacy_escaping) {
-        if v.legacy_env_file_line_is_unreadable() || stored_value_keys.contains(&v.key) {
+        if has_single_line_edge_whitespace(v.value.as_deref())
+            || v.legacy_env_file_line_is_unreadable()
+            || stored_value_keys.contains(&v.key)
+        {
             v.uses_legacy_escaping = false;
         }
     }
 }
 
 impl Var {
+    /// `EnvironmentVariable::hasSameValueAs($other)` (v4.7.9): the stored values are equal, or the
+    /// resolved values are, so different references to one shared variable (`{{team.KEY}}` and
+    /// `{{ team.KEY }}`) count as the same value (#12644).
+    pub fn has_same_value_as(&self, other: Option<&Var>) -> bool {
+        other.is_some_and(|o| self.value == o.value || self.resolved == o.resolved)
+    }
+
     /// `useExactEscaping`. For a service or an application, after [`apply_resource_exact_escaping`].
+    /// v4.7.9: a single-line value with edge whitespace uses exact escaping on every resource.
     pub fn exact(&self) -> bool {
-        !self.uses_legacy_escaping
+        !self.uses_legacy_escaping || has_single_line_edge_whitespace(self.value.as_deref())
     }
 
     /// `legacyEnvFileLineIsUnreadable()`: the old escaping writes JSON objects and arrays without
     /// quotes, so a JSON value with a line break breaks the whole env file. It puts other literal
     /// and multiline values in single quotes without escaping, and Docker Compose ends the value
-    /// at the next quote.
+    /// at the next quote; other values at the first line break that is not trailing (v4.7.9).
     pub fn legacy_env_file_line_is_unreadable(&self) -> bool {
         self.resolved.as_deref().is_some_and(|value| {
             legacy_line_is_unreadable(value, self.is_literal || self.is_multiline)
@@ -178,8 +225,11 @@ impl Var {
     }
 }
 
-static REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\{\{(.*?)\}\}").unwrap_or_else(|_| unreachable!()));
+/// `SHARED_VARIABLE_REFERENCE_PATTERN` (v4.7.9): `{{type.KEY}}`, with optional spaces inside the
+/// braces. Every reader of shared variable references uses this one pattern.
+pub static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\{\{\s*(\w+)\.([^}\s]+)\s*\}\}").unwrap_or_else(|_| unreachable!())
+});
 const TYPES: &[&str] = &["team", "project", "environment", "server"];
 
 /// The resource that owns variables, with the ids shared references resolve against.
@@ -204,11 +254,13 @@ impl<'a> Owner<'a> {
     }
 }
 
-/// `EnvironmentVariable::withoutEdgeWhitespace($value)` (v4.7): single-line values lose their
-/// edge whitespace. Multiline content (a private key, a certificate, a config file) is kept as
-/// it is, because tools such as OpenSSH reject a key without its trailing newline.
+/// `EnvironmentVariable::withoutEdgeLineBreaks($value)` (v4.7.9, `withoutEdgeWhitespace()`
+/// before): single-line values lose the line breaks at their edges, which a paste often adds.
+/// Spaces and tabs stay, because they can be part of a value such as a password (#4734).
+/// Multiline content (a private key, a certificate, a config file) is kept as it is, because
+/// tools such as OpenSSH reject a key without its trailing newline.
 pub fn without_edge_whitespace(value: &str) -> &str {
-    let trimmed = value.trim_matches([' ', '\n', '\r', '\t', '\x0B', '\0']);
+    let trimmed = value.trim_matches(['\r', '\n']);
     if trimmed.contains('\n') {
         value
     } else {
@@ -225,15 +277,12 @@ pub async fn resolve_references(
     value: &str,
 ) -> Result<String, String> {
     let mut out = without_edge_whitespace(value).to_owned();
-    let found: Vec<String> = REFERENCE
+    let found: Vec<(String, String, String)> = REFERENCE
         .captures_iter(&out.clone())
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
         .collect();
-    for inner in found {
-        let trimmed = inner.trim();
-        let Some((kind, key)) = trimmed.split_once('.') else {
-            continue;
-        };
+    for (reference, kind, key) in found {
+        let (kind, key) = (kind.as_str(), key.as_str());
         if !TYPES.contains(&kind) {
             continue;
         }
@@ -251,7 +300,7 @@ pub async fn resolve_references(
             let plain = enc
                 .decrypt_string(&cipher)
                 .map_err(|_| "The MAC is invalid.".to_owned())?;
-            out = out.replace(&format!("{{{{{inner}}}}}"), &plain);
+            out = out.replace(&reference, &plain);
         }
     }
     Ok(out)
@@ -294,6 +343,7 @@ pub async fn load_stored_for(db: &Db, enc: &Encrypter, o: &Owner<'_>) -> Result<
             uses_legacy_escaping: r.uses_legacy_escaping,
             remote: false,
             preserve_compose_null: flag("preserve_compose_null"),
+            order: r.record.get("order").and_then(Value::as_i64),
             cipher: r.value_encrypted,
             key: r.key,
         });
@@ -506,16 +556,69 @@ pub fn config_hash_values(variables: &[Var]) -> String {
 mod tests {
     use super::*;
 
-    /// `withoutEdgeWhitespace()`: a private key keeps its trailing newline.
+    /// `withoutEdgeLineBreaks()`: a private key keeps its trailing newline, and a single-line value
+    /// keeps its edge spaces and tabs (v4.7.9, f73cbb972).
     #[test]
     fn multiline_values_keep_their_edge_whitespace() {
-        assert_eq!(without_edge_whitespace("  value \n"), "value");
+        assert_eq!(without_edge_whitespace("  value \n"), "  value ");
+        assert_eq!(
+            without_edge_whitespace("\r\n\tpass word\t\r\n"),
+            "\tpass word\t"
+        );
         assert_eq!(without_edge_whitespace("\n"), "");
         // A placeholder PEM block (no key material), built so it does not look like a committed key.
         let kind = "OPENSSH PRIVATE";
         let key = format!("-----BEGIN {kind} KEY-----\nabc\n-----END {kind} KEY-----\n");
         assert_eq!(without_edge_whitespace(&key), key);
         assert_eq!(without_edge_whitespace(" a\nb "), " a\nb ");
+    }
+
+    fn valued_var(key: &str, value: &str, resolved: &str) -> Var {
+        Var {
+            id: 0,
+            key: key.into(),
+            value: Some(value.into()),
+            resolved: Some(resolved.into()),
+            is_literal: false,
+            is_multiline: false,
+            is_shared: false,
+            is_shown_once: false,
+            is_runtime: true,
+            is_buildtime: true,
+            is_preview: false,
+            uses_legacy_escaping: false,
+            remote: false,
+            preserve_compose_null: false,
+            cipher: None,
+            order: None,
+        }
+    }
+
+    /// `hasSameValueAs()`: `{{team.KEY}}` and `{{ team.KEY }}` are the same value (#12644).
+    #[test]
+    fn references_to_one_shared_variable_have_the_same_value() {
+        let production = valued_var("DB", "{{team.KEY}}", "secret");
+        assert!(valued_var("DB", "{{ team.KEY }}", "secret").has_same_value_as(Some(&production)));
+        assert!(valued_var("DB", "secret", "secret").has_same_value_as(Some(&production)));
+        assert!(valued_var("DB", "{{team.KEY}}", "other").has_same_value_as(Some(&production)));
+        assert!(!valued_var("DB", "own", "own").has_same_value_as(Some(&production)));
+        assert!(!valued_var("DB", "own", "own").has_same_value_as(None));
+    }
+
+    /// `SHARED_VARIABLE_REFERENCE_PATTERN`.
+    #[test]
+    fn the_shared_variable_reference_pattern() {
+        let found: Vec<(String, String, String)> = REFERENCE
+            .captures_iter("a={{team.A}} b={{  project.B_2  }} c={{x}} d={{team.has space}}")
+            .map(|c| (c[0].to_owned(), c[1].to_owned(), c[2].to_owned()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("{{team.A}}".into(), "team".into(), "A".into()),
+                ("{{  project.B_2  }}".into(), "project".into(), "B_2".into()),
+            ]
+        );
     }
 
     #[test]
@@ -532,6 +635,22 @@ mod tests {
         // Not valid JSON: the quote rule applies.
         assert!(legacy_line_is_unreadable("{it's\n", true));
         assert!(!legacy_line_is_unreadable("{broken\n", false));
+        // v4.7.9: an unquoted value ends at its first line break, except trailing ones (#4595).
+        assert!(legacy_line_is_unreadable("first\nsecond", false));
+        assert!(!legacy_line_is_unreadable("single\n\n", false));
+    }
+
+    #[test]
+    fn single_line_values_with_edge_whitespace_use_exact_escaping() {
+        assert!(has_single_line_edge_whitespace(Some(" secret")));
+        assert!(has_single_line_edge_whitespace(Some("secret\t")));
+        assert!(!has_single_line_edge_whitespace(Some("secret")));
+        assert!(!has_single_line_edge_whitespace(Some(" multi\nline ")));
+        assert!(!has_single_line_edge_whitespace(None));
+        let mut v = var(false, true);
+        assert!(!v.exact());
+        v.value = Some("pass ".into());
+        assert!(v.exact());
     }
 
     fn var(literal: bool, legacy: bool) -> Var {
@@ -551,6 +670,7 @@ mod tests {
             uses_legacy_escaping: legacy,
             preserve_compose_null: false,
             cipher: None,
+            order: None,
         }
     }
 

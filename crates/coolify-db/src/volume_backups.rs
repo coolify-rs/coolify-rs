@@ -122,6 +122,62 @@ pub async fn find_storage(
     Ok(None)
 }
 
+/// Where `$backup->targetResource()` lives, for `can('update', $resource)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceAccess {
+    pub team_id: TeamId,
+    pub environment_id: i64,
+    /// The UUID access grants name: the service's for a service application or database.
+    pub uuid: String,
+    /// The instance database (`DatabasePolicy::isInstanceDatabase`): a standalone database with
+    /// id 0.
+    pub instance_database: bool,
+}
+
+/// `$backup->targetResource()` of a volume's `resource_type` and `resource_id`, without soft
+/// deleted resources.
+pub async fn resource_access(db: &Db, morph: &str, id: i64) -> DbResult<Option<ResourceAccess>> {
+    let (table, service) = match morph {
+        r"App\Models\ServiceApplication" => ("service_applications", true),
+        r"App\Models\ServiceDatabase" => ("service_databases", true),
+        r"App\Models\Application" => ("applications", false),
+        r"App\Models\StandalonePostgresql" => ("standalone_postgresqls", false),
+        r"App\Models\StandaloneRedis" => ("standalone_redis", false),
+        r"App\Models\StandaloneMongodb" => ("standalone_mongodbs", false),
+        r"App\Models\StandaloneMysql" => ("standalone_mysqls", false),
+        r"App\Models\StandaloneMariadb" => ("standalone_mariadbs", false),
+        r"App\Models\StandaloneKeydb" => ("standalone_keydbs", false),
+        r"App\Models\StandaloneDragonfly" => ("standalone_dragonflies", false),
+        r"App\Models\StandaloneClickhouse" => ("standalone_clickhouses", false),
+        r"App\Models\StandaloneSqlite" => ("standalone_sqlites", false),
+        _ => return Ok(None),
+    };
+    let query = if service {
+        format!(
+            "SELECT p.team_id, e.id, s.uuid::text FROM {table} x
+             JOIN services s ON s.id = x.service_id AND s.deleted_at IS NULL
+             JOIN environments e ON e.id = s.environment_id JOIN projects p ON p.id = e.project_id
+             WHERE x.id = $1 AND x.deleted_at IS NULL"
+        )
+    } else {
+        format!(
+            "SELECT p.team_id, e.id, x.uuid::text FROM {table} x
+             JOIN environments e ON e.id = x.environment_id JOIN projects p ON p.id = e.project_id
+             WHERE x.id = $1 AND x.deleted_at IS NULL"
+        )
+    };
+    let row: Option<(TeamId, i64, String)> = sqlx::query_as(&query)
+        .bind(id)
+        .fetch_optional(db.pool())
+        .await?;
+    Ok(row.map(|(team_id, environment_id, uuid)| ResourceAccess {
+        team_id,
+        environment_id,
+        uuid,
+        instance_database: table.starts_with("standalone_") && id == 0,
+    }))
+}
+
 /// `$backup->backupable`.
 pub async fn target_of(db: &Db, backup: &Record) -> DbResult<Option<BackupTarget>> {
     let id = backup

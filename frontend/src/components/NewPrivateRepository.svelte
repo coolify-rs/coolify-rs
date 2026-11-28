@@ -15,7 +15,7 @@
 
   let { provider, project, env, destination }: { provider: Provider; project: string; env: string; destination: string } = $props();
 
-  type Row = { id: number; name: string; html_url: string };
+  type Row = { id: number; name: string; html_url: string; account_name?: string | null };
   type Repo = Record<string, any>;
 
   const name_ = $derived({ github: 'GitHub', gitlab: 'GitLab', gitea: 'Gitea / Forgejo' }[provider]);
@@ -184,7 +184,7 @@
               </div>
               <div class="min-w-0 flex-1">
                 <div class="truncate text-sm font-semibold text-black dark:text-fg">{app.name}</div>
-                <p class="mt-0.5 truncate text-xs text-neutral-500 dark:text-fg-dim">{app.html_url}</p>
+                <p class="mt-0.5 truncate text-xs text-neutral-500 dark:text-fg-dim">{app.html_url}{app.account_name ? ` · ${app.account_name}` : ''}</p>
               </div>
             </button>
           {/each}
