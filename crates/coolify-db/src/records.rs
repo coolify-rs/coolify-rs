@@ -405,6 +405,9 @@ pub static SERVER_SETTING: ModelSpec = ModelSpec {
         "image_scan_syft_timeout",
         "image_scan_grype_timeout",
         "image_scan_cpus",
+        // v4.7.9 (`add_public_ips_to_server_settings_table`): fillable and not `$hidden` upstream.
+        "public_ipv4",
+        "public_ipv6",
     ],
     hidden: &[],
     timestamps: &[

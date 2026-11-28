@@ -689,6 +689,27 @@ impl Kind {
 /// The image `create_standalone_sqlite` gives a new SQLite database (v4.6.0, f780d7429).
 pub const SQLITE_IMAGE: &str = "peakimages/sqlite:3.54.1-v0.2.0";
 
+/// `PostgresUser::SUPABASE_ADMIN` (v4.7.9): the superuser of Supabase images. Their init script
+/// connects as this user, and it demotes `postgres`.
+pub const SUPABASE_ADMIN: &str = "supabase_admin";
+
+/// `PostgresUser::isSupabaseImage()`: `~(^|/)supabase/postgres(:|@|$)~`.
+pub fn is_supabase_image(image: &str) -> bool {
+    const NAME: &str = "supabase/postgres";
+    let bytes = image.as_bytes();
+    image.match_indices(NAME).any(|(i, _)| {
+        (i == 0 || bytes[i - 1] == b'/')
+            && matches!(bytes.get(i + NAME.len()), None | Some(b':' | b'@'))
+    })
+}
+
+/// `PostgresUser::clientHost()`: the host for the clients Coolify runs in the container
+/// (healthcheck, backup, restore), or `None` for the socket. Supabase images accept socket logins
+/// only from `postgres` and `supabase_admin`, and all of them trust 127.0.0.1.
+pub fn postgres_client_host(image: &str) -> Option<&'static str> {
+    is_supabase_image(image).then_some("127.0.0.1")
+}
+
 /// `create_standalone_*` plus the model's `created` hook (data volumes) and, for
 /// Redis, its variables, in one transaction.
 pub async fn create(
@@ -722,6 +743,30 @@ pub async fn create(
             cols.retain(|(k, _)| k != c);
         }
         cols.push((c, v.clone()));
+    }
+    // v4.7.9 `create_standalone_postgresql`: a Supabase image without a given user gets
+    // `supabase_admin` (`blank($otherData['postgres_user'] ?? null)`).
+    if kind == Kind::Postgresql {
+        let image = cols
+            .iter()
+            .find(|(c, _)| *c == "image")
+            .and_then(|(_, v)| match v {
+                ColumnValue::Text(t) => t.clone(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let user_given = n.fields.iter().any(|(c, v)| {
+            *c == "postgres_user"
+                && !matches!(v, ColumnValue::Text(None))
+                && !matches!(v, ColumnValue::Text(Some(t)) if t.trim().is_empty())
+        });
+        if !user_given && is_supabase_image(&image) {
+            cols.retain(|(c, _)| *c != "postgres_user");
+            cols.push((
+                "postgres_user",
+                ColumnValue::Text(Some(SUPABASE_ADMIN.to_owned())),
+            ));
+        }
     }
     let names: Vec<String> = cols.iter().map(|(c, _)| format!("\"{c}\"")).collect();
     let placeholders: Vec<String> = cols
@@ -1158,5 +1203,31 @@ mod tests {
         assert_eq!(major("ghcr.io/x/postgres:pg17"), 17);
         assert_eq!(major("postgres"), 0);
         assert_eq!(major("registry:5000/postgres:18.1"), 5000);
+    }
+
+    #[test]
+    fn supabase_images() {
+        use super::{is_supabase_image, postgres_client_host};
+        for image in [
+            "supabase/postgres",
+            "supabase/postgres:15.8.1.085",
+            "docker.io/supabase/postgres:17.4.1.054",
+            "supabase/postgres@sha256:abc",
+        ] {
+            assert!(is_supabase_image(image), "{image}");
+        }
+        for image in [
+            "postgres:18-alpine",
+            "notsupabase/postgres:15",
+            "supabase/postgres-meta:v0.84",
+            "",
+        ] {
+            assert!(!is_supabase_image(image), "{image}");
+        }
+        assert_eq!(
+            postgres_client_host("supabase/postgres:15"),
+            Some("127.0.0.1")
+        );
+        assert_eq!(postgres_client_host("postgres:18"), None);
     }
 }

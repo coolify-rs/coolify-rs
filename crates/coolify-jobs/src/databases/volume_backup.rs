@@ -314,12 +314,13 @@ impl Jobs {
         // `$team->notify(new BackupSuccess(...))` and `failed()`; after a run without warning,
         // `notifyIfRecovered($team)`.
         let details = self.volume_backup_details(&backup, &target).await;
-        let recovered = matches!(outcome, Ok(None)).then(|| details.clone());
+        let recovered = matches!(outcome, Ok((None, _))).then(|| details.clone());
         let (notification, result) = match outcome {
-            Ok(warning) => (
+            Ok((warning, upload_failed)) => (
                 Notification::VolumeBackupSuccess {
                     backup: details,
                     warning,
+                    upload_failed,
                 },
                 Ok(()),
             ),
@@ -548,7 +549,7 @@ impl Jobs {
         location: &str,
         directory: &str,
         stream: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, bool), String> {
         let db = &self.0.db;
         let text = |e: coolify_db::DbError| e.to_string();
         let execution = run.execution;
@@ -691,6 +692,8 @@ impl Jobs {
             return Err("The storage backup archive is empty or was not created.".to_owned());
         }
         let mut warning: Option<String> = None;
+        // `$uploadFailed` (v4.7.9): the archive is kept on the server, but its upload failed.
+        let mut upload_failed = false;
         let mut cleanup_pending = false;
         let mut local_deleted = stream;
         let save_s3 = backup.get("save_s3").and_then(Value::as_bool) == Some(true);
@@ -705,6 +708,7 @@ impl Jobs {
                 .await
                 .map_err(text)?;
         } else if save_s3 && destinations.is_empty() {
+            upload_failed = true;
             warning = Some(
                 "Storage upload failed: The selected backup storage no longer exists.".to_owned(),
             );
@@ -719,6 +723,7 @@ impl Jobs {
             if errors.is_empty() {
                 cleanup_pending = false;
             } else {
+                upload_failed = true;
                 let mut w = format!("Storage upload failed: {}", errors.join(" "));
                 match self.cleanup_volume_upload(run.execution, location).await {
                     Ok(()) => cleanup_pending = false,
@@ -756,7 +761,7 @@ impl Jobs {
         {
             tracing::warn!(backup = backup_id_of(backup), error = %run.redact(&e), "Volume backup retention cleanup failed");
         }
-        Ok(warning)
+        Ok((warning, upload_failed))
     }
 
     /// `uploadToDestinations` and `uploadToS3`.
@@ -841,7 +846,7 @@ impl Jobs {
                 .rclone_start(
                     &run.target,
                     &transfer,
-                    &[format!("{location}:{location}:ro")],
+                    &[(location.to_owned(), location.to_owned())],
                     None,
                     Some(run.timeout),
                 )
@@ -871,25 +876,28 @@ impl Jobs {
         let commands = [
             format!("docker rm -f {name} >/dev/null 2>&1 || true"),
             format!(
-                "docker run -d --name {name} --rm {} -v {} {}",
+                "docker run -d --name {name} --rm {} {} {}",
                 s3.minio_client_env_options(),
-                quote(&format!("{location}:{location}:ro")),
+                super::common::docker_read_only_file_mount_option(location, location),
                 quote(image)
             ),
         ];
         let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
         let opts = RunOptions::op(OP).timeout(run.timeout);
-        let prepared: Result<String, coolify_remote::RemoteError> = async {
+        let key = format!(
+            "{}/{}",
+            directory.trim_start_matches('/'),
+            location.rsplit('/').next().unwrap_or(location)
+        );
+        // The upload command, and for `mc` the `--resolve` options of its `$isUploaded` check.
+        type Prepared = (super::backup::UploadCommand, Option<String>);
+        let prepared: Result<Prepared, coolify_remote::RemoteError> = async {
             self.remote().run(&run.target, &refs, opts).await?;
             if st::uses_curl_transfer(row) {
-                let key = format!(
-                    "{}/{}",
-                    directory.trim_start_matches('/'),
-                    location.rsplit('/').next().unwrap_or(location)
-                );
-                return self
+                let curl = self
                     .prepare_curl_upload(&run.target, &s3, &container, location, &key)
-                    .await;
+                    .await?;
+                return Ok((super::backup::UploadCommand::Fixed(curl), None));
             }
             let resolve =
                 minio_client_resolve_options(self, &run.target, &s3.endpoint, image, None).await;
@@ -897,21 +905,50 @@ impl Jobs {
             self.remote()
                 .run(&run.target, &[alias.as_str()], RunOptions::op(OP))
                 .await?;
-            Ok(format!(
-                "docker exec {} {name} mc cp{resolve} {} {}",
-                st::minio_client_part_size_option(size.max(0).unsigned_abs()),
-                quote(location),
-                quote(&format!("temporary/{}{directory}/", s3.bucket))
-            ))
+            let command = super::backup::UploadCommand::MinioClient {
+                before: format!(
+                    "docker exec {} {name} mc cp{resolve}",
+                    st::minio_client_part_size_option(size.max(0).unsigned_abs()),
+                ),
+                after: format!(
+                    " {} {}",
+                    quote(location),
+                    quote(&format!("temporary/{}{directory}/", s3.bucket))
+                ),
+            };
+            Ok((command, Some(resolve)))
         }
         .await;
         let result = match prepared {
             // `S3Storage::retryMinioClientUpload()` around the copy.
-            Ok(upload) => {
-                let upload = [upload.as_str()];
-                super::s3::retry_minio_client_upload(|| {
-                    self.remote().run(&run.target, &upload, opts)
-                })
+            Ok((upload, stat_resolve)) => {
+                let (upload, stat_resolve, key) = (&upload, stat_resolve.as_deref(), key.as_str());
+                let (s3, container) = (&s3, container.as_str());
+                super::s3::retry_minio_client_upload(
+                    |checksum_option| async move {
+                        let command = upload.with_checksum_option(checksum_option);
+                        self.remote()
+                            .run(&run.target, &[command.as_str()], opts)
+                            .await
+                    },
+                    || async move {
+                        match stat_resolve {
+                            Some(resolve) => {
+                                self.minio_client_object_has_size(
+                                    &run.target,
+                                    container,
+                                    &s3.bucket,
+                                    key,
+                                    size,
+                                    resolve,
+                                    OP,
+                                )
+                                .await
+                            }
+                            None => false,
+                        }
+                    },
+                )
                 .await
             }
             Err(e) => Err(e),
@@ -988,9 +1025,14 @@ impl Jobs {
             minio_client_resolve_options(self, &run.target, &s3.endpoint, image, None).await;
         let destination = quote(&format!("temporary/{}{location}", s3.bucket));
         let log = "/tmp/mc-pipe.log";
+        // v4.7.9: a key that cannot read the lock configuration hides the lock, so the upload runs
+        // again with the checksum when the bucket asks for it.
+        let checksum = super::s3::MINIO_CLIENT_CHECKSUM_OPTION;
         let stream = format!(
-            "set -o pipefail; lock=$(mc retention info --default --json{resolve} {} 2>/dev/null || true) && case \"$lock\" in *'\"enabled\":\"Enabled\"'*) checksum=--checksum=MD5 ;; *) checksum= ;; esac && ({script} | mc pipe{resolve} $checksum {destination} >/dev/null 2>{log} || {{ status=$?; awk -F {} {} {log} >&2; exit $status; }}) && mc stat --json{resolve} {destination} | sed -n {}",
+            "set -o pipefail; lock=$(mc retention info --default --json{resolve} {} 2>/dev/null || true) && case \"$lock\" in *'\"enabled\":\"Enabled\"'*) checksum={} ;; *) checksum= ;; esac && upload() {{ {script} | mc pipe{resolve} \"$@\" {destination} >/dev/null 2>{log}; }} && (upload $checksum || {{ status=$?; if [ -z \"$checksum\" ] && grep -qi {} {log}; then upload{checksum}; status=$?; fi; [ $status -eq 0 ] || {{ awk -F {} {} {log} >&2; exit $status; }}; }}) && mc stat --json{resolve} {destination} | sed -n {}",
             quote(&format!("temporary/{}", s3.bucket)),
+            checksum.trim_start(),
+            quote(super::s3::CHECKSUM_REQUIRED_ERROR),
             quote("\r"),
             quote("{ print $NF }"),
             quote(r#"s/.*"size":\([0-9][0-9]*\).*/\1/p"#)
@@ -1266,7 +1308,8 @@ impl Jobs {
                         .to_owned(),
                 );
             };
-            self.delete_local_backups(&files, server).await;
+            // `deleteBackupsLocally($localFilenames, $server, throwError: true)`.
+            self.try_delete_local_backups(&files, server).await?;
         }
         if delete_s3 {
             for e in &rows {

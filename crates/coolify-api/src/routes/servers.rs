@@ -759,9 +759,25 @@ const UPDATE_FIELDS: &[&str] = &[
     "connection_timeout",
     "is_terminal_enabled",
     "wildcard_domain",
+    "public_ipv4",
+    "public_ipv6",
     "server_timezone",
     "backup_compression_cpu_percentage",
 ];
+
+/// Laravel's `ipv4` rule (`FILTER_FLAG_IPV4`).
+fn ipv4_rule(v: &Value) -> Option<&'static str> {
+    (!v.as_str()
+        .is_some_and(|s| s.parse::<std::net::Ipv4Addr>().is_ok()))
+    .then_some("The :attribute field must be a valid IPv4 address.")
+}
+
+/// Laravel's `ipv6` rule (`FILTER_FLAG_IPV6`).
+fn ipv6_rule(v: &Value) -> Option<&'static str> {
+    (!v.as_str()
+        .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok()))
+    .then_some("The :attribute field must be a valid IPv6 address.")
+}
 
 /// `! is_string($value) || ! validate_timezone($value)`.
 fn valid_timezone_rule(v: &Value) -> Option<&'static str> {
@@ -850,6 +866,15 @@ fn update_fields() -> Vec<Field> {
         Field {
             name: "wildcard_domain",
             rules: vec![Rule::Nullable, Rule::Url],
+        },
+        // 4.7.7: the public addresses DNS checks and records use instead of the server IP.
+        Field {
+            name: "public_ipv4",
+            rules: vec![Rule::Nullable, Rule::Custom(ipv4_rule)],
+        },
+        Field {
+            name: "public_ipv6",
+            rules: vec![Rule::Nullable, Rule::Custom(ipv6_rule)],
         },
         Field {
             name: "server_timezone",
@@ -1195,6 +1220,20 @@ pub async fn update(
             .map(as_php_string);
         servers::update_settings(&state.db, s.id, &[("wildcard_domain", C::Text(v))], now).await?;
     }
+    // 4.7.7: `$request->only(['public_ipv4', 'public_ipv6'])`, not for localhost.
+    let public_ips: Vec<(&'static str, C)> = ["public_ipv4", "public_ipv6"]
+        .into_iter()
+        .filter(|k| input.has(k))
+        .map(|k| {
+            (
+                k,
+                C::Text(input.get(k).filter(|v| !v.is_null()).map(as_php_string)),
+            )
+        })
+        .collect();
+    if !public_ips.is_empty() && !crate::routes::server_settings::is_localhost(&s) {
+        servers::update_settings(&state.db, s.id, &public_ips, now).await?;
+    }
     if let (true, Some(jobs)) = (proxy_changed, state.jobs.as_ref()) {
         let requested = input
             .get("proxy_type")
@@ -1259,6 +1298,14 @@ pub async fn delete(
             "remove_ssh_key must be a boolean.",
         ),
     )?;
+    // 4.7.7: with force=true, also remove the containers, volumes and files of the resources
+    // from the server (the default); false deletes them only from Coolify.
+    let remove_resources_from_server = query_param(&uri, "remove_resources_from_server")
+        .map_or(Some(true), |v| php_filter_bool(Some(v.as_str())))
+        .ok_or(ApiError::Message(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "remove_resources_from_server must be a boolean.",
+        ))?;
     let transferred = s
         .record
         .get("server_metadata")
@@ -1370,16 +1417,19 @@ pub async fn delete(
     let name = s.record.get("name").cloned();
     let ip = s.record.get("ip").cloned();
     let uuid = s.uuid.clone();
-    crate::server_delete::delete(
+    // `$server->detachAdditionalApplications(stopContainers: $removeResourcesFromServer)` and
+    // `DeleteServer::dispatch(..., $removeResourcesFromServer)` (4.7.7: no `DeleteResourceJob`
+    // per resource for `force`; `DeleteServer` deletes the primary resources).
+    crate::server_delete::delete_removing(
         &state,
         s,
-        force,
         coolify_jobs::cloud::DeleteFrom {
             hetzner: from_provider,
             vultr: from_provider,
             digitalocean: from_provider,
             hostinger: false,
         },
+        remove_resources_from_server,
     )
     .await?;
     // The `Auditable` row of the model, then the controller's own.

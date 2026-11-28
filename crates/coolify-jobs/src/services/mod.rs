@@ -260,6 +260,11 @@ impl Jobs {
         }
         let server_id = s.server_id();
         let mut variables = vars::load_for(&self.0.db, enc, &owner(s), server_id).await?;
+        // v4.7.9 (cabf01cc2): so that Docker Compose can resolve ${COOLIFY_RESOURCE_UUID} in the
+        // compose file.
+        if !variables.iter().any(|v| v.key == "COOLIFY_RESOURCE_UUID") {
+            lines.push(format!("COOLIFY_RESOURCE_UUID={}", s.uuid));
+        }
         // `Service::useExactEscaping()`: a service always parses its Compose file.
         vars::apply_resource_exact_escaping(&mut variables, true, s.str("docker_compose_raw"));
         let rank = |v: &vars::Var| {
@@ -832,13 +837,16 @@ impl Jobs {
         }
     }
 
-    /// `DeleteResourceJob` for a service: stop, remote cleanup, then the rows.
+    /// `DeleteResourceJob` for a service: stop, remote cleanup, then the rows. v4.7.9:
+    /// `delete_backups` (`deleteBackups`) deletes the backup files of its parts too; else only
+    /// the schedules go.
     pub fn spawn_service_delete(
         &self,
         s: ServiceRow,
         delete_volumes: bool,
         delete_networks: bool,
         delete_configurations: bool,
+        delete_backups: bool,
     ) -> tokio::task::JoinHandle<()> {
         let jobs = self.clone();
         tokio::spawn(async move {
@@ -859,6 +867,41 @@ impl Jobs {
                     .await;
                 }
             }
+            // `volumeBackupSchedules()` and `databaseBackupSchedules()` of the service parts.
+            let applications: Vec<i64> = svc::subs(&jobs.0.db, SubKind::Application, s.id)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            let databases: Vec<i64> = svc::subs(&jobs.0.db, SubKind::Database, s.id)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            let mut volume_owners: Vec<(&str, i64)> = applications
+                .iter()
+                .map(|id| (SubKind::Application.morph(), *id))
+                .collect();
+            let database_owners: Vec<(&str, i64)> = databases
+                .iter()
+                .map(|id| (SubKind::Database.morph(), *id))
+                .collect();
+            volume_owners.extend(database_owners.iter().copied());
+            if delete_backups {
+                let server = jobs.service_server(&s).await.ok();
+                jobs.delete_backup_files(
+                    s.str("name").unwrap_or_default(),
+                    s.int("environment_id"),
+                    server.as_ref(),
+                    &volume_owners,
+                    &database_owners,
+                )
+                .await;
+            }
+            jobs.delete_volume_backup_schedule_rows(&volume_owners)
+                .await;
             // `HasImageScans` of each service application and service database (the `deleting`
             // hook of the models): their scans, scan rules, ignores and notification state.
             for kind in [SubKind::Application, SubKind::Database] {
@@ -1137,13 +1180,21 @@ impl Jobs {
     /// `is_array(getContainerStatus($server, $container, all_data: true))`: the container exists,
     /// running or stopped.
     pub async fn service_container_inspected(&self, target: &Target, container: &str) -> bool {
-        let c = format!(
-            "docker inspect --format '{{{{json .}}}}' {}",
-            quote(container)
+        // v4.7.9 `buildContainerStatusCommand()`: bounded on the server, 30s local wait.
+        let c = coolify_remote::shell::with_timeout(
+            &format!(
+                "docker inspect --format '{{{{json .}}}}' {}",
+                quote(container)
+            ),
+            20,
         );
         let Some(out) = self
             .remote()
-            .run_quiet(target, &[c.as_str()], RunOptions::op("service.status"))
+            .run_quiet(
+                target,
+                &[c.as_str()],
+                RunOptions::op("service.status").timeout(std::time::Duration::from_secs(30)),
+            )
             .await
         else {
             return false;
@@ -1166,9 +1217,18 @@ impl Jobs {
         if timestamps {
             c.push_str(" --timestamps");
         }
-        let c = format!("{c} {} 2>&1", quote(container));
+        // v4.7.9 `buildContainerLogsCommand()`: bounded on the server.
+        let c = format!(
+            "{} 2>&1",
+            coolify_remote::shell::with_timeout(&format!("{c} {}", quote(container)), 30)
+        );
         self.remote()
-            .run(target, &[c.as_str()], RunOptions::op("service.logs"))
+            .run(
+                target,
+                &[c.as_str()],
+                // `DOCKER_LOGS_LOCAL_TIMEOUT`.
+                RunOptions::op("service.logs").timeout(std::time::Duration::from_secs(45)),
+            )
             .await
             .map(Option::unwrap_or_default)
             .map_err(|e| e.message)

@@ -253,7 +253,13 @@ pub(crate) async fn present_as(
         "server_status".into(),
         Value::Bool(server.as_ref().is_some_and(server_functional)),
     );
-    if ctx.can_read_sensitive && d.kind != Kind::Sqlite {
+    // 4.7.7: `removeSensitiveData()` asks `canReadResourceSecretsFromApi($database)`.
+    let secrets = if model {
+        ctx.can_read_sensitive
+    } else {
+        ctx.can_read_db_secrets(d)
+    };
+    if secrets && d.kind != Kind::Sqlite {
         // `makeVisible([...])`: the hidden password columns, `init_scripts` and the URLs.
         let c = credentials(state, d).await?;
         for column in d.kind.encrypted_columns() {
@@ -278,7 +284,7 @@ pub(crate) async fn present_as(
         r.insert("internal_db_url".into(), internal);
         r.insert("external_db_url".into(), external);
     }
-    if ctx.can_read_sensitive {
+    if secrets {
         // `makeVisible([...$database::CONFIGURATION_ATTRIBUTES])`.
         for column in configuration_attributes(d.kind) {
             if let Some(v) = d.raw.get(*column) {
@@ -1042,7 +1048,7 @@ async fn create_database(
     let mut payload = Map::new();
     payload.insert("uuid".into(), Value::String(uuid));
     // `createdDatabasePayload` (Dragonfly and SQLite answer with the UUID only).
-    if ctx.can_read_sensitive && !matches!(kind, Kind::Dragonfly | Kind::Sqlite) {
+    if ctx.can_read_db_secrets(&d) && !matches!(kind, Kind::Dragonfly | Kind::Sqlite) {
         let c = credentials(&state, &d).await?;
         payload.insert(
             "internal_db_url".into(),
@@ -1246,12 +1252,15 @@ pub async fn delete(
     let delete_volumes = query_bool(&uri, &input, "delete_volumes", true);
     let delete_configurations = query_bool(&uri, &input, "delete_configurations", true);
     let docker_cleanup = query_bool(&uri, &input, "docker_cleanup", true);
+    // `deleteBackups: $request->boolean('delete_backups', false)` of `DeleteResourceJob`.
+    let delete_backups = query_bool(&uri, &input, "delete_backups", false);
     dbs::soft_delete(&state.db, d.kind, d.id, state.now()).await?;
     jobs.spawn_database_delete(
         d.clone(),
         delete_volumes,
         delete_configurations,
         docker_cleanup,
+        delete_backups,
     );
     tracing::info!(target: "audit", event = "api.database.deleted", team_id = ctx.team_id, database_uuid = %d.uuid, "database deletion queued");
     Ok(ok(json!({"message": "Database deletion request queued."})).into_response())

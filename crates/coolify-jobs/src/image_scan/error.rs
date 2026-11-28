@@ -93,6 +93,12 @@ impl ErrorCode {
                 "The vulnerability database is not on {server} yet. Wait for the first update to finish or check that {server} can reach grype.anchore.io."
             ),
             ErrorCode::Timeout => match context.get("step").and_then(Value::as_str) {
+                Some("db-status") => format!(
+                    "The check of the vulnerability database took too long and was stopped. Grype reads the whole database file, which is slow on a slow disk. Raise the Grype time limit on the Vulnerabilities page of {server}."
+                ),
+                Some("save") => format!(
+                    "Docker took too long to export the image and was stopped. Raise the Syft time limit on the Vulnerabilities page of {server}."
+                ),
                 Some("sbom") => format!(
                     "Syft took too long and was stopped. Raise the Syft time limit on the Vulnerabilities page of {server}."
                 ),
@@ -308,8 +314,13 @@ mod tests {
             ErrorCode::Timeout.message(&ctx(json!({"server": "web-1", "step": "sbom"}))),
             "Syft took too long and was stopped. Raise the Syft time limit on the Vulnerabilities page of web-1."
         );
+        // v4.7.9: `docker save` has a message of its own.
         assert_eq!(
             ErrorCode::Timeout.message(&ctx(json!({"step": "save"}))),
+            "Docker took too long to export the image and was stopped. Raise the Syft time limit on the Vulnerabilities page of the server."
+        );
+        assert_eq!(
+            ErrorCode::Timeout.message(&ctx(json!({"step": "other"}))),
             "The scan took too long and was stopped."
         );
         assert_eq!(

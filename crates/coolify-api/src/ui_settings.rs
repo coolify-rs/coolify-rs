@@ -503,73 +503,18 @@ async fn setup_instance_proxy(state: &AppState) -> Result<(), String> {
     proxy_ops::setup_dynamic_proxy_configuration(&srv).await
 }
 
-/// `resolveServerIpAddress` / `serverDnsTargetIp` for the localhost server.
-async fn dns_target(state: &AppState, row: &Record) -> Result<Option<String>, ApiError> {
-    let configured = row
-        .get("public_ipv4")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            row.get("public_ipv6")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_owned);
-    let configured = match configured {
-        Some(c) => Some(c),
-        None => servers::find_by_id(&state.db, 0).await?.and_then(|s| {
-            s.record
-                .get("ip")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }),
-    };
-    let Some(c) = configured else {
-        return Ok(None);
-    };
-    if c.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(Some(c));
-    }
-    Ok(Some(
-        tokio::net::lookup_host((c.as_str(), 0))
-            .await
-            .ok()
-            .and_then(|mut a| a.next())
-            .map_or(c, |a| a.ip().to_string()),
-    ))
-}
-
-/// `ServerDnsAddresses::forServer($server)->addresses()` of the localhost server: the DNS target,
-/// and the public addresses of the instance for the IP versions the target is not.
-fn instance_server_addresses(target: Option<&str>, row: &Record) -> Vec<String> {
-    use std::net::IpAddr;
-    let ip_of = |v: Option<&str>| v.and_then(|a| a.parse::<IpAddr>().ok());
-    let text = |v: Option<&str>| v.map(str::to_owned);
-    let (mut v4, mut v6): (Option<String>, Option<String>) = (None, None);
-    match ip_of(target) {
-        Some(IpAddr::V4(_)) => v4 = text(target),
-        Some(IpAddr::V6(_)) => v6 = text(target),
-        None => {}
-    }
-    let public_v4 = row.get("public_ipv4").and_then(Value::as_str);
-    if v4.is_none() && matches!(ip_of(public_v4), Some(IpAddr::V4(_))) {
-        v4 = text(public_v4);
-    }
-    let public_v6 = row.get("public_ipv6").and_then(Value::as_str);
-    if v6.is_none() && matches!(ip_of(public_v6), Some(IpAddr::V6(_))) {
-        v6 = text(public_v6);
-    }
-    [v4, v6].into_iter().flatten().collect()
+/// `serverDnsTargetIp($server)` (v4.7.9) for the localhost server:
+/// `ServerDnsAddresses::forServer($server)->address`. The public IPs of the instance win over the
+/// address of the server.
+async fn dns_target(state: &AppState) -> Option<String> {
+    coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(&state.db, Some(0))
+        .await
+        .address
 }
 
 /// `CloudflareDnsProvider::sendsHostnameToAnotherServer($server, $host, $ip)` for the localhost
 /// server: whether the Cloudflare zone of its team sends the proxied host to another server.
-async fn cloudflare_sends_elsewhere(
-    state: &AppState,
-    host: &str,
-    ip: Option<&str>,
-    row: &Record,
-) -> bool {
+async fn cloudflare_sends_elsewhere(state: &AppState, host: &str, ip: Option<&str>) -> bool {
     let Some(enc) = state.encrypter.as_ref() else {
         return false;
     };
@@ -584,7 +529,12 @@ async fn cloudflare_sends_elsewhere(
         source: "system",
     };
     let mut addresses: Vec<String> = ip.map(str::to_owned).into_iter().collect();
-    addresses.extend(instance_server_addresses(ip, row));
+    // `ServerDnsAddresses::forServer($server)->addresses()`.
+    addresses.extend(
+        coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(&state.db, Some(0))
+            .await
+            .address_list(),
+    );
     dns.sends_hostname_to_another_server(team_id, host, &addresses, Duration::from_secs(5))
         .await
 }
@@ -618,7 +568,7 @@ async fn validate_dns_entry(state: &AppState, fqdn: &str, row: &Record, ip: Opti
                 return true;
             }
             if crate::ip::is_cloudflare_ip(a) {
-                return !cloudflare_sends_elsewhere(state, host, ip, row).await;
+                return !cloudflare_sends_elsewhere(state, host, ip).await;
             }
         }
     }
@@ -771,7 +721,7 @@ async fn general_action(
     let fqdn_text = fqdn.as_str().unwrap_or("").to_owned();
     let mut dns_error = None;
     if saved.get("is_dns_validation_enabled") == Some(&json!(true)) && !fqdn_text.is_empty() {
-        let target = dns_target(&state, &saved).await?;
+        let target = dns_target(&state).await;
         if !validate_dns_entry(&state, &fqdn_text, &saved, target.as_deref()).await {
             dns_error = Some(format!(
                 "Validating DNS failed.<br><br>{}<br><br>Check this <a target='_blank' class='underline dark:text-white' href='https://coolify.io/docs/knowledge-base/dns-configuration'>documentation</a> for further help.",
@@ -2470,26 +2420,6 @@ async fn backup_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `ServerDnsAddresses::addresses()` of the instance server: the target, then the public
-    /// address of the other IP version.
-    #[test]
-    fn instance_server_addresses_fill_the_other_ip_version() {
-        let row: Record = match json!({"public_ipv4": "203.0.113.9", "public_ipv6": "2001:db8::9"})
-        {
-            Value::Object(m) => m,
-            _ => unreachable!(),
-        };
-        assert_eq!(
-            instance_server_addresses(Some("198.51.100.1"), &row),
-            vec!["198.51.100.1".to_owned(), "2001:db8::9".to_owned()]
-        );
-        assert_eq!(
-            instance_server_addresses(None, &row),
-            vec!["203.0.113.9".to_owned(), "2001:db8::9".to_owned()]
-        );
-        assert!(instance_server_addresses(Some("host.example.com"), &Record::new()).is_empty());
-    }
 
     // `newS3StorageIds()`: only a storage that is not a destination yet needs team-wide write.
     #[test]

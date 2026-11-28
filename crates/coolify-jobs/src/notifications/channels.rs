@@ -180,6 +180,33 @@ async fn named_channel(
     }
 }
 
+/// `$notification->via($team)`: the channels the notification goes to.
+async fn via(
+    db: &Db,
+    encrypter: Option<&Encrypter>,
+    team_id: i64,
+    notification: &Notification,
+) -> Vec<(&'static Channel, Settings)> {
+    match notification {
+        // `Test::via`: a named channel is used whether it is enabled or not.
+        Notification::Test {
+            channel: Some(channel),
+            ..
+        } => named_channel(db, encrypter, team_id, channel).await,
+        _ => enabled_channels(db, encrypter, team_id, notification.event()).await,
+    }
+}
+
+/// `$instance->via($this) !== []` of `Team::notify` (4.7.7): whether any channel would send it.
+pub(crate) async fn has_channels(
+    db: &Db,
+    encrypter: Option<&Encrypter>,
+    team_id: i64,
+    notification: &Notification,
+) -> bool {
+    !via(db, encrypter, team_id, notification).await.is_empty()
+}
+
 /// Queues `notification` for a team: a task for each enabled channel (`via()`), awaited here.
 pub async fn deliver_all(
     db: &Db,
@@ -188,14 +215,7 @@ pub async fn deliver_all(
     notification: &Notification,
 ) {
     let ctx = Ctx::load(db).await;
-    let channels = match notification {
-        // `Test::via`: a named channel is used whether it is enabled or not.
-        Notification::Test {
-            channel: Some(channel),
-            ..
-        } => named_channel(db, encrypter, team_id, channel).await,
-        _ => enabled_channels(db, encrypter, team_id, notification.event()).await,
-    };
+    let channels = via(db, encrypter, team_id, notification).await;
     let mut tasks = Vec::new();
     for (ch, settings) in channels {
         let (db, encrypter, ctx, notification) = (

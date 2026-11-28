@@ -228,7 +228,8 @@ pub async fn for_resource(
                 None => evaluate(jobs, scan, &owner, None).await?,
             }));
         }
-        let unchecked = resource_scans::unchecked_compose_images(db, &owner, &scans, None).await?;
+        let unchecked =
+            resource_scans::unchecked_compose_images(jobs, &owner, &scans, None).await?;
         images.push((parts, unchecked));
     }
     Ok(combine_images(images, resource.is_service(), Jobs::now()))
@@ -299,7 +300,7 @@ pub async fn stored_many(
                 })
                 .collect();
             let unchecked = resource_scans::unchecked_compose_images(
-                db,
+                jobs,
                 &owner,
                 &owner_scans,
                 compose_rows.get(&owner.key()).map(Vec::as_slice),
@@ -433,7 +434,9 @@ pub fn versions_checked(scan: &ImageScanRow, owner: &ScanOwner, blocked_counts: 
 /// the daily limit of checks (`failed` with `daily_limit`).
 pub fn is_blocked_check(status: Option<&str>, error: Option<&Value>) -> bool {
     status == Some("auth_required")
-        || (status == Some("failed") && error.and_then(Value::as_str) == Some("daily_limit"))
+        // v4.7.9: also an untrusted registry certificate (`registry_tls`).
+        || (status == Some("failed")
+            && matches!(error.and_then(Value::as_str), Some("daily_limit" | "registry_tls")))
 }
 
 // ---------------------------------------------------------------------------------------------

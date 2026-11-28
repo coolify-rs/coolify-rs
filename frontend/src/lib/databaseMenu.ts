@@ -81,25 +81,6 @@ export function databaseNavContext(
   return { label: 'Dashboard', backTitle: 'Back to the main menu', ariaLabel: 'Database settings', groups };
 }
 
-/** Port of upstream components/backup-sidebar.blade.php (context `database`): the database menu is one Back away. */
-export function backupNavContext(base: string, backup: string, section: string, parent: NavContext): NavContext {
-  const url = `${base}/backups/${backup}`;
-  return {
-    label: 'Database',
-    backTitle: 'Back to the database menu',
-    ariaLabel: 'Backup settings',
-    name: 'Backup',
-    parent,
-    groups: [
-      [
-        { label: 'General', icon: 'settings', href: url, active: section === 'general' },
-        { label: 'Executions', icon: 'browser-terminal', href: `${url}/executions`, active: section === 'executions' },
-      ],
-      [{ label: 'Danger Zone', icon: 'danger', href: `${url}/danger`, active: section === 'danger' }],
-    ],
-  };
-}
-
 /** Menu key for a URL section (`/database/{uuid}/{section}`); backups pages share one entry. */
 /** The sections `routes/web.php` has under `/database/{uuid}`; any other path is `Route::any('/{any}')`. */
 export const DATABASE_SECTIONS = [

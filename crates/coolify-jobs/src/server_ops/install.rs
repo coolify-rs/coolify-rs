@@ -141,6 +141,8 @@ pub fn prerequisite_commands(os: &str) -> Result<Vec<String>, String> {
             "command -v wget >/dev/null || dnf install -y wget",
             "command -v git >/dev/null || dnf install -y git",
             "command -v jq >/dev/null || dnf install -y jq",
+            // v4.7.9: minimal Amazon Linux images have no xargs.
+            "command -v xargs >/dev/null || dnf install -y findutils",
         ]
     } else if os.contains("sles") {
         vec![
@@ -182,7 +184,9 @@ pub fn docker_install_commands(os: &str, swarm: bool) -> Vec<String> {
         // for Raspbian Trixie.
         "curl -fsSL https://get.docker.com | sh || (. /etc/os-release && DOCKER_CODENAME=\"${UBUNTU_CODENAME:-$VERSION_CODENAME}\" && case \"$ID:$DOCKER_CODENAME: $ID_LIKE \" in raspbian:trixie:*) DOCKER_REPO=debian ;; *\" ubuntu \"*) DOCKER_REPO=ubuntu ;; *) DOCKER_REPO=$ID ;; esac && install -m 0755 -d /etc/apt/keyrings && curl -fsSL https://download.docker.com/linux/${DOCKER_REPO}/gpg -o /etc/apt/keyrings/docker.asc && chmod a+r /etc/apt/keyrings/docker.asc && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${DOCKER_REPO} ${DOCKER_CODENAME} stable\" > /etc/apt/sources.list.d/docker.list && apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)"
     } else if os.contains("rhel") {
-        "curl -fsSL https://get.docker.com | sh || (dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo && dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin && systemctl start docker && systemctl enable docker)"
+        // v4.7.9 `getRhelDockerInstallCommand()`: Docker has no repository for Amazon Linux, so
+        // it gets Docker from its own repository and the Compose plugin from GitHub.
+        r#"sh -c '. /etc/os-release; if [ "$ID" = amzn ]; then dnf install -y docker && mkdir -p /usr/local/lib/docker/cli-plugins && curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose; else curl -fsSL https://get.docker.com | sh || (dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo && dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin && systemctl start docker && systemctl enable docker); fi'"#
     } else if os.contains("sles") {
         "curl -fsSL https://get.docker.com | sh || (zypper addrepo https://download.docker.com/linux/sles/docker-ce.repo && zypper refresh && zypper install -y --no-confirm docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin && systemctl start docker && systemctl enable docker)"
     } else if os.contains("arch") {
@@ -219,7 +223,7 @@ pub fn docker_install_commands(os: &str, swarm: bool) -> Vec<String> {
                 .to_string(),
         );
     } else {
-        c.push("docker network create --attachable coolify >/dev/null 2>&1 || true".to_string());
+        c.push(proxy::docker_proxy_network_ensure_command("coolify"));
         c.push("echo 'Done!'".to_string());
     }
     c
@@ -299,7 +303,11 @@ async fn docker_ready(srv: &Srv) -> Result<(bool, bool), String> {
             remote
                 .run_quiet(
                     &t,
-                    &["docker network create coolify --attachable >/dev/null 2>&1 || true"],
+                    // v4.7.9 `validateCoolifyNetwork()`: `dockerProxyNetworkEnsureCommand('coolify')`.
+                    &[
+                        crate::server_ops::proxy::docker_proxy_network_ensure_command("coolify")
+                            .as_str(),
+                    ],
                     RunOptions::op("validate.network"),
                 )
                 .await;
@@ -523,11 +531,7 @@ async fn steps(jobs: &Jobs, server_id: i64, tries: u32) -> Result<(), String> {
         return set_logs(&srv, &message).await;
     }
     let Some(os) = validate_os(&srv).await? else {
-        return set_logs(
-            &srv,
-            "Server OS type is not supported. Please install Docker manually before continuing: <a target=\"_blank\" class=\"underline\" href=\"https://docs.docker.com/engine/install/#server\">documentation</a>.",
-        )
-        .await;
+        return set_logs(&srv, checks::UNSUPPORTED_OS_MESSAGE).await;
     };
     let missing = missing_prerequisites(&srv).await;
     if !missing.is_empty() {

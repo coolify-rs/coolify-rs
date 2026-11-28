@@ -87,7 +87,7 @@ pub async fn create(
     uri: Uri,
     body: Bytes,
 ) -> ApiResult {
-    if !ctx.is_team_admin() {
+    if !crate::ui_tags::tag_writes(&ctx) {
         return Err(ApiError::Unauthorized);
     }
     let input = validated_json(&headers, &uri, &body)?;
@@ -135,7 +135,7 @@ pub async fn update(
     let tag = sv::find_tag(&state.db, ctx.team_id, &uuid)
         .await?
         .ok_or(NOT_FOUND)?;
-    if !ctx.is_team_admin() {
+    if !crate::ui_tags::tag_writes(&ctx) {
         return Err(ApiError::Unauthorized);
     }
     let id = tag.get("id").and_then(Value::as_i64).unwrap_or(0);
@@ -183,7 +183,7 @@ pub async fn delete(
     let tag = sv::find_tag(&state.db, ctx.team_id, &uuid)
         .await?
         .ok_or(NOT_FOUND)?;
-    if !ctx.is_team_admin() {
+    if !crate::ui_tags::tag_writes(&ctx) {
         return Err(ApiError::Unauthorized);
     }
     let id = tag.get("id").and_then(Value::as_i64).unwrap_or(0);

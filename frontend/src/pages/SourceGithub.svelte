@@ -14,7 +14,7 @@
   import UnsavedBar from '../components/UnsavedBar.svelte';
   import { ApiError } from '../lib/api';
   import { page } from '../lib/page.svelte';
-  import { router } from '../lib/router.svelte';
+  import { link, router } from '../lib/router.svelte';
   import { notify } from '../lib/toast.svelte';
   import { setSourceCrumbs, sourcesUi, type GithubSource } from '../lib/sourcesApi';
 
@@ -120,6 +120,9 @@
     const flash = router.query('error');
     // `session('error')`, once: the toast list must not become a dependency of this effect.
     if (flash) untrack(() => notify.failure(flash));
+    // `session('success')` (4.7.7): an installation on another account added a new source.
+    const added = router.query('success');
+    if (added) untrack(() => notify.success(added));
   });
 
   function body() {
@@ -222,7 +225,7 @@
     }
     if (githubRunners && organization) {
       default_permissions.organization_self_hosted_runners = 'write';
-      default_permissions.actions = 'read';
+      default_permissions.actions = 'write';
       default_events.push('workflow_job');
     }
     const manifest = {
@@ -363,7 +366,16 @@
                   <FormInput disabled={inputsDisabled} id="customUser" label="User" required bind:value={form.customUser} error={err('customUser')} />
                   <FormInput disabled={inputsDisabled} type="number" id="customPort" label="Port" required bind:value={form.customPort} error={err('customPort')} />
                   <FormInput disabled={inputsDisabled} type="number" id="appId" label="App ID" required bind:value={form.appId} error={err('appId')} />
-                  <FormInput disabled={inputsDisabled} type="number" id="installationId" label="Installation ID" required bind:value={form.installationId} error={err('installationId')} />
+                  <FormInput
+                    disabled={inputsDisabled}
+                    type="number"
+                    id="installationId"
+                    label="Installation ID"
+                    required
+                    bind:value={form.installationId}
+                    error={err('installationId')}
+                    helper="{data.installation_account ? `Installed on ${data.installation_account}. ` : ''}To use this GitHub App with another account or organization, click Repositories and install it there. coolify-rs adds a new source for each installation."
+                  />
                   <FormInput disabled={inputsDisabled} id="clientId" label="Client ID" type="password" required bind:value={form.clientId} />
                   <FormInput disabled={inputsDisabled} id="clientSecret" label="Client secret" type="password" required bind:value={form.clientSecret} />
                   <FormInput disabled={inputsDisabled} id="webhookSecret" label="Webhook secret" type="password" required bind:value={form.webhookSecret} />
@@ -459,7 +471,7 @@
               >
                 <div class="grid gap-4 lg:grid-cols-3">
                   <FormInput id="runners" label="Self-hosted runners" readonly placeholder="N/A" value={data.organization_self_hosted_runners ?? ''} helper="Organization permission. Write access is needed to register runners." />
-                  <FormInput id="actions" label="Actions" readonly placeholder="N/A" value={data.actions ?? ''} helper="Repository permission. Read access is needed for the Workflow job webhook event." />
+                  <FormInput id="actions" label="Actions" readonly placeholder="N/A" value={data.actions ?? ''} helper="Repository permission. Read access is needed for the Workflow job webhook event. With write access, coolify-rs cancels the workflow run of a job whose runner stopped." />
                   <FormInput id="events" label="Webhook events" readonly placeholder="N/A" value={(data.webhook_events ?? []).join(', ')} helper="Refetch to update this list after you change the App on GitHub." />
                 </div>
                 {#if data.missing_runner_requirements.length > 0}
@@ -518,7 +530,18 @@
                 ]}
               />
               {#if !useCustom}
-                <Listbox id="webhook_endpoint" label="Instance endpoint" bind:value={endpoint} options={endpointOptions} />
+                <div>
+                  <Listbox id="webhook_endpoint" label="Instance endpoint" bind:value={endpoint} options={endpointOptions} />
+                  {#if !data.has_public_webhook_endpoint}
+                    <Callout type="warning" title="No public endpoint" class="mt-2">
+                      This instance has no domain and no public IP, so GitHub cannot send
+                      webhooks to it. Set the <code>URL</code> or the
+                      <code>Instance public IPv4</code> in
+                      <a href="/settings" use:link class="font-medium underline">Settings</a>,
+                      or use a custom endpoint.
+                    </Callout>
+                  {/if}
+                </div>
               {:else}
                 <FormInput id="custom_webhook_endpoint" type="url" label="Custom endpoint" placeholder="https://coolify.example.com" helper="Do not include /webhooks." bind:value={customEndpoint} error={endpointError} />
               {/if}

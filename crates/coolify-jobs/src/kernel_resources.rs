@@ -219,6 +219,101 @@ impl Jobs {
         }))
     }
 
+    /// `DeleteResourceJob::deleteBackupFiles()` (v4.7.9, `deleteBackups: true`): deletes the
+    /// volume and database backup files of the resource, locally and on S3, with their schedules.
+    /// `volume_owners` are the (morph, id) whose persistent and file storages have volume backups,
+    /// `database_owners` the databases with backup schedules. A schedule whose files cannot be
+    /// deleted does not stop the others; its record goes with the resource, and the team hears
+    /// what may remain.
+    pub(crate) async fn delete_backup_files(
+        &self,
+        name: &str,
+        environment_id: Option<i64>,
+        server: Option<&ServerInfo>,
+        volume_owners: &[(&str, i64)],
+        database_owners: &[(&str, i64)],
+    ) {
+        let db = &self.0.db;
+        let mut errors: Vec<String> = Vec::new();
+        for (morph, id) in volume_owners {
+            match coolify_db::resource_ops::volume_backup_schedules_of(db, morph, *id).await {
+                Ok(schedules) => {
+                    for backup in schedules {
+                        if let Err(e) = self
+                            .delete_volume_schedule(&backup, server, server.is_some(), true)
+                            .await
+                        {
+                            errors.push(e);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        for (morph, id) in database_owners {
+            match coolify_db::database_pages::scheduled_backups(db, morph, *id).await {
+                Ok(schedules) => {
+                    for backup in schedules {
+                        if let Err(e) = self
+                            .delete_scheduled_database_backup(
+                                &backup,
+                                server,
+                                server.is_some(),
+                                true,
+                            )
+                            .await
+                        {
+                            errors.push(e);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        if errors.is_empty() {
+            return;
+        }
+        tracing::warn!(resource = name, errors = ?errors, "Backup cleanup failed while deleting resource; continuing with local deletion.");
+        let mut unique: Vec<String> = Vec::new();
+        for e in errors {
+            if !unique.contains(&e) {
+                unique.push(e);
+            }
+        }
+        let team = match environment_id {
+            Some(id) => lookup::environment(db, id).await.and_then(|e| e.team_id),
+            None => None,
+        };
+        let Some(team_id) = team else {
+            return;
+        };
+        notifications::spawn_team_general(
+            db,
+            self.0.encrypter.as_ref(),
+            team_id,
+            backup_cleanup_failed_message(name, &unique.join(" ")),
+            false,
+        );
+    }
+
+    /// `deleteLocalResource()` (v4.7.9): without this, the scheduler keeps running backups of
+    /// volumes that no longer exist in Coolify. Only the schedule records go; their files stay.
+    pub(crate) async fn delete_volume_backup_schedule_rows(&self, volume_owners: &[(&str, i64)]) {
+        let db = &self.0.db;
+        for (morph, id) in volume_owners {
+            for backup in coolify_db::resource_ops::volume_backup_schedules_of(db, morph, *id)
+                .await
+                .unwrap_or_default()
+            {
+                if let Err(e) =
+                    coolify_db::volume_backups::delete_schedule(db, parts::id_of(&backup)).await
+                {
+                    tracing::warn!(error = %e, "volume backup schedule could not be deleted");
+                }
+            }
+        }
+    }
+
     /// The `catch` of `DeleteResourceJob`: the rows go anyway, so the team hears what may remain.
     pub(crate) async fn notify_remote_cleanup_failed(
         &self,
@@ -554,6 +649,14 @@ pub(crate) async fn cleanup_orphaned_preview_containers(jobs: &Jobs) -> Result<(
     Ok(())
 }
 
+/// The message of `deleteBackupFiles()` when some backup files remain.
+pub(crate) fn backup_cleanup_failed_message(name: &str, errors: &str) -> String {
+    format!(
+        "'{name}' was removed from Coolify, but some of its backup files could not be deleted and may still exist on the server or on S3. Coolify no longer manages them. Error: {}",
+        coolify_compat::redact::redact_text(errors, &[], &[])
+    )
+}
+
 /// A resource `cleanup:stucked-resources` hands to `DeleteResourceJob` with its default arguments.
 #[derive(Debug, Clone, Copy)]
 enum Stuck {
@@ -567,7 +670,7 @@ async fn delete_stuck(jobs: &Jobs, stuck: Stuck) {
     let db = &jobs.0.db;
     match stuck {
         Stuck::Application(id) => match apps::find_with_trashed(db, id).await {
-            Ok(Some(a)) => drop(jobs.spawn_application_delete(a, true, true, true)),
+            Ok(Some(a)) => drop(jobs.spawn_application_delete(a, true, true, true, false)),
             // Without an environment there is no team or server to clean up on.
             Ok(None) => {
                 let _ = apps::force_delete(db, id, Jobs::now()).await;
@@ -576,7 +679,7 @@ async fn delete_stuck(jobs: &Jobs, stuck: Stuck) {
         },
         Stuck::Preview(id) => jobs.delete_stuck_preview(id).await,
         Stuck::Database(kind, id) => match dbs::find_with_trashed(db, kind, id).await {
-            Ok(Some(d)) => drop(jobs.spawn_database_delete(d, true, true, true)),
+            Ok(Some(d)) => drop(jobs.spawn_database_delete(d, true, true, true, false)),
             Ok(None) => {
                 let sql = format!("DELETE FROM {} WHERE id = $1", kind.table());
                 let _ = queries::delete_by_id(db, &sql, id).await;
@@ -584,7 +687,7 @@ async fn delete_stuck(jobs: &Jobs, stuck: Stuck) {
             Err(e) => tracing::warn!(id, error = %e, "cleanup:stucked-resources"),
         },
         Stuck::Service(id) => match svc::find_trashed(db, id).await {
-            Ok(Some(s)) => drop(jobs.spawn_service_delete(s, true, true, true)),
+            Ok(Some(s)) => drop(jobs.spawn_service_delete(s, true, true, true, false)),
             Ok(None) => {
                 let _ = svc::force_delete(db, id).await;
             }
@@ -673,13 +776,31 @@ pub(crate) async fn cleanup_stucked_resources(jobs: &Jobs) {
             }
         }
     }
+    // v4.7.9: only servers deleted over 24 hours ago. A newer deleted server can still wait for
+    // its queued `DeleteServer` job, which knows whether to remove the containers.
     for id in stuck_ids(
         jobs,
-        "SELECT id FROM servers WHERE deleted_at IS NOT NULL ORDER BY id",
+        "SELECT id FROM servers WHERE deleted_at IS NOT NULL \
+         AND deleted_at < (now() AT TIME ZONE 'UTC') - interval '24 hours' ORDER BY id",
     )
     .await
     {
-        let _ = queries::delete_by_id(db, "DELETE FROM servers WHERE id = $1", id).await;
+        // `DeleteServer::run($server->id, removeResourcesFromServer: false)`: deletes its
+        // resources from Coolify first. The containers stay, because the choice made at the delete
+        // is not known.
+        match servers::find_by_id_with_trashed(db, id).await {
+            Ok(Some(row)) => {
+                tracing::info!(server = %row.uuid, "Force deleting stuck server");
+                if let Err(e) = jobs
+                    .delete_server(row, crate::cloud::DeleteFrom::default(), false)
+                    .await
+                {
+                    tracing::warn!(server_id = id, error = %e, "Error in cleaning stuck servers");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(server_id = id, error = %e, "Error in cleaning stuck servers"),
+        }
     }
     // Queue rows of an application that is gone (`Application::find` skips trashed ones).
     for id in stuck_ids(

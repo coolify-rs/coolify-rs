@@ -23,7 +23,7 @@ use crate::host_key::{
     known_hosts_file_owner, mismatch_names_server, normalize_ssh_host_keys, str_limit,
     strip_host_key_changed_warning, sync_known_hosts_file,
 };
-use crate::retry::{DEFAULT_MAX_ATTEMPTS, is_retryable_failure, retry_delay};
+use crate::retry::{DEFAULT_MAX_ATTEMPTS, is_retryable_failure, retry_delay, ssh_attempt_limit};
 use crate::sudo::parse_commands_by_line_for_sudo;
 use crate::text::{command_output, php_trim, sanitize_utf8};
 
@@ -511,24 +511,29 @@ impl Remote {
         let timeout = opts.timeout.unwrap_or(self.cfg.command_timeout);
         let attempts = opts.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
 
-        let mut last = RemoteError::new("SSH command failed with exit code: ", None);
-        for attempt in 0..attempts {
+        let mut attempt: u32 = 0;
+        loop {
             match self
                 .run_once(target, &script, timeout, opts.op, attempt + 1, None)
                 .await
             {
                 Ok(stdout) => return Ok(command_output(&stdout)),
                 Err(e) => {
-                    let retry = is_retryable_failure(e.code, &e.message) && attempt + 1 < attempts;
-                    last = e;
+                    // v4.7.9 `$maxAttempts ?? $this->sshAttemptLimit($e, $maxRetries)`: an explicit
+                    // limit stays; a refused handshake is retried longer.
+                    let limit = match opts.max_attempts {
+                        Some(n) => n,
+                        None => ssh_attempt_limit(&e.message, attempts),
+                    };
+                    let retry = is_retryable_failure(e.code, &e.message) && attempt + 1 < limit;
                     if !retry {
-                        break;
+                        return Err(e);
                     }
                     tokio::time::sleep(retry_delay(attempt)).await;
+                    attempt += 1;
                 }
             }
         }
-        Err(last)
     }
 
     /// One attempt with live output, as upstream's `DatabaseStartCommandExecutor`

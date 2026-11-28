@@ -175,6 +175,49 @@ fn body_port(body: &Value) -> String {
     }
 }
 
+/// `ValidationPatterns::dockerImageTagRules()` (`nullable|string|max:128|regex:DOCKER_IMAGE_TAG_PATTERN`)
+/// for `attribute`. Laravel skips the rules of an empty value; the pattern has the length
+/// lookahead too, so a long tag also fails the format.
+fn docker_tag_errors(tag: Option<&str>, attribute: &str) -> Vec<String> {
+    let Some(tag) = tag.filter(|t| !t.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let mut errors = Vec::new();
+    let too_long = tag.chars().count() > 128;
+    if too_long {
+        errors.push(format!(
+            "The {attribute} field must not be greater than 128 characters."
+        ));
+    }
+    if too_long || !crate::routes::applications::DOCKER_IMAGE_TAG.is_match(tag) {
+        errors.push(format!("The {attribute} field format is invalid."));
+    }
+    errors
+}
+
+/// `validatePreviewInput()` (v4.7.7): the pull request URL must be an http(s) URL
+/// (`url:http,https|max:2048`) and the Docker tag a valid image tag. The `handleError` toast of a
+/// failure (`ValidationException::summarize`).
+fn preview_input_error(html_url: Option<&str>, tag: Option<&str>) -> Option<String> {
+    let mut errors = Vec::new();
+    if let Some(url) = html_url.filter(|u| !u.trim().is_empty()) {
+        // `Str::isUrl($value, ['http', 'https'])`: the protocol is matched case-insensitively.
+        let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        if !matches!(scheme.as_deref(), Some("http" | "https")) || !crate::laravel_url::is_url(url)
+        {
+            errors.push("The pull request html url field must be a valid URL.".to_owned());
+        }
+        if url.chars().count() > 2048 {
+            errors.push(
+                "The pull request html url field must not be greater than 2048 characters."
+                    .to_owned(),
+            );
+        }
+    }
+    errors.extend(docker_tag_errors(tag, "docker registry image tag"));
+    crate::ui_notifications::summarize(&errors)
+}
+
 /// `int $pull_request_id` of the Livewire actions.
 fn body_pull_request(body: &Value) -> Option<i64> {
     match body.get("pull_request_id") {
@@ -730,6 +773,69 @@ async fn generate_single(
     Ok(())
 }
 
+/// `Previews::isPullRequestFromRepository($pullRequestId)` (v4.7.9): asks GitHub whether the branch
+/// of the pull request is in the repository of the application, because the browser sends only
+/// the number. A pull request from a fork, or one that Coolify cannot check, is not.
+async fn is_pull_request_from_repository(
+    state: &AppState,
+    a: &ApplicationRow,
+    pull_request_id: i64,
+) -> bool {
+    let (Some(GITHUB_APP), Some(id)) = (a.str("source_type"), a.int("source_id")) else {
+        return false;
+    };
+    let (Ok(Some(source)), Some(enc)) = (
+        coolify_jobs::github::source_by_id(&state.db, id).await,
+        state.encrypter.as_ref(),
+    ) else {
+        return false;
+    };
+    let repository =
+        coolify_jobs::github::git_repository_slug(a.str("git_repository").unwrap_or_default());
+    let endpoint = format!("/repos/{repository}/pulls/{pull_request_id}");
+    match coolify_jobs::github::api(
+        &state.db,
+        enc,
+        &source,
+        reqwest::Method::GET,
+        &endpoint,
+        None,
+    )
+    .await
+    {
+        // `githubApi()` throws for a failed response.
+        Ok((status, pull_request)) if (200..300).contains(&status) => {
+            let head = pull_request
+                .pointer("/head/repo/id")
+                .and_then(Value::as_i64);
+            head.is_some()
+                && head
+                    == pull_request
+                        .pointer("/base/repo/id")
+                        .and_then(Value::as_i64)
+        }
+        _ => false,
+    }
+}
+
+/// `ApplicationPreview::recordSameRepository($isSameRepository)` (v4.7.9).
+async fn record_same_repository(
+    state: &AppState,
+    preview: &Record,
+    is_same_repository: bool,
+) -> Result<(), ApiError> {
+    if preview.get("is_same_repository").and_then(Value::as_bool) != Some(is_same_repository) {
+        ops::update_preview(
+            &state.db,
+            id_of(preview),
+            &[("is_same_repository", ColumnValue::Bool(is_same_repository))],
+            state.now(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// `add($pull_request_id, $pull_request_html_url, $docker_registry_image_tag)`: `true` when the
 /// non-Compose branch reports "Preview added."
 async fn add_preview(
@@ -752,6 +858,10 @@ async fn add_preview(
         })));
     };
     if is_compose(a) {
+        if created {
+            let same = is_pull_request_from_repository(state, a, pull_request_id).await;
+            record_same_repository(state, &found, same).await?;
+        }
         generate_compose(state, a, &found, !created).await?;
         return Ok(Ok(false));
     }
@@ -776,6 +886,9 @@ async fn add(
         return Err(ApiError::Internal);
     };
     let html_url = body.get("html_url").and_then(Value::as_str);
+    if let Some(message) = preview_input_error(html_url, None) {
+        return Ok(toast(message));
+    }
     match add_preview(&state, &ctx, &meta, &a, pr, html_url, None).await? {
         Err(failure) => Ok(failure),
         Ok(true) => Ok(answer("Preview added.")),
@@ -837,6 +950,9 @@ async fn deploy(
     };
     let html_url = body.get("html_url").and_then(Value::as_str);
     let tag = body.get("tag").and_then(Value::as_str);
+    if let Some(message) = preview_input_error(html_url, tag) {
+        return Ok(toast(message));
+    }
     if body.get("add").and_then(Value::as_bool).unwrap_or(false)
         && let Err(failure) = add_preview(&state, &ctx, &meta, &a, pr, html_url, tag).await?
     {
@@ -897,12 +1013,16 @@ async fn add_docker_image_preview(
             Ok(id) => Some(id),
         }
     };
+    let tag = body_text(&body, "tag").trim();
+    // `validateOnly('manualDockerTag')` with `dockerImageTagRules()` (v4.7.7).
+    if let Some(message) = docker_tag_errors(Some(tag), "manual docker tag").first() {
+        return Ok(field_error("tag", message));
+    }
     if !is_docker_image(&a) {
         return Ok(toast(
             "Manual Docker Image previews are only available for Docker Image applications.",
         ));
     }
-    let tag = body_text(&body, "tag").trim();
     let (Some(pr), false) = (pr, tag.is_empty()) else {
         return Ok(toast("Both pull request id and docker tag are required."));
     };
@@ -1000,6 +1120,11 @@ async fn save_tag(
     let a = admin_application(&state, &ctx, &kind, &uuid).await?;
     let preview = preview_of(&state, &a, pr).await?;
     let tag = body.get("tag").and_then(Value::as_str);
+    // `validateOnly("previewDockerTags.{$preview->id}")` (v4.7.7) inside the `try`: a toast.
+    if let Some(message) = crate::ui_notifications::summarize(&docker_tag_errors(tag, "docker tag"))
+    {
+        return Ok(toast(message));
+    }
     if text(&preview, "docker_registry_image_tag") != tag {
         ops::update_preview(
             &state.db,
@@ -1410,4 +1535,44 @@ async fn domain_remove(
         return Ok(failure);
     }
     Ok(answer("Domain removed."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `validatePreviewInput()` (v4.7.7): only http(s) URLs and valid Docker image tags.
+    #[test]
+    fn preview_input_is_validated() {
+        assert_eq!(preview_input_error(None, None), None);
+        assert_eq!(preview_input_error(Some(""), Some("")), None);
+        assert_eq!(
+            preview_input_error(Some("https://github.com/o/r/pull/1"), Some("pr-1_x.y")),
+            None
+        );
+        assert_eq!(preview_input_error(None, Some("${TAG:-latest}")), None);
+        assert_eq!(
+            preview_input_error(Some("javascript:alert(1)"), None).as_deref(),
+            Some("The pull request html url field must be a valid URL.")
+        );
+        assert_eq!(
+            preview_input_error(Some("ftp://example.com/x"), None).as_deref(),
+            Some("The pull request html url field must be a valid URL.")
+        );
+        assert_eq!(
+            preview_input_error(None, Some("bad tag;rm")).as_deref(),
+            Some("The docker registry image tag field format is invalid.")
+        );
+        let long = "a".repeat(129);
+        assert_eq!(
+            preview_input_error(None, Some(&long)).as_deref(),
+            Some(
+                "The docker registry image tag field must not be greater than 128 characters. (and 1 more error)"
+            )
+        );
+        assert_eq!(
+            docker_tag_errors(Some("-x"), "manual docker tag"),
+            vec!["The manual docker tag field format is invalid.".to_owned()]
+        );
+    }
 }

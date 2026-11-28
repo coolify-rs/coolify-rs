@@ -318,9 +318,215 @@ pub fn generate_docker_compose_service_name(
     out
 }
 
+/// `isCoolifyProvidedComposeVariable($key)` (v4.7.9, cabf01cc2): Coolify sets this variable
+/// itself. A reference to it in the compose file must not create a resource variable, because a
+/// resource variable with the same key replaces the value of Coolify.
+pub fn is_coolify_provided_compose_variable(key: &str) -> bool {
+    [
+        "COOLIFY_RESOURCE_UUID",
+        "COOLIFY_CONTAINER_NAME",
+        "COOLIFY_BRANCH",
+        "COOLIFY_URL",
+        "COOLIFY_FQDN",
+        "COOLIFY_APP_NAME",
+        "COOLIFY_PROJECT_NAME",
+        "COOLIFY_ENVIRONMENT_NAME",
+        "COOLIFY_SERVER_IP",
+    ]
+    .contains(&key)
+}
+
+static LEADING_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"\A\$\{?([A-Za-z_][A-Za-z0-9_]*)").unwrap_or_else(|_| unreachable!())
+});
+
+/// `composeValueReferencesCoolifyProvidedVariable($value)` (v4.7.9): a compose value that starts
+/// with a reference to a variable that Coolify sets, for example `${COOLIFY_RESOURCE_UUID:-x}`.
+pub fn compose_value_references_coolify_provided_variable(value: &str) -> bool {
+    LEADING_REFERENCE
+        .captures(value)
+        .is_some_and(|c| is_coolify_provided_compose_variable(&c[1]))
+}
+
+/// `Application::renamesPreviewComposeServices()` (v4.7.9, 4d47f03a1): whether a preview renames
+/// its Compose services to "<name>-pr-<id>". The legacy parser (version 1 and 2) always does. On
+/// the predefined network and on a Compose network with a fixed name (`name:` or `external:`), the
+/// services of the preview and of production share one network, where Docker Compose gives each
+/// container its service name as a hostname: without the rename, a preview service would also
+/// answer for the production service. `networks`: the top-level `networks` of the file.
+pub fn renames_preview_compose_services(
+    parsing_version: i64,
+    connect_to_docker_network: bool,
+    networks: &[(Key, PhpValue)],
+) -> bool {
+    if parsing_version < 3 || connect_to_docker_network {
+        return true;
+    }
+    networks.iter().any(|(_, network)| {
+        php::get(network, "name").is_some_and(php::filled)
+            || php::get(network, "external").is_some_and(php::truthy)
+    })
+}
+
+/// [`renames_preview_compose_services`] for a stored Compose file (`docker_compose_raw`): a file
+/// that does not parse does not rename.
+pub fn renames_preview_compose_services_in(
+    parsing_version: i64,
+    connect_to_docker_network: bool,
+    compose_raw: Option<&str>,
+) -> bool {
+    if parsing_version < 3 || connect_to_docker_network {
+        return true;
+    }
+    let Ok(parsed) = super::validate::parse_docker_compose_yaml(compose_raw.unwrap_or_default())
+    else {
+        return false;
+    };
+    let networks = php::collect(php::get(&parsed, "networks"));
+    renames_preview_compose_services(parsing_version, connect_to_docker_network, &networks)
+}
+
+/// `composeEnvFileEntries($envFile)` (v4.7.9): the entries of a Compose `env_file` value: paths,
+/// or long-syntax maps with a `path` key.
+pub fn compose_env_file_entries(env_file: Option<&PhpValue>) -> Vec<PhpValue> {
+    match env_file {
+        None | Some(PhpValue::Null) => Vec::new(),
+        Some(PhpValue::Array(items)) => items.iter().map(|(_, v)| v.clone()).collect(),
+        Some(other) => vec![other.clone()],
+    }
+}
+
+/// `composeEnvFileEntryPath($entry)`.
+pub fn compose_env_file_entry_path(entry: &PhpValue) -> String {
+    match entry {
+        PhpValue::Array(_) => php::get(entry, "path")
+            .map(php::to_string)
+            .unwrap_or_default(),
+        other => php::to_string(other),
+    }
+}
+
+/// `isCoolifyComposeEnvFile($entry)`: Coolify's env file, which Coolify writes in the project
+/// directory.
+pub fn is_coolify_compose_env_file(entry: &PhpValue) -> bool {
+    let path = compose_env_file_entry_path(entry);
+    path == concat!(".", "env") || path == concat!("./", ".", "env")
+}
+
+/// `composeEnvFilesWithCoolifyEnv($envFile)` (v4.7.9, e457a9061): the `env_file` list of a Compose
+/// service with Coolify's env file at the end. The env files of the user stay in front of it, so
+/// Coolify variables override the values in them.
+pub fn compose_env_files_with_coolify_env(env_file: Option<&PhpValue>) -> Vec<PhpValue> {
+    let mut entries: Vec<PhpValue> = compose_env_file_entries(env_file)
+        .into_iter()
+        .filter(|e| !is_coolify_compose_env_file(e))
+        .collect();
+    entries.push(PhpValue::Str(concat!(".", "env").into()));
+    // `unique()` (`array_unique(SORT_REGULAR)`).
+    let mut unique: Vec<PhpValue> = Vec::new();
+    for f in entries {
+        if !unique
+            .iter()
+            .any(|u| php::loose_eq(u, &f) && php::to_string(u) == php::to_string(&f))
+        {
+            unique.push(f);
+        }
+    }
+    unique
+}
+
+/// `composeEnvFileProjectPath($path, $composeDirectory)` (v4.7.9): the path of a Compose
+/// `env_file` from the project directory, which is the repository directory of the deployment.
+/// Docker Compose on a local machine reads a relative path from the directory of the Compose
+/// file, so `compose_directory` is that directory, relative to the project directory. `None` when
+/// the path is absolute or leaves the project directory.
+pub fn compose_env_file_project_path(path: &str, compose_directory: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') {
+        return None;
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    let joined = format!("{}/{path}", compose_directory.trim_matches('/'));
+    for segment in joined.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            segments.pop()?;
+            continue;
+        }
+        segments.push(segment);
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coolify_provided_variables() {
+        assert!(is_coolify_provided_compose_variable(
+            "COOLIFY_RESOURCE_UUID"
+        ));
+        assert!(!is_coolify_provided_compose_variable("COOLIFY_OTHER"));
+        assert!(compose_value_references_coolify_provided_variable(
+            "${COOLIFY_RESOURCE_UUID:-x}"
+        ));
+        assert!(compose_value_references_coolify_provided_variable(
+            "$COOLIFY_FQDN"
+        ));
+        assert!(!compose_value_references_coolify_provided_variable(
+            "x-${COOLIFY_FQDN}"
+        ));
+    }
+
+    /// `renamesPreviewComposeServices()` (v4.7.9).
+    #[test]
+    fn previews_rename_services_only_on_shared_networks() {
+        let named = vec![(
+            Key::Str("shared".into()),
+            PhpValue::map([("name", PhpValue::from("proxy"))]),
+        )];
+        let external = vec![(
+            Key::Str("ext".into()),
+            PhpValue::map([("external", PhpValue::Bool(true))]),
+        )];
+        let own = vec![(Key::Str("internal".into()), PhpValue::Null)];
+        assert!(renames_preview_compose_services(2, false, &own));
+        assert!(renames_preview_compose_services(3, true, &own));
+        assert!(renames_preview_compose_services(3, false, &named));
+        assert!(renames_preview_compose_services(3, false, &external));
+        assert!(!renames_preview_compose_services(3, false, &own));
+        assert!(!renames_preview_compose_services(3, false, &[]));
+    }
+
+    /// `composeEnvFilesWithCoolifyEnv()` and `composeEnvFileProjectPath()` (v4.7.9).
+    #[test]
+    fn env_files_of_compose_services() {
+        let coolify = concat!(".", "env");
+        let files = compose_env_files_with_coolify_env(Some(&PhpValue::strings([
+            concat!("./", ".", "env"),
+            "app.env",
+        ])));
+        assert_eq!(
+            files,
+            vec![PhpValue::from("app.env"), PhpValue::from(coolify)]
+        );
+        assert_eq!(
+            compose_env_files_with_coolify_env(None),
+            vec![PhpValue::from(coolify)]
+        );
+        assert_eq!(
+            compose_env_file_project_path("../shared/app.env", "deploy").as_deref(),
+            Some("shared/app.env")
+        );
+        assert_eq!(compose_env_file_project_path("../../x", "deploy"), None);
+        assert_eq!(compose_env_file_project_path("/etc/x", ""), None);
+        assert_eq!(
+            compose_env_file_project_path("./a.env", "").as_deref(),
+            Some("a.env")
+        );
+    }
 
     #[test]
     fn magic_variables() {

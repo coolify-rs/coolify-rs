@@ -86,6 +86,8 @@ export interface ServiceResourceDetails extends ServicePart {
 }
 
 export interface ServiceFileMount {
+  /** v4.7.9: the path that the Compose variable gives while the saved host path is kept. */
+  variable_fs_path?: string | null;
   id: number;
   fs_path: string;
   confirm_path: string;
@@ -128,6 +130,8 @@ export interface ServiceTemplate {
   tags: string[] | null;
   amd_only: boolean | null;
   arm_only: boolean | null;
+  /** v4.7.9: the image was not updated in the last 2 months ("Outdated" badge). */
+  outdated: boolean | null;
 }
 
 export interface ServiceListItem {
@@ -235,6 +239,9 @@ export const servicesApi = {
   loadFile: (uuid: string, id: number) => request<{ message: string }>('POST', `${base(uuid)}/file-storages/${id}/load`, {}),
   convertFile: (uuid: string, id: number, to: 'directory' | 'file') =>
     request<{ message: string }>('POST', `${base(uuid)}/file-storages/${id}/convert`, { to }),
+  /** `FileStorage::useVariablePath()` (v4.7.9). */
+  useVariablePath: (uuid: string, id: number) =>
+    request<{ message: string }>('POST', `${base(uuid)}/file-storages/${id}/use-variable-path`, {}),
   deleteFile: (uuid: string, id: number, password: string, selected: string[]) =>
     request<{ message: string }>('DELETE', `${base(uuid)}/file-storages/${id}`, { password, selected }),
 };

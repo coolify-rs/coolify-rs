@@ -398,6 +398,10 @@ async fn cleanup_instance_stuffs(jobs: &Jobs) {
         crate::server_ops::MARKS.forget("notification-throttle-orphan-cleanup");
         tracing::error!(error = %e, "Failed to delete orphaned notification throttles");
     }
+    // v4.7.9 `failDeploymentsOfStoppedWorkers`.
+    if let Err(e) = jobs.fail_deployments_of_stopped_workers().await {
+        tracing::error!("Failed to fail the deployments of stopped workers: {e}");
+    }
 }
 
 /// `CleanupDatabase::handle` with `--yes`.

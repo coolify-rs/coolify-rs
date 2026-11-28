@@ -67,6 +67,8 @@ async fn file_json(
         "is_binary": is_binary,
         "has_backup": backup,
         "can_delete_from_server": !flag("is_host_file") && !outside,
+        // v4.7.9: the path that the Compose variable gives while the saved host path is kept.
+        "variable_fs_path": row.get("variable_fs_path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()),
         "content": if ctx.is_team_admin() && !flag("is_directory") { json!(content) } else { Value::Null },
     }))
 }
@@ -330,6 +332,42 @@ pub async fn file_convert(
         return Ok(toast(e));
     }
     Ok(ok(json!({"message": "converted"})).into_response())
+}
+
+/// `FileStorage::useVariablePath()` (v4.7.9, 171eae00a): switches a storage that kept its saved
+/// host path to the path that its Compose variable gives. The next deployment mounts the new path;
+/// the data at the saved path stays where it is.
+pub async fn file_use_variable_path(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Path((uuid, id)): Path<(String, i64)>,
+) -> ApiResult {
+    let s = find_service(&state, &ctx, &uuid).await?;
+    require_admin(&ctx)?;
+    let (row, _) = owned_file(&state, &s, id).await?;
+    let Some(variable_path) = row
+        .get("variable_fs_path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(toast("This storage already uses the path of its variable."));
+    };
+    svc::storage_update(
+        &state.db,
+        "local_file_volumes",
+        id,
+        &[
+            ("fs_path", ColumnValue::Text(Some(variable_path))),
+            ("variable_fs_path", ColumnValue::Text(None)),
+        ],
+        state.now(),
+    )
+    .await?;
+    Ok(ok(json!({
+        "message": "The storage uses the path of its variable from the next deployment."
+    }))
+    .into_response())
 }
 
 /// `FileStorage::delete`.

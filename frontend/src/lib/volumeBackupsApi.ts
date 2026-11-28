@@ -39,6 +39,8 @@ export interface BackupTargetOption {
   type: string;
   name: string;
   frequency: string | null;
+  /** v4.7.9 `$existingBackupUrl`: the page of the schedule that the target already has. */
+  existing_url?: string | null;
 }
 
 export interface BackupsIndex {
@@ -116,6 +118,8 @@ export interface ServiceExecution {
   s3_tooltip: string | null;
   status: string;
   started_at: string;
+  /** v4.7.9: `finished_at ?? updated_at`. */
+  finished_at: string | null;
   size: string | number | null;
   message: string | null;
   filename: string | null;

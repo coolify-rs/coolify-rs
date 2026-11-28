@@ -1,5 +1,6 @@
 //! What `Livewire\Server\Delete` adds at v4.7.5: the resources a delete removes, the applications
-//! it only detaches, and the option to remove the SSH key from the server.
+//! it only detaches, and the option to remove the SSH key from the server; v4.7.9 adds the option
+//! to also remove the containers, volumes and files of the resources from the server.
 
 use axum::Extension;
 use axum::Router;
@@ -59,6 +60,13 @@ async fn show(
                 resources_to_delete.join(", ")
             ),
             "default_warning": "Server cannot be deleted while it has resources.",
+        }));
+        // v4.7.9: `public bool $remove_resources_from_server = true;`, so the option starts checked.
+        checkboxes.push(json!({
+            "id": "remove_resources_from_server",
+            "label": "Also remove the containers, volumes, and files of these resources from the server",
+            "default_warning": "The resources are deleted only from Coolify. Their containers, volumes, and files stay on the server and keep running.",
+            "checked": true,
         }));
     }
     if !transferred && defined == 0 && can_run {

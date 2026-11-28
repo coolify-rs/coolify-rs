@@ -146,7 +146,7 @@
     <SettingsSubsection id="service-network-section" title="Network" helper="Control whether this Compose stack joins coolify-rs's predefined network.">
       <Listbox
         id="connectToDockerNetwork"
-        label="Network attachment"
+        label="Predefined network"
         disabled={!canUpdate}
         value={connect}
         options={[

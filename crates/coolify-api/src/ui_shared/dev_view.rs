@@ -23,7 +23,11 @@ pub fn format_value(value: Option<&str>) -> Option<String> {
     let space_hash = bytes
         .windows(2)
         .any(|w| matches!(w[0], b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') && w[1] == b'#');
-    let needs_quotes = value.starts_with('"') || value.starts_with('\'') || space_hash;
+    // v4.7.9: a value with edge whitespace needs quotes, because an unquoted value loses it.
+    let needs_quotes = value.starts_with('"')
+        || value.starts_with('\'')
+        || space_hash
+        || value != value.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B']);
     if !needs_quotes {
         return Some(value.to_owned());
     }
@@ -198,6 +202,8 @@ mod tests {
         assert_eq!(format_value(Some("plain")).as_deref(), Some("plain"));
         assert_eq!(format_value(Some("a#b")).as_deref(), Some("a#b"));
         assert_eq!(format_value(Some("a #b")).as_deref(), Some("'a #b'"));
+        // v4.7.9: edge spaces stay with quotes.
+        assert_eq!(format_value(Some(" pass ")).as_deref(), Some("' pass '"));
         assert_eq!(format_value(Some("\"x\"")).as_deref(), Some("'\"x\"'"));
         assert_eq!(format_value(Some("'x'")).as_deref(), Some("\"'x'\""));
         assert_eq!(format_value(Some("'x\" #")), None);

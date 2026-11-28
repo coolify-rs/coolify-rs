@@ -49,6 +49,21 @@ fn message(status: StatusCode, v: Value) -> ApiResult {
     Ok(PhpJson(status, v).into_response())
 }
 
+/// `catch (ComposeRejectedException $e)` of `create_service` and `update_by_uuid` (4.7.7).
+fn compose_rejected(e: String) -> ApiResult {
+    message(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({"message": "Validation failed.", "errors": {"docker_compose_raw": e}}),
+    )
+}
+
+/// `canReadResourceSecretsFromApi($service)` (4.7.7): admins with a `read:sensitive` token, and
+/// members whose grants give `read:sensitive` on the service. Its applications, databases,
+/// storages, variables and scheduled tasks follow the service.
+pub(crate) fn can_read_secrets(ctx: &AuthCtx, s: &ServiceRow) -> bool {
+    ctx.can_read_secrets_of(s.raw.get("environment_id").and_then(Value::as_i64), &s.uuid)
+}
+
 /// `ServicePolicy` (and the service policies of its applications and databases): the grant
 /// level on the service.
 pub(crate) fn require(ctx: &AuthCtx, s: &ServiceRow, level: AccessLevel) -> Result<(), ApiError> {
@@ -251,7 +266,12 @@ async fn present_service_as(
     if !model {
         r.shift_remove("id");
     }
-    if !ctx.can_read_sensitive {
+    let secrets = if model {
+        ctx.can_read_sensitive
+    } else {
+        can_read_secrets(ctx, s)
+    };
+    if !secrets {
         r.shift_remove("docker_compose");
         r.shift_remove("docker_compose_raw");
     }
@@ -1120,6 +1140,16 @@ pub async fn create(
     let fresh = svc::find_by_id(&state.db, service_id)
         .await?
         .ok_or(ApiError::Internal)?;
+    // A custom Compose service runs `$service->ensureDockerComposeAccepted()` in the creation
+    // transaction (4.7.7): a `ComposeRejectedException` rolls the creation back and answers 422.
+    if service_type_for_log == "docker_compose"
+        && let Err(e) = jobs_of(&state)?
+            .ensure_docker_compose_accepted(&fresh)
+            .await
+    {
+        svc::force_delete(&state.db, service_id).await?;
+        return compose_rejected(e);
+    }
     if let Some(Value::Array(urls)) = input.get("urls")
         && let Some(failure) = apply_service_urls(
             &state,
@@ -1130,7 +1160,9 @@ pub async fn create(
         )
         .await?
     {
-        svc::soft_delete(&state.db, service_id, state.now()).await?;
+        // 4.7.7 `applyNewServiceUrls()`: the rejected urls roll the creation transaction back, so
+        // no part of the service stays (4.7.6 soft deleted it).
+        svc::force_delete(&state.db, service_id).await?;
         return failure.response();
     }
     if let Some(names) = tag_names {
@@ -1291,6 +1323,25 @@ pub async fn update(
         .await;
         previous_dns_hostnames.push((sub.id, previous));
     }
+    // `$service->isDirty('docker_compose_raw')`.
+    let is_compose_changed = values.iter().any(|(k, v)| {
+        *k == "docker_compose_raw"
+            && !matches!(v, ColumnValue::Text(t) if t.as_deref() == s.str("docker_compose_raw"))
+    });
+    // The columns the transaction would roll back: the saved ones and the parsed file.
+    let mut before: Vec<(&'static str, ColumnValue)> = vec![(
+        "docker_compose",
+        ColumnValue::Text(s.str("docker_compose").map(str::to_owned)),
+    )];
+    for (key, value) in &values {
+        before.push((
+            *key,
+            match value {
+                ColumnValue::Bool(_) => ColumnValue::Bool(s.bool(key)),
+                _ => ColumnValue::Text(s.str(key).map(str::to_owned)),
+            },
+        ));
+    }
     svc::update(&state.db, s.id, &values, state.now()).await?;
     jobs_of(&state)?
         .parse_service(s.id)
@@ -1299,6 +1350,16 @@ pub async fn update(
     let fresh = svc::find_by_id(&state.db, s.id)
         .await?
         .ok_or(ApiError::Internal)?;
+    // With a changed `docker_compose_raw`, `ensureDockerComposeAccepted()` runs in the same
+    // transaction as the save and the parse (4.7.7): a rejection keeps the old file.
+    if is_compose_changed
+        && let Err(e) = jobs_of(&state)?
+            .ensure_docker_compose_accepted(&fresh)
+            .await
+    {
+        svc::update(&state.db, s.id, &before, state.now()).await?;
+        return compose_rejected(e);
+    }
     let url_failure = match input.get("urls") {
         Some(Value::Array(urls)) => {
             apply_service_urls(
@@ -1360,12 +1421,15 @@ pub async fn delete(
             "The delete_from_coolify_only parameter is no longer supported. Nothing was deleted. Send the request without it: Coolify removes the service also when the server is not reachable.",
         ));
     }
+    // `deleteBackups: $request->boolean('delete_backups', false)` of `DeleteResourceJob`.
+    let delete_backups = query_bool(&uri, &input, "delete_backups", false);
     svc::soft_delete(&state.db, s.id, state.now()).await?;
     jobs_of(&state)?.spawn_service_delete(
         s.clone(),
         query_bool(&uri, &input, "delete_volumes", true),
         query_bool(&uri, &input, "delete_connected_networks", true),
         query_bool(&uri, &input, "delete_configurations", true),
+        delete_backups,
     );
     let sub_ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM service_applications WHERE service_id = $1")
@@ -1393,7 +1457,8 @@ pub(crate) async fn deploy_service(
     uuid: &str,
     name: &str,
 ) -> Result<String, ApiError> {
-    jobs_of(state)?.spawn_service_start(id, false, false);
+    // 4.7.7: `StartService::run($resource, pullLatestImages: true)`.
+    jobs_of(state)?.spawn_service_start(id, true, false);
     crate::audit::log(
         state,
         ctx,
@@ -1425,7 +1490,8 @@ pub async fn start(
             "Service is already running.",
         ));
     }
-    jobs_of(&state)?.spawn_service_start(s.id, false, false);
+    // 4.7.7: `StartService::dispatch($service, true)`: the latest images first.
+    jobs_of(&state)?.spawn_service_start(s.id, true, false);
     tracing::info!(target: "audit", event = "api.service.deployed", team_id = ctx.team_id, service_uuid = %s.uuid, "service start queued");
     Ok(ok(json!({"message": "Service starting request queued."})).into_response())
 }
@@ -1639,7 +1705,8 @@ async fn present_env_without(
         "is_coolify".into(),
         Value::Bool(key.starts_with("SERVICE_")),
     );
-    if ctx.can_read_sensitive && !shown_once {
+    // 4.7.7: `canReadResourceSecretsFromApi($env)`: `viewSensitive` on the service.
+    if can_read_secrets(ctx, s) && !shown_once {
         out.insert("value".into(), value.map_or(Value::Null, Value::String));
         out.insert("real_value".into(), real.map_or(Value::Null, Value::String));
     }
@@ -1727,7 +1794,9 @@ async fn env_upsert(
         if input.has("value") || create_defaults {
             let old = env_value(enc, &row);
             if old != plain {
-                // The model's `saving` hook: new shared variable references need read access.
+                // The model's `saving` hook: no value with a NUL byte (4.7.7), and new shared
+                // variable references need read access.
+                crate::validation::reject_nul_byte_in_env_value(plain.as_deref())?;
                 crate::shared_refs::authorize_added(
                     ctx,
                     environment_id,
@@ -1762,6 +1831,7 @@ async fn env_upsert(
         }
         svc::env_update_columns(&state.db, id, &values, now).await?;
     } else {
+        crate::validation::reject_nul_byte_in_env_value(plain.as_deref())?;
         crate::shared_refs::authorize_added(ctx, environment_id, None, plain.as_deref(), "value")?;
         let new = coolify_db::compose::NewEnv {
             key: key.to_owned(),
@@ -2289,8 +2359,9 @@ fn persistent_array(r: &Record) -> Record {
     out
 }
 
-/// `LocalFileVolume::toArray()` with `content` visible when the token may read it.
-fn file_array(state: &AppState, ctx: &AuthCtx, r: &Record) -> Record {
+/// `LocalFileVolume::toArray()` with `content` visible when the token may read it (`secrets`:
+/// `canReadResourceSecretsFromApi($storage->resource)`, 4.7.7).
+fn file_array(state: &AppState, secrets: bool, r: &Record) -> Record {
     let mut out = r.clone();
     storage_times(&mut out);
     let plain = out.get("content").and_then(Value::as_str).and_then(|c| {
@@ -2299,7 +2370,7 @@ fn file_array(state: &AppState, ctx: &AuthCtx, r: &Record) -> Record {
             .as_ref()
             .and_then(|e| e.decrypt_string(c).ok())
     });
-    if ctx.can_read_sensitive {
+    if secrets {
         out.insert(
             "content".into(),
             plain.clone().map_or(Value::Null, Value::String),
@@ -2325,6 +2396,7 @@ pub async fn storages(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let s = find(&state, &ctx, &uuid).await?;
+    let secrets = can_read_secrets(&ctx, &s);
     let mut persistent: Vec<Record> = Vec::new();
     let mut files: Vec<Record> = Vec::new();
     for kind in [SubKind::Application, SubKind::Database] {
@@ -2341,7 +2413,7 @@ pub async fn storages(
                 persistent.push(tag(persistent_array(&r)));
             }
             for r in svc::file_storages(&state.db, kind, sub.id).await? {
-                files.push(tag(file_array(&state, &ctx, &r)));
+                files.push(tag(file_array(&state, secrets, &r)));
             }
         }
     }
@@ -2390,6 +2462,7 @@ pub async fn create_storage(
 ) -> ApiResult {
     let input = validated_json(&headers, &uri, &body)?;
     let s = find(&state, &ctx, &uuid).await?;
+    let secrets = can_read_secrets(&ctx, &s);
     require(&ctx, &s, AccessLevel::Write)?;
     let fields = [
         field(
@@ -2603,7 +2676,7 @@ pub async fn create_storage(
     }
     tracing::info!(target: "audit", event = "api.service.storage_created", team_id = ctx.team_id, service_uuid = %s.uuid, storage_id = id, "service storage created");
     // The attributes of the new model, in the order it got them.
-    let full = file_array(&state, &ctx, &row);
+    let full = file_array(&state, secrets, &row);
     let mut names: Vec<&str> = vec!["fs_path", "mount_path"];
     if !new.is_directory {
         names.push("content");
@@ -2743,6 +2816,7 @@ pub async fn update_storage(
 ) -> ApiResult {
     let input = validated_json(&headers, &uri, &body)?;
     let s = find(&state, &ctx, &uuid).await?;
+    let secrets = can_read_secrets(&ctx, &s);
     require(&ctx, &s, AccessLevel::Write)?;
     let fields = [
         field("uuid", vec![Rule::String]),
@@ -2880,7 +2954,7 @@ pub async fn update_storage(
         persistent_array(&fresh)
     } else {
         // `isReadOnlyVolume()` loads the owner through the `service` relation.
-        let mut out = file_array(&state, &ctx, &fresh);
+        let mut out = file_array(&state, secrets, &fresh);
         out.insert(
             "service".into(),
             nested_part(&state, &ctx, &s, &part).await?,
@@ -3656,13 +3730,14 @@ pub async fn database_stop(
 
 const ENABLED_TASK: &str = "An enabled scheduled task runs commands in the resource containers, so it needs a token with the deploy permission.";
 
-fn present_task(ctx: &AuthCtx, r: &Record) -> Value {
+/// `secrets`: `canReadSensitive($task)` (4.7.7), the secrets of the task's service.
+fn present_task(secrets: bool, r: &Record) -> Value {
     let mut out = r.clone();
     storage_times(&mut out);
     for k in ["id", "team_id", "application_id", "service_id"] {
         out.shift_remove(k);
     }
-    if !ctx.can_read_sensitive {
+    if !secrets {
         out.shift_remove("command");
     }
     Value::Object(serialize_record(out))
@@ -3687,7 +3762,8 @@ pub async fn scheduled_tasks(
 ) -> ApiResult {
     let s = find(&state, &ctx, &uuid).await?;
     let rows = svc::scheduled_tasks(&state.db, s.id).await?;
-    let out: Vec<Value> = rows.iter().map(|r| present_task(&ctx, r)).collect();
+    let secrets = can_read_secrets(&ctx, &s);
+    let out: Vec<Value> = rows.iter().map(|r| present_task(secrets, r)).collect();
     Ok(ok(Value::Array(out)).into_response())
 }
 
@@ -3749,7 +3825,7 @@ pub async fn create_scheduled_task(
     )
     .await?;
     tracing::info!(target: "audit", event = "api.scheduled_task.created", team_id = ctx.team_id, resource_uuid = %s.uuid, "scheduled task created");
-    Ok(created(present_task(&ctx, &row)).into_response())
+    Ok(created(present_task(can_read_secrets(&ctx, &s), &row)).into_response())
 }
 
 /// `PATCH /services/{uuid}/scheduled-tasks/{task_uuid}`.
@@ -3819,7 +3895,7 @@ pub async fn update_scheduled_task(
         .await?
         .ok_or(ApiError::Internal)?;
     tracing::info!(target: "audit", event = "api.scheduled_task.updated", team_id = ctx.team_id, task_uuid = %task_uuid, "scheduled task updated");
-    Ok(ok(present_task(&ctx, &fresh)).into_response())
+    Ok(ok(present_task(can_read_secrets(&ctx, &s), &fresh)).into_response())
 }
 
 /// `DELETE /services/{uuid}/scheduled-tasks/{task_uuid}`.
@@ -3858,7 +3934,7 @@ pub async fn scheduled_task_executions(
         x.shift_remove("scheduled_task_id");
         // `RecordsWorkerHost` hides it (Coolify v4.6.0).
         x.shift_remove("worker_host");
-        if !ctx.can_read_sensitive {
+        if !can_read_secrets(&ctx, &s) {
             x.shift_remove("message");
         }
         out.push(Value::Object(serialize_record(x)));

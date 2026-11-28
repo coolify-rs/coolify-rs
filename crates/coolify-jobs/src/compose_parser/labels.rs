@@ -192,15 +192,65 @@ fn sorted(mut labels: Vec<String>) -> Vec<String> {
 }
 
 /// `fqdnLabelsForTraefik(...)` without basic auth, retries or unique uuids.
+/// `TRAEFIK_GZIP_MIDDLEWARE` (v4.7.9): a change of the excluded types needs a new middleware name,
+/// because containers that are not redeployed still declare the old definition and Traefik drops
+/// a middleware with conflicting definitions.
+pub const TRAEFIK_GZIP_MIDDLEWARE: &str = "gzip-no-media";
+
+/// `TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES` (v4.7.9).
+pub const TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES: [&str; 38] = [
+    "text/event-stream",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "video/x-matroska",
+    "video/x-msvideo",
+    "video/mpeg",
+    "video/mp2t",
+    "video/3gpp",
+    "video/x-m4v",
+    "video/x-flv",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/ogg",
+    "audio/opus",
+    "audio/webm",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/flac",
+    "audio/x-m4a",
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "application/pdf",
+    "application/octet-stream",
+    "application/zip",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zstd",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/x-tar",
+];
+
 #[allow(clippy::too_many_lines)]
 pub fn fqdn_labels_for_traefik(args: &ProxyLabelArgs<'_>) -> Vec<String> {
     let uuid = args.uuid;
     let mut labels: Vec<String> = vec!["traefik.enable=true".into()];
     if args.gzip {
-        labels.push(
-            "traefik.http.middlewares.gzip-sse.compress.excludedcontenttypes=text/event-stream"
-                .into(),
-        );
+        // `TRAEFIK_GZIP_MIDDLEWARE` with `TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES` (v4.7.9): compressed
+        // media breaks seeking and Safari playback (#5222), and event streams must not be buffered.
+        labels.push(format!(
+            "traefik.http.middlewares.{}.compress.excludedcontenttypes={}",
+            crate::compose_parser::labels::TRAEFIK_GZIP_MIDDLEWARE,
+            crate::compose_parser::labels::TRAEFIK_GZIP_EXCLUDED_CONTENT_TYPES.join(",")
+        ));
     }
     labels.push("traefik.http.middlewares.redirect-to-https.redirectscheme.scheme=https".into());
     let mut redirect_to_https = "redirect-to-https";
@@ -301,7 +351,7 @@ pub fn fqdn_labels_for_traefik(args: &ProxyLabelArgs<'_>) -> Vec<String> {
                 m.push(format!("{label}-stripprefix"));
             }
             if args.gzip {
-                m.push("gzip-sse".into());
+                m.push(crate::compose_parser::labels::TRAEFIK_GZIP_MIDDLEWARE.into());
             }
             if ghost {
                 m.push(format!("redir-ghost-{uuid}"));

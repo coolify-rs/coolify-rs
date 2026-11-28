@@ -62,20 +62,26 @@ async fn application(state: &AppState, ctx: &AuthCtx, uuid: &str) -> Result<Reso
     })
 }
 
+/// `canReadSensitive($task)` (4.7.7): `canReadResourceSecretsFromApi($task->application ??
+/// $task->service)`.
+fn can_read_sensitive(ctx: &AuthCtx, resource: &Resource) -> bool {
+    ctx.can_read_secrets_of(resource.environment_id, &resource.uuid)
+}
+
 /// `$task` with `removeSensitiveData()` and `serializeApiResponse()`.
-fn present_task(ctx: &AuthCtx, raw: Record) -> Value {
+fn present_task(ctx: &AuthCtx, resource: &Resource, raw: Record) -> Value {
     let mut r = present(raw, &["created_at", "updated_at", "failing_since"]);
     for hidden in ["id", "team_id", "application_id", "service_id"] {
         r.shift_remove(hidden);
     }
-    if !ctx.can_read_sensitive {
+    if !can_read_sensitive(ctx, resource) {
         r.shift_remove("command");
     }
     Value::Object(serialize_record(r))
 }
 
 /// `$execution` with `makeHidden()` and `serializeApiResponse()`.
-fn present_execution(ctx: &AuthCtx, raw: Record) -> Value {
+fn present_execution(ctx: &AuthCtx, resource: &Resource, raw: Record) -> Value {
     let mut r = present(
         raw,
         &["created_at", "updated_at", "started_at", "finished_at"],
@@ -84,7 +90,7 @@ fn present_execution(ctx: &AuthCtx, raw: Record) -> Value {
     for hidden in ["id", "scheduled_task_id", "worker_host"] {
         r.shift_remove(hidden);
     }
-    if !ctx.can_read_sensitive {
+    if !can_read_sensitive(ctx, resource) {
         r.shift_remove("message");
     }
     Value::Object(serialize_record(r))
@@ -177,7 +183,9 @@ pub async fn list_tasks(
 ) -> ApiResult<PhpJson> {
     let rows = tasks::list(&state.db, resource.owner).await?;
     Ok(ok(Value::Array(
-        rows.into_iter().map(|r| present_task(ctx, r)).collect(),
+        rows.into_iter()
+            .map(|r| present_task(ctx, resource, r))
+            .collect(),
     )))
 }
 
@@ -246,7 +254,7 @@ pub async fn create_task(
         task.shift_remove(unset);
     }
     tracing::info!(target: "audit", event = "api.scheduled_task.created", team_id = ctx.team_id, task_uuid = uuid_of(&task), task_name = name_of(&task), resource_type = resource.kind, resource_uuid = %resource.uuid, "scheduled task created");
-    Ok(created(present_task(ctx, task)))
+    Ok(created(present_task(ctx, resource, task)))
 }
 
 /// `updateTask()`.
@@ -317,10 +325,10 @@ pub async fn update_task(
     // `auditChangedFields($task)`: nothing is logged when the request changed nothing.
     let changed = changed_fields(&task, &updated);
     if changed.is_empty() {
-        return Ok(ok(present_task(ctx, updated)));
+        return Ok(ok(present_task(ctx, resource, updated)));
     }
     tracing::info!(target: "audit", event = "api.scheduled_task.updated", team_id = ctx.team_id, task_uuid = uuid_of(&updated), task_name = name_of(&updated), resource_type = resource.kind, resource_uuid = %resource.uuid, changed_fields = ?changed, "scheduled task updated");
-    Ok(ok(present_task(ctx, updated)))
+    Ok(ok(present_task(ctx, resource, updated)))
 }
 
 /// `auditChangedFields($task)` after `fill($request->only($allowedFields))`: the allowed fields
@@ -362,7 +370,7 @@ pub async fn get_executions(
     let rows = tasks::executions(&state.db, id_of(&task)).await?;
     Ok(ok(Value::Array(
         rows.into_iter()
-            .map(|r| present_execution(ctx, r))
+            .map(|r| present_execution(ctx, resource, r))
             .collect(),
     )))
 }

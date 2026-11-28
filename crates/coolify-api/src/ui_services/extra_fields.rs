@@ -222,6 +222,17 @@ const APPLICATION_CASES: &[Case] = &[
             true,
         )],
     ),
+    // v4.7.9 (961209542): the OpenSearch template.
+    (
+        Test::Contains(&["opensearch"]),
+        "OpenSearch",
+        &[f(
+            "Password (default user: admin)",
+            &["SERVICE_PASSWORD_OPENSEARCH"],
+            R,
+            true,
+        )],
+    ),
     (
         Test::Contains(&["directus"]),
         "Directus",

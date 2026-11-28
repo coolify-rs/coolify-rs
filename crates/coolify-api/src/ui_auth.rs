@@ -50,9 +50,18 @@ const NOT_ACTIVE: &str = "Transactional emails are not active";
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
+/// `RootSetupWindow::isReservedForPredefinedRootUser()` (4.7.7):
+/// `config('constants.seeder.is_root_user_predefined')`. With `ROOT_USER_EMAIL` and
+/// `ROOT_USER_PASSWORD` set, only `RootUserSeeder` creates the root user, so the window never opens.
+fn root_user_predefined() -> bool {
+    let set = |key: &str| std::env::var(key).is_ok_and(|v| !v.is_empty());
+    set("ROOT_USER_EMAIL") && set("ROOT_USER_PASSWORD")
+}
+
 /// `RootSetupWindow::isOpen`: the first minutes after Coolify starts.
 fn root_setup_open() -> bool {
-    STARTED.get_or_init(Instant::now).elapsed().as_secs() < ROOT_SETUP_MINUTES * 60
+    !root_user_predefined()
+        && STARTED.get_or_init(Instant::now).elapsed().as_secs() < ROOT_SETUP_MINUTES * 60
 }
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -175,6 +184,8 @@ async fn guest_state(State(state): State<AppState>, headers: HeaderMap) -> ApiRe
             "redirect_to_register": first && allowed,
             "is_first_user": first,
             "is_root_setup_window_closed": first && !root_setup_open(),
+            // 4.7.7 `isRootUserPredefined`: the seeder rejected the ROOT_USER_* values.
+            "is_root_user_predefined": first && root_user_predefined(),
             "root_setup_minutes": ROOT_SETUP_MINUTES,
             "two_factor_challenge": challenge,
             "status": status,
@@ -232,20 +243,45 @@ pub async fn seed_root_user(state: &AppState) -> Result<(), ApiError> {
     };
     // The installer writes an empty ROOT_USERNAME line, so an empty value must also use the default.
     let name = setting("ROOT_USERNAME").unwrap_or_else(|| "Root User".to_owned());
-    let name_valid = (3..=255).contains(&name.chars().count())
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c.is_whitespace());
     let email = email.trim().to_lowercase();
-    let password_errors = crate::ui_profile::password_errors_for("password", &pass, &pass);
-    if !is_email(&email) || !name_valid || !password_errors.is_empty() {
-        tracing::error!("Invalid Root User Environment Variables");
+    let reasons = root_user_errors(&email, &name, &pass);
+    if !reasons.is_empty() {
+        // Each reason on its own line, as the seeder prints them; the installer reads them back.
+        for reason in &reasons {
+            tracing::error!(reason = %reason, "Invalid Root User Environment Variables");
+        }
         return Ok(());
     }
     let hash = password::hash(&pass).ok_or(ApiError::Internal)?;
     db::create_root_user(&state.db, &name, &email, &hash, state.now()).await?;
     tracing::info!("Root user created successfully.");
     Ok(())
+}
+
+/// The messages of `RootUserSeeder`'s validator, in its rule order: `email` (`email`, `max:255`),
+/// `username` (`min:3`, `max:255`, `regex:/^[\w\s-]+$/`) and `password` (the password rules).
+fn root_user_errors(email: &str, name: &str, password: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if !is_email(email) {
+        errors.push("The email field must be a valid email address.".to_owned());
+    } else if email.chars().count() > 255 {
+        errors.push("The email field must not be greater than 255 characters.".to_owned());
+    }
+    let length = name.chars().count();
+    if length < 3 {
+        errors.push("The username field must be at least 3 characters.".to_owned());
+    } else if length > 255 {
+        errors.push("The username field must not be greater than 255 characters.".to_owned());
+    } else if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c.is_whitespace())
+    {
+        errors.push("The username field format is invalid.".to_owned());
+    }
+    errors.extend(crate::ui_profile::password_errors_for(
+        "password", password, password,
+    ));
+    errors
 }
 
 /// `RegisteredUserController::store` with `CreateNewUser::create`.
@@ -257,9 +293,14 @@ async fn register(State(state): State<AppState>, meta: Meta, Json(body): Json<Va
     }
     let first = db::user_count(&state.db).await? == 0;
     if first && !root_setup_open() {
+        // 4.7.7: the message names the rejected ROOT_USER_* values when they are set.
         return Ok(one_error(
             "email",
-            "The setup window for the root account is closed. Restart Coolify on the server (docker restart coolify) to open it again.",
+            if root_user_predefined() {
+                "Coolify creates the root account from the ROOT_USER_* values in /data/coolify/source/.env, but it rejected them. Read the reason in docker logs coolify, then run the installer again with corrected values."
+            } else {
+                "The setup window for the root account is closed. Restart Coolify on the server (docker restart coolify) to open it again."
+            },
         ));
     }
     let name = str_of(&body, "name").trim();
@@ -1070,6 +1111,22 @@ async fn passkey_confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_user_errors_name_each_rejected_value() {
+        assert!(root_user_errors("root@example.com", "Root User", "Str0ng-Passw0rd!").is_empty());
+        let errors = root_user_errors("not-an-email", "x", "short");
+        assert_eq!(errors[0], "The email field must be a valid email address.");
+        assert_eq!(
+            errors[1],
+            "The username field must be at least 3 characters."
+        );
+        assert!(errors.len() > 2, "{errors:?}");
+        assert_eq!(
+            root_user_errors("root@example.com", "Root <b>", "Str0ng-Passw0rd!"),
+            vec!["The username field format is invalid."]
+        );
+    }
 
     fn encrypter() -> coolify_compat::Encrypter {
         coolify_compat::Encrypter::new("base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")

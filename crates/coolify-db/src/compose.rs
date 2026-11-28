@@ -249,6 +249,7 @@ pub async fn file_volume_insert(
     resource_type: &str,
     resource_id: i64,
     fs_path: &str,
+    variable_fs_path: Option<&str>,
     mount_path: &str,
     content_encrypted: Option<&str>,
     is_directory: bool,
@@ -256,8 +257,8 @@ pub async fn file_volume_insert(
 ) -> DbResult<i64> {
     db.ensure_writable()?;
     Ok(sqlx::query_scalar(
-        "INSERT INTO local_file_volumes (fs_path, mount_path, content, is_directory, resource_id, resource_type, uuid, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
+        "INSERT INTO local_file_volumes (fs_path, variable_fs_path, mount_path, content, is_directory, resource_id, resource_type, uuid, created_at, updated_at) \
+         VALUES ($1, $9, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
     )
     .bind(fs_path)
     .bind(mount_path)
@@ -267,16 +268,21 @@ pub async fn file_volume_insert(
     .bind(resource_type)
     .bind(new_public_id())
     .bind(now)
+    .bind(variable_fs_path)
     .fetch_one(db.pool())
     .await?)
 }
 
 /// `LocalFileVolume::updateOrCreate(...)` update half. `fs_path` and `mount_path` are always
 /// dirty (the parser passes `Stringable`s); `content` is `Some` when its plaintext changed.
+/// `variable_fs_path` (v4.7.9): the path that the variable of the Compose file gives while the
+/// saved path is kept (`keepSavedComposeBindSource()`), else null.
+#[allow(clippy::too_many_arguments)]
 pub async fn file_volume_update(
     db: &Db,
     id: i64,
     fs_path: &str,
+    variable_fs_path: Option<&str>,
     mount_path: &str,
     content_encrypted: Option<Option<&str>>,
     is_directory: bool,
@@ -285,7 +291,7 @@ pub async fn file_volume_update(
     db.ensure_writable()?;
     sqlx::query(
         "UPDATE local_file_volumes SET fs_path = $2, mount_path = $3, content = CASE WHEN $4 THEN $5 ELSE content END, \
-         is_directory = $6, updated_at = $7 WHERE id = $1",
+         is_directory = $6, variable_fs_path = $8, updated_at = $7 WHERE id = $1",
     )
     .bind(id)
     .bind(fs_path)
@@ -294,9 +300,32 @@ pub async fn file_volume_update(
     .bind(content_encrypted.flatten())
     .bind(is_directory)
     .bind(now)
+    .bind(variable_fs_path)
     .execute(db.pool())
     .await?;
     Ok(())
+}
+
+/// The keys and stored values of `composeEnvironmentVariablesQuery($resource, $isPreview)->get()`
+/// (v4.7.9), in table order: `runtime_only` for an application (`where('is_runtime', true)`),
+/// every variable of a service.
+pub async fn compose_volume_variable_rows(
+    db: &Db,
+    resource_type: &str,
+    resource_id: i64,
+    is_preview: bool,
+    runtime_only: bool,
+) -> DbResult<Vec<(String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT key, value FROM environment_variables WHERE resourceable_type = $1 AND resourceable_id = $2 \
+         AND is_preview = $3 AND ($4 = false OR is_runtime = true) ORDER BY id",
+    )
+    .bind(resource_type)
+    .bind(resource_id)
+    .bind(is_preview)
+    .bind(runtime_only)
+    .fetch_all(db.pool())
+    .await?)
 }
 
 /// `forgetComposeBindStorage($resource, $mountPath)`: deletes the file storages of a mount path

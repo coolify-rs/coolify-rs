@@ -9,7 +9,7 @@
   import { link } from '../../lib/router.svelte';
   import { request } from '../../lib/api';
   import { failure } from '../../lib/serverApi';
-  import { cpuColor, loadApexCharts, ramColor, renderChartLegend, syncChartTooltips, textColor, type ApexChart } from '../../lib/charts';
+  import { chartTooltipTime, cpuColor, loadApexCharts, ramColor, renderChartLegend, syncChartTooltips, textColor, type ApexChart } from '../../lib/charts';
   import { fetchResourceMetrics } from '../../lib/metricsApi.svelte';
   import { resPath, type ResourceKind } from '../../lib/sharedApi';
 
@@ -41,7 +41,7 @@
 
   const formatCpu = (value: number) => `${Number(value.toFixed(Math.abs(value) < 1 ? 2 : 1))}%`;
   const formatMemory = (value: number) => (value >= 1024 ? `${Number((value / 1024).toFixed(1))} GB` : `${Math.round(value)} MB`);
-  const xaxis = () => ({ type: 'datetime', labels: { datetimeUTC: true, style: { colors: textColor } } });
+  const xaxis = () => ({ type: 'datetime', labels: { datetimeUTC: false, style: { colors: textColor } } });
   const yaxis = (formatter: (v: number) => string) => ({ min: 0, max: (max: number) => (max > 0 ? max * 1.2 : 1), forceNiceScale: true, labels: { style: { colors: textColor }, formatter } });
 
   function options(name: string, color: string, loading: string, formatter: (v: number) => string, unit: string) {
@@ -65,10 +65,11 @@
         marker: { show: false },
         custom: ({ series, seriesIndex, dataPointIndex, w }: ApexChart) => {
           const value = series[seriesIndex][dataPointIndex];
-          const date = new Date(w.globals.seriesX[seriesIndex][dataPointIndex]);
+          // v4.7.9: the local time of the viewer (or UTC when chosen), as the other charts show it.
+          const timestamp = w.globals.seriesX[seriesIndex][dataPointIndex];
           return `<div class="apexcharts-tooltip-custom">
                                     <div class="apexcharts-tooltip-custom-value">${name}: <span class="apexcharts-tooltip-value-bold">${value}${unit}</span></div>
-                                    <div class="apexcharts-tooltip-custom-title">${date.toLocaleString(undefined, { timeZone: 'UTC', hour12: false })} UTC</div>
+                                    ${chartTooltipTime(timestamp)}
                                 </div>`;
         },
       },

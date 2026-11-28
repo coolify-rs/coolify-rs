@@ -194,7 +194,7 @@
         <FormInput id="humanName" label="Name" placeholder="Name" disabled={!canUpdate} bind:value={humanName} />
         <FormInput id="description" label="Description" disabled={!canUpdate} bind:value={description} />
         <div class="sm:col-span-2">
-          <FormInput id="image" label="Image" required helper={IMAGE_HELPER} disabled={!canUpdate} bind:value={image} error={error?.field('image')} />
+          <FormInput id="image" label="Image" required={!!(resource.image ?? '').trim()} helper={IMAGE_HELPER} disabled={!canUpdate} bind:value={image} error={error?.field('image')} />
         </div>
       </div>
       <div class="border-t border-neutral-200 pt-5 dark:border-white/[0.06]">

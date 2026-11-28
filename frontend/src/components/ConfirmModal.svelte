@@ -14,6 +14,8 @@
   interface CheckboxOption {
     id: string;
     label: string;
+    /** 4.7.7: the checkbox's own `actions`, listed instead of its label when it is selected. */
+    actions?: string[];
     defaultWarning?: string;
     /** Selected when the modal opens (the Livewire property's default). */
     checked?: boolean;
@@ -149,10 +151,12 @@
             {/each}
             {#each checkboxes as c (c.id)}
               {#if selected.includes(c.id)}
-                <li class="flex items-start gap-2 text-[12px] leading-5 text-red-600 dark:text-red-400">
-                  <span class="shrink-0" aria-hidden="true">-</span>
-                  <span>{c.label}</span>
-                </li>
+                {#each c.actions ?? [c.label] as checkboxAction, i (i)}
+                  <li class="flex items-start gap-2 text-[12px] leading-5 text-red-600 dark:text-red-400">
+                    <span class="shrink-0" aria-hidden="true">-</span>
+                    <span>{checkboxAction}</span>
+                  </li>
+                {/each}
               {:else if c.defaultWarning}
                 <li class="flex items-start gap-2 text-[12px] leading-5 text-red-600 dark:text-red-400">
                   <span class="shrink-0" aria-hidden="true">-</span>

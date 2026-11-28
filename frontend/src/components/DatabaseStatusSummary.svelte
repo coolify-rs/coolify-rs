@@ -76,7 +76,7 @@
 />
 
 <div class="flex items-center gap-1">
-  <div class="relative shrink-0" bind:this={root}>
+  <div class="relative shrink-0 not-first:ml-1.5" bind:this={root}>
     <button
       type="button"
       onclick={() => (open = !open)}

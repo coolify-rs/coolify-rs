@@ -144,8 +144,11 @@ async fn load_scope(
 async fn can_edit(state: &AppState, ctx: &AuthCtx, scope: &Scope) -> Result<bool, ApiError> {
     Ok(match scope {
         Scope::Instance => instance_admin(state, ctx).await?,
-        // `isAdminOfTeam()`; `ServerPolicy::update`.
-        Scope::Team(_) | Scope::Server(_) => ctx.is_team_admin(),
+        // v4.7.9 `canEditTeam()`: team scan settings apply to every resource of the team, so
+        // they need team-wide write.
+        Scope::Team(_) => ctx.allows_team_wide(AccessLevel::Write),
+        // `ServerPolicy::update`.
+        Scope::Server(_) => ctx.is_team_admin(),
         Scope::Resource(r) => can_access(ctx, r, AccessLevel::Write),
     })
 }

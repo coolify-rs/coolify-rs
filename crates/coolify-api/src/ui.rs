@@ -557,6 +557,12 @@ async fn member_guard(
     Ok(())
 }
 
+/// `Team\Member::isRootUserInRootTeam` (4.7.7): the root user is not removed from or demoted in
+/// the root team.
+fn is_root_user_in_root_team(ctx: &AuthCtx, member_id: i64) -> bool {
+    member_id == 0 && ctx.team_id == 0
+}
+
 async fn set_member_role(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
@@ -578,6 +584,13 @@ async fn set_member_role(
         Role::Admin
     };
     member_guard(&state, &ctx, id, min).await?;
+    // 4.7.7 `updateRole`: the root user stays an owner of the root team.
+    if role != Role::Owner && is_root_user_in_root_team(&ctx, id) {
+        return Err(ApiError::Message(
+            axum::http::StatusCode::FORBIDDEN,
+            "The root user must stay an owner of the root team.",
+        ));
+    }
     coolify_db::teams::set_member_role(&state.db, ctx.team_id, id, role).await?;
     let member = coolify_db::team_pages::user_email(&state.db, id)
         .await?
@@ -606,6 +619,12 @@ async fn remove_member(
     Path(id): Path<i64>,
 ) -> ApiResult {
     member_guard(&state, &ctx, id, coolify_domain::Role::Admin).await?;
+    if is_root_user_in_root_team(&ctx, id) {
+        return Err(ApiError::Message(
+            axum::http::StatusCode::FORBIDDEN,
+            "The root user cannot be removed from the root team.",
+        ));
+    }
     coolify_db::teams::remove_member(&state.db, ctx.team_id, id).await?;
     let member = coolify_db::team_pages::user_email(&state.db, id)
         .await?
@@ -1125,7 +1144,11 @@ async fn delete_server_form(
         "server_name": server.record.get("name"),
         "changed_fields": [],
     });
-    crate::server_delete::delete(&state, server, force, from).await?;
+    // v4.7.9 `$remove_resources_from_server = true`, set from the selected actions when there are any.
+    let remove_resources_from_server =
+        actions.is_empty() || actions.contains(&"remove_resources_from_server");
+    crate::server_delete::delete_removing(&state, server, from, remove_resources_from_server)
+        .await?;
     crate::audit::log(&state, &ctx, &meta, "ui.server.deleted", audit, "info").await;
     Ok(ok(json!({"message": "Server deleted."})).into_response())
 }

@@ -176,7 +176,9 @@
           id="organization"
           label="Organization"
           required={useRunners}
-          helper={useRunners ? 'GitHub Actions runners are registered at organization level.' : 'If empty, your GitHub user will be used. GitHub Actions runners need an organization.'}
+          helper={useRunners
+            ? 'GitHub Actions runners are registered at organization level. Your GitHub user must be an owner or a GitHub App manager of the organization.'
+            : 'If empty, your GitHub user will be used. For an organization, your GitHub user must be an owner or a GitHub App manager of it. GitHub Actions runners need an organization.'}
           placeholder={useRunners ? 'GitHub organization, for example coollabsio' : 'Personal account when empty'}
           bind:value={organization}
           error={err('organization')}

@@ -1515,15 +1515,10 @@ fn add_variable(
 // Environment variables
 // ---------------------------------------------------------------------------------------------
 
-/// `EnvironmentVariable::withoutEdgeWhitespace($value)`: single-line values lose their edge
-/// whitespace; multiline content is kept as it is.
+/// `EnvironmentVariable::withoutEdgeLineBreaks($value)` (v4.7.9): single-line values lose the
+/// line breaks at their edges; spaces and tabs stay, and multiline content is kept as it is.
 fn without_edge_whitespace(value: &str) -> String {
-    let trimmed = php_trim(value);
-    if trimmed.contains('\n') {
-        value.to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    crate::databases::env::without_edge_whitespace(value).to_owned()
 }
 
 /// `$variable->value` of a stored variable: `None` for null (and for an empty stored value).
@@ -2766,8 +2761,10 @@ mod tests {
     // --- environment variables and the audit event ----------------------------------------------
 
     #[test]
-    fn single_line_values_lose_their_edge_whitespace() {
-        assert_eq!(without_edge_whitespace(" 1.29 \n"), "1.29");
+    fn single_line_values_lose_their_edge_line_breaks() {
+        // v4.7.9 `withoutEdgeLineBreaks()`: spaces and tabs stay (#4734).
+        assert_eq!(without_edge_whitespace(" 1.29 \n"), " 1.29 ");
+        assert_eq!(without_edge_whitespace("\r\n1.29\n"), "1.29");
         assert_eq!(without_edge_whitespace(" a\nb \n"), " a\nb \n");
     }
 

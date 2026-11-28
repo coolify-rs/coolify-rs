@@ -73,8 +73,10 @@ pub fn configure_commands(token: &str) -> Vec<String> {
         "echo Stopping existing Cloudflare Tunnel container.".to_string(),
         "docker rm -f coolify-cloudflared || true".to_string(),
         "echo Starting new Cloudflare Tunnel container.".to_string(),
-        "docker compose up --wait --wait-timeout 180 --remove-orphans || docker logs coolify-cloudflared"
-            .to_string(),
+        format!(
+            "docker compose up --wait --wait-timeout 180 --remove-orphans || {}",
+            coolify_remote::shell::with_timeout("docker logs coolify-cloudflared", 30)
+        ),
     ]
 }
 

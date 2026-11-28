@@ -242,9 +242,16 @@ pub(crate) async fn present_preloaded(
         None => swarm_server(state, a).await?,
     };
     let mut r = APPLICATION.present(a.raw.clone());
+    // 4.7.7: `removeSensitiveData()` asks `canReadResourceSecretsFromApi($application)`; the plain
+    // model of `exposeSensitiveFields()` keeps `can_read_sensitive`.
+    let secrets = if model {
+        ctx.can_read_sensitive
+    } else {
+        ctx.can_read_app_secrets(a)
+    };
     for h in COMMAND_AND_CONFIGURATION_ATTRIBUTES.iter().chain(HIDDEN) {
-        let visible = ctx.can_read_sensitive
-            && (model || !matches!(*h, "domain_dns_statuses" | "domain_port_overrides"));
+        let visible =
+            secrets && (model || !matches!(*h, "domain_dns_statuses" | "domain_port_overrides"));
         if !visible {
             r.shift_remove(*h);
         } else if ENCRYPTED.contains(h)
@@ -256,7 +263,7 @@ pub(crate) async fn present_preloaded(
         }
     }
     if !model {
-        if !ctx.can_read_sensitive {
+        if !secrets {
             r.shift_remove("private_key_id");
         }
         r.shift_remove("id");
@@ -593,6 +600,11 @@ static PORTS_EXPOSES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
 static HEALTH_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^[a-zA-Z0-9/\-_.~%,;]+$").unwrap_or_else(|_| unreachable!())
 });
+/// `not_regex:/[\x00-\x1F\x7F]/` of `health_check_response_text` (4.7.7).
+static HEALTH_RESPONSE_CONTROL_CHARS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\x00-\x1F\x7F]").unwrap_or_else(|_| unreachable!())
+    });
 static HEALTH_COMMAND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^[a-zA-Z0-9 \-_./:=@,+]+$").unwrap_or_else(|_| unreachable!())
 });
@@ -995,14 +1007,24 @@ pub(super) fn shared_rules(overrides: Vec<Field>) -> Vec<Field> {
             "health_check_method",
             vec![Rule::String, Rule::In(&["GET", "HEAD", "POST", "OPTIONS"])],
         ),
-        field("health_check_return_code", vec![Rule::Numeric]),
+        // 4.7.7: `integer|between:100,599`.
+        field(
+            "health_check_return_code",
+            vec![Rule::Integer, Rule::Between(100, 599)],
+        ),
         field(
             "health_check_scheme",
             vec![Rule::String, Rule::In(&["http", "https"])],
         ),
+        // 4.7.7: `['string', 'nullable', 'max:255', 'not_regex:/[\x00-\x1F\x7F]/']`.
         field(
             "health_check_response_text",
-            vec![Rule::String, Rule::Nullable],
+            vec![
+                Rule::String,
+                Rule::Nullable,
+                Rule::Max(255),
+                Rule::NotRegex(&HEALTH_RESPONSE_CONTROL_CHARS),
+            ],
         ),
         field("health_check_interval", vec![Rule::Numeric]),
         field("health_check_timeout", vec![Rule::Numeric]),
@@ -2212,7 +2234,7 @@ async fn create_git(
                 SERVER_ERROR
             })?;
             git_repository = git_repository_slug(&repository);
-            let (status, found) = coolify_jobs::github::repository_access(
+            let answer = coolify_jobs::github::repository_answer(
                 Some(&state.db),
                 &github_app,
                 &token,
@@ -2223,6 +2245,19 @@ async fn create_git(
                 tracing::error!(error = %e, "github repository check failed");
                 SERVER_ERROR
             })?;
+            // 4.7.7: a rate limit is reported as such, not as a missing repository.
+            if let Some(message) = coolify_jobs::github::github_rate_limit_message(
+                answer.status,
+                &answer.headers,
+                &answer.body,
+                chrono::Utc::now(),
+            ) {
+                return Ok(
+                    PhpJson(StatusCode::TOO_MANY_REQUESTS, json!({"message": message}))
+                        .into_response(),
+                );
+            }
+            let (status, found) = (answer.status, answer.body);
             if status == 404 || status == 403 {
                 return Err(ApiError::Message(
                     StatusCode::NOT_FOUND,
@@ -2540,8 +2575,10 @@ pub async fn delete(
     let volumes = query_bool(&uri, &input, "delete_volumes", true);
     let networks = query_bool(&uri, &input, "delete_connected_networks", true);
     let configurations = query_bool(&uri, &input, "delete_configurations", true);
+    // `deleteBackups: $request->boolean('delete_backups', false)` of `DeleteResourceJob`.
+    let delete_backups = query_bool(&uri, &input, "delete_backups", false);
     apps::soft_delete(&state.db, a.id, state.now()).await?;
-    jobs.spawn_application_delete(a.clone(), volumes, configurations, networks);
+    jobs.spawn_application_delete(a.clone(), volumes, configurations, networks, delete_backups);
     crate::ui_shared::dns::spawn_release_resource(&state, "App\\Models\\Application", a.id);
     tracing::info!(target: "audit", event = "api.application.deleted", team_id = ctx.team_id, application_uuid = %a.uuid, "deletion queued");
     Ok(ok(json!({"message": "Application deletion request queued."})).into_response())
@@ -2613,13 +2650,14 @@ pub(crate) async fn model_array(
     Ok(Value::Object(r))
 }
 
-/// `removeSensitiveData($deployment)` + `serializeApiResponse`.
-fn present_deployment(ctx: &AuthCtx, d: &Deployment, serialize: bool) -> Value {
+/// `removeSensitiveData($deployment)` + `serializeApiResponse`. `secrets`:
+/// `canReadResourceSecretsFromApi($deployment->application)` (4.7.7).
+fn present_deployment(secrets: bool, d: &Deployment, serialize: bool) -> Value {
     let mut r: Record = APPLICATION_DEPLOYMENT_QUEUE.present(d.raw.clone());
     for k in ["configuration_snapshot", "configuration_diff"] {
         r.shift_remove(k);
     }
-    if !ctx.can_read_sensitive {
+    if !secrets {
         r.shift_remove("logs");
     }
     if serialize {
@@ -2645,14 +2683,19 @@ pub async fn deployments(
         .map(i64::to_string)
         .collect();
     let rows = apps::running_for_servers(&state.db, &server_ids).await?;
-    let items: Vec<Value> = rows
-        .iter()
-        .filter(|d| {
-            d.str("application_id")
-                .is_some_and(|id| team_apps.contains(id))
-        })
-        .map(|d| present_deployment(&ctx, d, true))
-        .collect();
+    let mut items: Vec<Value> = Vec::new();
+    for d in rows.iter().filter(|d| {
+        d.str("application_id")
+            .is_some_and(|id| team_apps.contains(id))
+    }) {
+        // 4.7.7: a member reads the logs of the applications their grants allow.
+        let secrets = ctx.can_read_sensitive
+            || (ctx.has_read_sensitive_ability()
+                && apps::find_by_id(&state.db, d.application_id)
+                    .await?
+                    .is_some_and(|a| ctx.can_read_app_secrets(&a)));
+        items.push(present_deployment(secrets, d, true));
+    }
     Ok(ok(Value::Array(items)).into_response())
 }
 
@@ -2672,7 +2715,7 @@ pub async fn deployment(
     if a.team_id != ctx.team_id || !apps::visible(&a) {
         return Err(MISSING);
     }
-    let Value::Object(mut m) = present_deployment(&ctx, &d, false) else {
+    let Value::Object(mut m) = present_deployment(ctx.can_read_app_secrets(&a), &d, false) else {
         return Err(ApiError::Internal);
     };
     m.insert(
@@ -2699,9 +2742,10 @@ pub async fn application_deployments(
         .await?
         .ok_or(NOT_FOUND_NO_PERIOD)?;
     let (rows, count) = apps::deployments_for_application(&state.db, a.id, skip, take).await?;
+    let secrets = ctx.can_read_app_secrets(&a);
     let items: Vec<Value> = rows
         .iter()
-        .map(|d| present_deployment(&ctx, d, false))
+        .map(|d| present_deployment(secrets, d, false))
         .collect();
     Ok(ok(json!({"count": count, "deployments": items})).into_response())
 }
@@ -2750,6 +2794,15 @@ pub async fn cancel_deployment(
     if !matches!(prev.as_deref(), Some("queued" | "in_progress")) {
         return Ok(message(prev.as_deref().unwrap_or_default()));
     }
+    // 4.7.7: `'finished_at' => now()` with the cancelled status.
+    coolify_db::database_parts::update_row(
+        &state.db,
+        "application_deployment_queues",
+        d.id,
+        &[("finished_at", ColumnValue::Time(state.now()))],
+        state.now(),
+    )
+    .await?;
     // `SyncGithubDeploymentJob::dispatchFor($deployment)`: the status update above fires no
     // model event.
     if let Some(jobs) = &state.jobs {
@@ -3039,7 +3092,8 @@ pub async fn deploy(
                 } else if crate::routes::services::require(&ctx, &s, AccessLevel::Deploy).is_err() {
                     json!({"message": "Unauthorized to deploy this service.", "resource_uuid": u})
                 } else {
-                    jobs.spawn_service_start(s.id, false, false);
+                    // 4.7.7: `StartService::run($resource, pullLatestImages: true)`.
+                    jobs.spawn_service_start(s.id, true, false);
                     tracing::info!(target: "audit", event = "api.service.deployed", team_id = ctx.team_id, service_uuid = %s.uuid, "service deployed");
                     json!({
                         "message": format!(

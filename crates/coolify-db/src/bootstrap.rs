@@ -4,13 +4,14 @@
 //! the result is loaded. Creation only ever runs on a database with no tables. Anything else is
 //! refused without changing it, so an existing Coolify database can never be overwritten.
 
+use coolify_compat::encrypter::Encrypter;
 use sqlx::{Connection, PgConnection};
 
 use crate::{DbError, DbResult};
 
 /// `pg_dump --schema-only` of upstream's schema at Coolify v4.6.0. The compatibility baseline is
-/// Coolify v4.7.5: this dump plus [`MIGRATIONS`], which `coolify-rs boot` and `create-schema`
-/// apply after loading it (a v4.7.5 dump makes that a no-op once it is captured; see
+/// Coolify v4.7.9: this dump plus [`MIGRATIONS`], which `coolify-rs boot` and `create-schema`
+/// apply after loading it (a v4.7.9 dump makes that a no-op once it is captured; see
 /// docs/UPSTREAM_BASELINE.md).
 pub const SCHEMA_SQL: &str = include_str!("../../../compat/baseline/upstream-4.6.0-schema.sql");
 /// The `migrations` rows and sequence value of that dump.
@@ -116,6 +117,10 @@ pub async fn prepare(url: &str) -> DbResult<Prepared> {
     }
 }
 
+mod steps;
+
+pub use steps::Step;
+
 /// A schema change of a later coolify-rs release: a name for the `migrations` table and its SQL.
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -125,6 +130,9 @@ pub struct Migration {
     /// one by one outside a transaction, as `CREATE INDEX CONCURRENTLY` requires, and the
     /// `migrations` row is written after them.
     pub transaction: bool,
+    /// Data changes SQL cannot make as the PHP does (decrypting values, PHP's regular expressions
+    /// and `json_encode`). They run after `sql`, in its transaction.
+    pub step: Option<Step>,
 }
 
 impl Migration {
@@ -134,6 +142,7 @@ impl Migration {
             name,
             sql,
             transaction: true,
+            step: None,
         }
     }
 
@@ -143,6 +152,18 @@ impl Migration {
             name,
             sql,
             transaction: false,
+            step: None,
+        }
+    }
+
+    /// A migration whose `up()` is `sql` (which may be empty) and then a [`Step`], in a
+    /// transaction with its `migrations` row.
+    pub const fn with_step(name: &'static str, sql: &'static str, step: Step) -> Self {
+        Self {
+            name,
+            sql,
+            transaction: true,
+            step: Some(step),
         }
     }
 }
@@ -155,11 +176,22 @@ impl Migration {
 /// current baseline) are skipped.
 ///
 /// They bring a database created at upstream `main` @ b5823c7 (the baseline of the first
-/// coolify-rs builds), at Coolify v4.5.3 (coolify-rs 4.5.3-rs.N) or at Coolify v4.6.0 (coolify-rs
-/// 4.6.0-rs.N, and what [`create_schema`] loads) to v4.7.5: the five migrations of v4.5.3, the
-/// fifteen of v4.6.0 and the twenty-seven of v4.7.0 to v4.7.5. Their SQL is what Laravel's Postgres
-/// grammar runs for the PHP.
+/// coolify-rs builds), at Coolify v4.5.3 (coolify-rs 4.5.3-rs.N), at Coolify v4.6.0 (coolify-rs
+/// 4.6.0-rs.N, and what [`create_schema`] loads) or at Coolify v4.7.5/v4.7.6 (coolify-rs
+/// 4.7.5-rs.N, 4.7.6-rs.N) to v4.7.9: the five migrations of v4.5.3, the fifteen of v4.6.0, the
+/// twenty-seven of v4.7.0 to v4.7.5 (v4.7.6 has none) and the eleven of v4.7.7 to v4.7.9. Their
+/// SQL is what Laravel's Postgres grammar runs for the PHP.
 pub const MIGRATIONS: &[Migration] = &[
+    // v4.7.9. New in v4.7.7 although its date is older: databases at v4.7.6 run it too.
+    // `$table->text('http_basic_auth_password')->nullable()->default(null)->change()`
+    // (`compileChange`: the type, `drop not null`, `drop default`).
+    Migration::new(
+        "2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications",
+        "ALTER TABLE public.applications \
+         ALTER COLUMN http_basic_auth_password TYPE text, \
+         ALTER COLUMN http_basic_auth_password DROP NOT NULL, \
+         ALTER COLUMN http_basic_auth_password DROP DEFAULT",
+    ),
     // v4.6.0. `$table->json('access')->nullable()` and `$table->json('scopes')->nullable()`, each
     // unless the column exists. Then delete becomes its own ability: every token whose `abilities`
     // (a JSON array) has `write` and not `delete` gets `delete` appended (`json_decode`,
@@ -289,10 +321,19 @@ $$"#,
     // (`DB::table('image_scan_policies')->insert`, `uuid` = `new_public_id()`: 24 characters of
     // `Str::lower(Str::random())`, `now()` in UTC), then the columns on existing tables. Laravel
     // runs the commands of a blueprint in the order the closure adds them and the fluent
-    // `->unique()` of a column last.
+    // `->unique()` of a column last. v4.7.9 moved the deployment queue columns first (the
+    // `image_scans` foreign key locks that table, and a later `ALTER` upgrading the lock could
+    // deadlock with running workers); upstream does not rerun it, and the schema it leaves is the
+    // same, so databases that ran the v4.7.5 order are not changed.
     Migration::new(
         "2026_10_29_100000_create_image_scanning_tables",
-        r#"CREATE TABLE public.image_scan_policies (
+        r#"ALTER TABLE public.application_deployment_queues
+    ADD COLUMN scan_gate_result jsonb NULL,
+    ADD COLUMN scan_gate_bypassed_by bigint NULL;
+ALTER TABLE public.application_deployment_queues
+    ADD CONSTRAINT application_deployment_queues_scan_gate_bypassed_by_foreign
+    FOREIGN KEY (scan_gate_bypassed_by) REFERENCES public.users (id) ON DELETE SET NULL;
+CREATE TABLE public.image_scan_policies (
     id bigserial NOT NULL PRIMARY KEY,
     uuid varchar(255) NOT NULL,
     scope_type varchar(255) NULL,
@@ -425,12 +466,6 @@ ALTER TABLE public.application_settings
     ADD COLUMN is_image_scan_enabled boolean NOT NULL DEFAULT '1',
     ADD COLUMN image_builds_by_team boolean NULL;
 ALTER TABLE public.applications ADD COLUMN docker_compose_image_overrides json NULL;
-ALTER TABLE public.application_deployment_queues
-    ADD COLUMN scan_gate_result jsonb NULL,
-    ADD COLUMN scan_gate_bypassed_by bigint NULL;
-ALTER TABLE public.application_deployment_queues
-    ADD CONSTRAINT application_deployment_queues_scan_gate_bypassed_by_foreign
-    FOREIGN KEY (scan_gate_bypassed_by) REFERENCES public.users (id) ON DELETE SET NULL;
 ALTER TABLE public.email_notification_settings
     ADD COLUMN image_vulnerabilities_email_notifications boolean NOT NULL DEFAULT '1';
 ALTER TABLE public.discord_notification_settings
@@ -766,6 +801,82 @@ $$"#,
          ADD COLUMN image_scan_grype_timeout integer NOT NULL DEFAULT '600', \
          ADD COLUMN image_scan_cpus decimal(5, 2) NOT NULL DEFAULT '1'",
     ),
+    // v4.7.9. Deletes the executions whose schedule is gone (`whereNotExists`), then
+    // `$table->foreign('scheduled_database_backup_id', 'db_backup_executions_backup_fk')
+    // ->references('id')->on('scheduled_database_backups')->cascadeOnDelete()`.
+    Migration::new(
+        "2026_11_15_120000_cascade_database_backup_executions_on_schedule_delete",
+        "DELETE FROM public.scheduled_database_backup_executions \
+         WHERE NOT EXISTS (SELECT 1 FROM public.scheduled_database_backups \
+             WHERE scheduled_database_backups.id = scheduled_database_backup_executions.scheduled_database_backup_id); \
+         ALTER TABLE public.scheduled_database_backup_executions \
+         ADD CONSTRAINT db_backup_executions_backup_fk \
+         FOREIGN KEY (scheduled_database_backup_id) REFERENCES public.scheduled_database_backups (id) \
+         ON DELETE CASCADE",
+    ),
+    // v4.7.9. Ended deployments without an end time get `updated_at` (`DB::raw('updated_at')`;
+    // the query builder does not touch `updated_at` itself).
+    Migration::new(
+        "2026_11_15_130000_backfill_finished_at_of_ended_deployments",
+        "UPDATE public.application_deployment_queues SET finished_at = updated_at \
+         WHERE finished_at IS NULL \
+           AND status IN ('finished', 'failed', 'cancelled-by-user', 'skipped')",
+    ),
+    // v4.7.9. Keeps one variable of each key per resource and preview flag; it decrypts the
+    // values (`hasValue()`), so the work is a [`Step`].
+    Migration::with_step(
+        "2026_11_15_140000_remove_duplicate_environment_variables",
+        "",
+        Step::RemoveDuplicateEnvironmentVariables,
+    ),
+    // v4.7.9. `ws://` and `wss://` domains become `http://` and `https://` (`preg_replace_callback`,
+    // and `json_encode` of the Compose domains): a [`Step`].
+    Migration::with_step(
+        "2026_11_15_150000_rewrite_websocket_schemes_of_domains",
+        "",
+        Step::RewriteWebsocketSchemesOfDomains,
+    ),
+    // v4.7.9. `$table->string('installation_account')->nullable()->after('installation_id')`
+    // (Postgres has no `after`: the column is last).
+    Migration::new(
+        "2026_11_15_160000_add_installation_account_to_github_apps_table",
+        "ALTER TABLE public.github_apps ADD COLUMN installation_account varchar(255) NULL",
+    ),
+    // v4.7.9. `$table->boolean('created_by_invitation')->default(false)`, then the accounts with a
+    // pending invitation password are marked: a password, `force_password_reset`, no SSO identity.
+    Migration::new(
+        "2026_11_15_170000_add_created_by_invitation_to_users_table",
+        "ALTER TABLE public.users ADD COLUMN created_by_invitation boolean NOT NULL DEFAULT '0'; \
+         UPDATE public.users SET created_by_invitation = true \
+         WHERE password IS NOT NULL AND force_password_reset = true \
+           AND NOT EXISTS (SELECT 1 FROM public.oauth_identities \
+               WHERE oauth_identities.user_id = users.id)",
+    ),
+    // v4.7.9. The healthcheck now checks the expected response text: saved texts are cleared so
+    // existing healthchecks stay as they were.
+    Migration::new(
+        "2026_11_16_085347_clear_unchecked_health_check_response_texts",
+        "UPDATE public.applications SET health_check_response_text = NULL \
+         WHERE health_check_response_text IS NOT NULL",
+    ),
+    // v4.7.9. `$table->string('public_ipv4')->nullable()`, `$table->string('public_ipv6')->nullable()`
+    Migration::new(
+        "2026_11_16_120000_add_public_ips_to_server_settings_table",
+        "ALTER TABLE public.server_settings \
+         ADD COLUMN public_ipv4 varchar(255) NULL, \
+         ADD COLUMN public_ipv6 varchar(255) NULL",
+    ),
+    // v4.7.9. `$table->boolean('is_same_repository')->default(false)`
+    Migration::new(
+        "2026_11_17_161116_add_is_same_repository_to_application_previews_table",
+        "ALTER TABLE public.application_previews \
+         ADD COLUMN is_same_repository boolean NOT NULL DEFAULT '0'",
+    ),
+    // v4.7.9. `$table->text('variable_fs_path')->nullable()`
+    Migration::new(
+        "2026_11_17_212555_add_variable_fs_path_to_local_file_volumes_table",
+        "ALTER TABLE public.local_file_volumes ADD COLUMN variable_fs_path text NULL",
+    ),
 ];
 
 /// The servers `2026_10_27_160258_remove_highlight_log_drain_from_server_settings_table` stops the
@@ -800,7 +911,19 @@ pub async fn highlight_log_drain_servers(url: &str) -> DbResult<Vec<i64>> {
 
 /// Runs the entries of `migrations` the `migrations` table does not list, each in a transaction
 /// with its row, under one new batch number as `php artisan migrate` does. Returns the names run.
+/// Without `APP_KEY`: [`apply_migrations_with_key`] with none.
 pub async fn apply_migrations(url: &str, migrations: &[Migration]) -> DbResult<Vec<String>> {
+    apply_migrations_with_key(url, migrations, None).await
+}
+
+/// [`apply_migrations`] with the instance's `APP_KEY` (and previous keys), which the [`Step`] of
+/// a migration decrypts values with, as upstream's `decrypt()` does. Without one, every value
+/// counts as one the key cannot read, as upstream's `decrypt()` without a key throws.
+pub async fn apply_migrations_with_key(
+    url: &str,
+    migrations: &[Migration],
+    encrypter: Option<&Encrypter>,
+) -> DbResult<Vec<String>> {
     let mut conn = PgConnection::connect(url).await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(LOCK_KEY)
@@ -812,14 +935,25 @@ pub async fn apply_migrations(url: &str, migrations: &[Migration]) -> DbResult<V
     let mut ran = Vec::new();
     for migration in migrations {
         if migration.transaction {
-            let mut tx = conn.begin().await?;
-            if is_listed(&mut tx, migration.name).await? {
-                tx.rollback().await?;
+            // v4.7.9 `Migration` command: Postgres rolls back the migration of a deadlock
+            // (40P01) with another session, so it is started again, up to three attempts.
+            let mut attempt: u64 = 1;
+            let applied = loop {
+                match apply_in_transaction(&mut conn, migration, batch, encrypter).await {
+                    Err(e) if is_deadlock(&e) && attempt < DEADLOCK_ATTEMPTS => {
+                        tracing::warn!(
+                            migration = migration.name,
+                            "Migration deadlocked with another database session, retrying ({attempt}/{DEADLOCK_ATTEMPTS})."
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(5 * attempt)).await;
+                        attempt += 1;
+                    }
+                    result => break result?,
+                }
+            };
+            if !applied {
                 continue;
             }
-            sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
-            log_migration(&mut tx, migration.name, batch).await?;
-            tx.commit().await?;
         } else {
             if is_listed(&mut conn, migration.name).await? {
                 continue;
@@ -834,12 +968,46 @@ pub async fn apply_migrations(url: &str, migrations: &[Migration]) -> DbResult<V
             {
                 sqlx::raw_sql(statement).execute(&mut conn).await?;
             }
+            if let Some(step) = migration.step {
+                step.run(&mut conn, encrypter).await?;
+            }
             log_migration(&mut conn, migration.name, batch).await?;
         }
         ran.push(migration.name.to_owned());
     }
     conn.close().await.ok();
     Ok(ran)
+}
+
+/// `Migration::DEADLOCK_ATTEMPTS`.
+const DEADLOCK_ATTEMPTS: u64 = 3;
+
+/// A `QueryException` with SQLSTATE 40P01.
+fn is_deadlock(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("40P01"))
+}
+
+/// One migration and its `migrations` row in a transaction. `false` when the table lists it.
+async fn apply_in_transaction(
+    conn: &mut PgConnection,
+    migration: &Migration,
+    batch: i32,
+    encrypter: Option<&Encrypter>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    if is_listed(&mut tx, migration.name).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if !migration.sql.trim().is_empty() {
+        sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+    }
+    if let Some(step) = migration.step {
+        step.run(&mut tx, encrypter).await?;
+    }
+    log_migration(&mut tx, migration.name, batch).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn is_listed(conn: &mut PgConnection, name: &str) -> Result<bool, sqlx::Error> {

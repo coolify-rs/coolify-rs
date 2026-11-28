@@ -360,6 +360,35 @@ fn check_domains(errors: &mut Vec<String>, at: &str, value: Option<&Value>) {
     }
 }
 
+/// `ServerTransferBundle::checkComposeDomains`: every service's `domain` of a
+/// `docker_compose_domains` value (a JSON string or an already decoded map).
+fn check_compose_domains(errors: &mut Vec<String>, at: &str, value: Option<&Value>) {
+    let decoded;
+    let value = match value {
+        Some(Value::String(s)) => {
+            decoded = serde_json::from_str::<Value>(s).ok();
+            decoded.as_ref()
+        }
+        other => other,
+    };
+    let entries: Vec<(String, &Value)> = match value {
+        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        _ => return,
+    };
+    for (service, config) in entries {
+        check_domains(
+            errors,
+            &format!("{at}.{service}.domain"),
+            dg(config, "domain"),
+        );
+    }
+}
+
 fn check_storages(errors: &mut Vec<String>, at: &str, resource: &Value) {
     for (i, v) in items(resource.get("persistent_storages")) {
         let p = format!("{at}.persistent_storages.{i}");
@@ -540,11 +569,21 @@ fn content_errors(bundle: &Value) -> Vec<String> {
                     &format!("{aat}.fqdn"),
                     dg(app, "attributes.fqdn"),
                 );
+                check_compose_domains(
+                    &mut errors,
+                    &format!("{aat}.docker_compose_domains"),
+                    dg(app, "attributes.docker_compose_domains"),
+                );
                 check_storages(&mut errors, &aat, app);
                 check_tasks(&mut errors, &aat, app);
                 for (r, preview) in items(app.get("previews")) {
                     let pat = format!("{aat}.previews.{r}");
                     check_domains(&mut errors, &format!("{pat}.fqdn"), preview.get("fqdn"));
+                    check_compose_domains(
+                        &mut errors,
+                        &format!("{pat}.docker_compose_domains"),
+                        preview.get("docker_compose_domains"),
+                    );
                     check_storages(&mut errors, &pat, preview);
                 }
             }
@@ -584,6 +623,35 @@ mod tests {
         let mut errors = Vec::new();
         check_database_ports(&mut errors, "db", &json!({ "attributes": attributes }));
         errors
+    }
+
+    #[test]
+    fn compose_domains_are_checked_per_service() {
+        let mut errors = Vec::new();
+        let value = json!(
+            r#"{"web":{"domain":"https://ok.example.com"},"api":{"domain":"https://x.example.com$(id)"},"db":{"domain":""}}"#
+        );
+        check_compose_domains(&mut errors, "a.docker_compose_domains", Some(&value));
+        assert_eq!(
+            errors,
+            ["a.docker_compose_domains.api.domain: Invalid URL: https://x.example.com$(id)"]
+        );
+
+        let mut errors = Vec::new();
+        let value = json!({ "web": { "domain": "http://nodots" } });
+        check_compose_domains(&mut errors, "p", Some(&value));
+        assert_eq!(
+            errors,
+            [
+                "p.web.domain: Invalid URL: http://nodots. The hostname must be a fully qualified domain name."
+            ]
+        );
+
+        let mut errors = Vec::new();
+        check_compose_domains(&mut errors, "p", Some(&json!("not json")));
+        check_compose_domains(&mut errors, "p", None);
+        check_compose_domains(&mut errors, "p", Some(&json!({ "web": "https://bad$" })));
+        assert!(errors.is_empty());
     }
 
     #[test]

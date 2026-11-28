@@ -554,18 +554,13 @@ async fn build_users(
         else {
             continue;
         };
-        // `canBuildApplications`: every role except deployments only.
-        let settings = target.settings.clone().unwrap_or_default();
-        let deployment_only =
-            settings.get("server_role").and_then(Value::as_str) == Some("deployment");
-        let build_pack = a.str("build_pack").unwrap_or_default();
-        let must_build_elsewhere =
-            deployment_only && !matches!(build_pack, "dockerimage" | "dockercompose");
-        let enabled = a
-            .settings
-            .get("is_build_server_enabled")
-            .is_some_and(crate::serialize::php_truthy);
-        if must_build_elsewhere || enabled {
+        // v4.7.9: `$application->mustBuildOnBuildServer($deploymentServer) ||
+        // $application->isBuildServerEnabled()`: the build server setting only counts for build
+        // packs that support build servers.
+        let target = coolify_jobs::server::ServerInfo::from_row(&target);
+        if coolify_jobs::applications::queue::must_build_on_build_server(&a, &target)
+            || coolify_jobs::applications::queue::is_build_server_enabled(&a)
+        {
             users.push((
                 registries::registry_from_image(image),
                 "Build",

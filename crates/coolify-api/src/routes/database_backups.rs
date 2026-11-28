@@ -720,10 +720,11 @@ async fn message_secrets(state: &AppState, d: &DatabaseRow) -> Result<Vec<String
     Ok(out)
 }
 
-/// `redactBackupExecutionMessage`.
-fn redact_message(ctx: &AuthCtx, message: Option<&str>, secrets: &[String]) -> Value {
+/// `redactBackupExecutionMessage`. `readable`: `canReadResourceSecretsFromApi($database)`
+/// (4.7.7).
+fn redact_message(readable: bool, message: Option<&str>, secrets: &[String]) -> Value {
     match message {
-        Some(m) if ctx.can_read_sensitive => {
+        Some(m) if readable => {
             let locked: Vec<&str> = secrets.iter().map(String::as_str).collect();
             Value::String(coolify_compat::redact::redact_text(m, &[], &locked))
         }
@@ -732,7 +733,7 @@ fn redact_message(ctx: &AuthCtx, message: Option<&str>, secrets: &[String]) -> V
 }
 
 /// An execution as the model serializes it (`size` integer, the rest cast).
-fn present_execution(ctx: &AuthCtx, row: &Record, secrets: &[String]) -> Value {
+fn present_execution(readable: bool, row: &Record, secrets: &[String]) -> Value {
     let mut r = BACKUP_EXECUTION.present(row.clone());
     let size = row
         .get("size")
@@ -742,7 +743,7 @@ fn present_execution(ctx: &AuthCtx, row: &Record, secrets: &[String]) -> Value {
     r.insert("size".into(), size);
     r.insert(
         "message".into(),
-        redact_message(ctx, parts::str_of(row, "message"), secrets),
+        redact_message(readable, parts::str_of(row, "message"), secrets),
     );
     Value::Object(r)
 }
@@ -809,7 +810,9 @@ pub(crate) async fn configs_with_latest_log(
         let latest = parts::latest_execution(&state.db, parts::id_of(row)).await?;
         r.insert(
             "latest_log".into(),
-            latest.map_or(Value::Null, |e| present_execution(ctx, &e, &secrets)),
+            latest.map_or(Value::Null, |e| {
+                present_execution(ctx.can_read_db_secrets(d), &e, &secrets)
+            }),
         );
         out.push(Value::Object(r));
     }
@@ -836,7 +839,7 @@ pub async fn details(
             Value::Array(
                 executions
                     .iter()
-                    .map(|e| present_execution(&ctx, e, &secrets))
+                    .map(|e| present_execution(ctx.can_read_db_secrets(&d), e, &secrets))
                     .collect(),
             ),
         );
@@ -892,7 +895,11 @@ pub async fn executions(
             m.insert("created_at".into(), created_at);
             m.insert(
                 "message".into(),
-                redact_message(&ctx, parts::str_of(e, "message"), &secrets),
+                redact_message(
+                    ctx.can_read_db_secrets(&d),
+                    parts::str_of(e, "message"),
+                    &secrets,
+                ),
             );
             m.insert(
                 "status".into(),
@@ -933,18 +940,31 @@ pub async fn delete(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Failed to delete backup.",
     );
-    let server = server_info(&state, &d).await?;
+    // 4.7.7: the local files are deleted only when the server is reachable, and not again when
+    // they are gone already.
+    let server = server_info(&state, &d)
+        .await?
+        .filter(coolify_jobs::server::ServerInfo::is_functional);
     let id = parts::id_of(&row);
     let executions = parts::executions_of(&state.db, id).await?;
+    // `deleteBackupsLocally(..., throwError: true)` in `DB::transaction()`: a failed `rm` or S3
+    // delete fails the request and keeps every row, so the rows go after all files.
     for e in &executions {
         if let Some(file) = parts::str_of(e, "filename").filter(|f| !f.is_empty() && *f != "0")
+            && !parts::bool_of(e, "local_storage_deleted")
             && let Some(server) = &server
+            && jobs
+                .try_delete_local_backups(&[file.to_owned()], server)
+                .await
+                .is_err()
         {
-            jobs.delete_local_backups(&[file.to_owned()], server).await;
+            return Err(failed);
         }
         if delete_s3 && jobs.delete_s3_copies(e).await.is_err() {
             return Err(failed);
         }
+    }
+    for e in &executions {
         parts::delete_execution(&state.db, parts::id_of(e)).await?;
     }
     parts::delete_backup(&state.db, id).await?;
@@ -988,17 +1008,27 @@ pub async fn delete_execution(
         ))?;
     let delete_s3 = wants_s3_delete(&uri, &lenient_json(&headers, &uri, &body));
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
-    let server = server_info(&state, &d).await?;
+    // 4.7.7: an unreachable server keeps the local file, as when the UI skips the local delete.
+    let server = server_info(&state, &d)
+        .await?
+        .filter(coolify_jobs::server::ServerInfo::is_functional);
+    let failed = ApiError::Message(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to delete backup execution.",
+    );
+    // `deleteBackupsLocally(..., throwError: true)`: a failed `rm` keeps the execution.
     if let Some(file) = parts::str_of(&execution, "filename").filter(|f| !f.is_empty() && *f != "0")
+        && !parts::bool_of(&execution, "local_storage_deleted")
         && let Some(server) = &server
+        && jobs
+            .try_delete_local_backups(&[file.to_owned()], server)
+            .await
+            .is_err()
     {
-        jobs.delete_local_backups(&[file.to_owned()], server).await;
+        return Err(failed);
     }
     if delete_s3 && jobs.delete_s3_copies(&execution).await.is_err() {
-        return Err(ApiError::Message(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to delete backup execution.",
-        ));
+        return Err(failed);
     }
     parts::delete_execution(&state.db, parts::id_of(&execution)).await?;
     tracing::info!(target: "audit", event = "api.database.backup_execution_deleted", team_id = ctx.team_id, database_uuid = %d.uuid, backup_uuid = %backup_uuid, execution_uuid = %execution_uuid, delete_s3, "backup execution deleted");

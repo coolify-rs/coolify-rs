@@ -24,7 +24,7 @@
   let { uuid }: { uuid: string } = $props();
 
   type Update = { package: string; architecture?: string; new_version?: string; current_version?: string; security?: boolean; risk?: string | null; held_reason?: string };
-  type Result = { updates?: Update[]; held_updates?: Update[]; package_manager?: string | null; security_updates?: number | null; reboot_required?: boolean | null } | null;
+  type Result = { updates?: Update[]; held_updates?: Update[]; package_manager?: string | null; security_updates?: number | null; reboot_required?: boolean | null; newer_release?: string | null } | null;
   type Data = {
     name: string;
     patch_check_frequency: string;
@@ -78,6 +78,8 @@
   const totalUpdates = $derived(updates.length);
   const heldUpdates = $derived([...(data?.result?.held_updates ?? [])].sort((a, b) => cmp(a.package, b.package)));
   const packageManager = $derived(data?.result?.package_manager ?? null);
+  // v4.7.9 `data_get($result, 'newer_release')`: a newer Amazon Linux 2023 release.
+  const newerRelease = $derived(data?.result?.newer_release || null);
   const fullUpgradeOnly = $derived(packageManager === 'pacman');
   const securityUpdates = $derived(data?.result?.security_updates ?? null);
   const rebootRequired = $derived(data?.result?.reboot_required === true);
@@ -313,6 +315,16 @@
                   {/if}
                 </span>
               </div>
+
+              {#if newerRelease}
+                <Callout type="info" title={`Amazon Linux ${newerRelease} is available`}>
+                  Amazon Linux keeps the server on its installed release, so the updates on this page and the
+                  automatic security updates come only from that release. Newer fixes come with a new
+                  release. To upgrade, run <code>dnf upgrade --releasever={newerRelease}</code> on the
+                  server, after you read the
+                  <a class="underline" target="_blank" rel="noopener noreferrer" href={`https://docs.aws.amazon.com/linux/al2023/release-notes/relnotes-${newerRelease}.html`}>release notes</a>.
+                </Callout>
+              {/if}
 
               <div class="grid gap-4 {autoUpdatesSupported ? 'lg:grid-cols-3' : ''}">
                 <FormInput

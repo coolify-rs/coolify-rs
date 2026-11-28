@@ -235,20 +235,25 @@
       <SettingsSection title="Repository" description="Configure the Git repository, branch, and commit coolify-rs deploys.">
         {#snippet actions()}
           <div class="flex flex-wrap items-center gap-2">
-            <a target="_blank" class="button" href={data?.branch_location ?? ''}>
-              Repository
-              {@render externalLink()}
-            </a>
+            <!-- v4.7.9 (409950003): only a link that exists is shown. -->
+            {#if data?.branch_location}
+              <a target="_blank" class="button" href={data.branch_location}>
+                Repository
+                {@render externalLink()}
+              </a>
+            {/if}
             {#if data?.installation_path}
               <a target="_blank" class="button" href={data.installation_path}>
                 Git app
                 {@render externalLink()}
               </a>
             {/if}
-            <a target="_blank" class="button" href={data?.commits_url ?? ''}>
-              Commits
-              {@render externalLink()}
-            </a>
+            {#if data?.commits_url}
+              <a target="_blank" class="button" href={data.commits_url}>
+                Commits
+                {@render externalLink()}
+              </a>
+            {/if}
           </div>
         {/snippet}
 

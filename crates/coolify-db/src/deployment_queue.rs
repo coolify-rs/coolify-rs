@@ -122,7 +122,8 @@ pub async fn cancel_superseded(
         let old = deployment(text)?;
         // A conditional update, so a build that starts to deploy at the same moment is never cancelled.
         let done = sqlx::query(
-            "UPDATE application_deployment_queues SET status = 'cancelled-by-user', updated_at = $3 \
+            // v4.7.9 (6f0bb2a5c): with the end time.
+            "UPDATE application_deployment_queues SET status = 'cancelled-by-user', finished_at = $3, updated_at = $3 \
              WHERE id = $1 AND status = $2 AND deploy_started_at IS NULL",
         )
         .bind(old.id)
@@ -271,4 +272,45 @@ where
         .await?;
     tx.commit().await?;
     Ok(Some(next))
+}
+
+/// v4.7.9 `fail_deployments_of_stopped_workers()`: the in-progress deployments that a worker
+/// reserved (`horizon_job_id` or `horizon_job_worker`) without an update for longer than the
+/// deployment timeout of their server (`dynamic_timeout`, 3600 without a server) and
+/// `grace_seconds`. Ids in order.
+pub async fn stale_reserved_in_progress(
+    db: &Db,
+    grace_seconds: i64,
+    now: NaiveDateTime,
+) -> DbResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT q.id FROM application_deployment_queues q \
+         LEFT JOIN servers s ON s.id = q.server_id AND s.deleted_at IS NULL \
+         LEFT JOIN server_settings ss ON ss.server_id = s.id \
+         WHERE q.status = 'in_progress' \
+         AND (q.horizon_job_id IS NOT NULL OR q.horizon_job_worker IS NOT NULL) \
+         AND q.updated_at < $1 - ($2::float8 * interval '1 second') \
+         AND q.updated_at < $1 - ((COALESCE(ss.dynamic_timeout, 3600) + $2::bigint)::float8 * interval '1 second') \
+         ORDER BY q.id",
+    )
+    .bind(now)
+    .bind(grace_seconds)
+    .fetch_all(db.pool())
+    .await?)
+}
+
+/// `fail_unattended_deployment()`: `status = failed` and `finished_at` of a deployment that is
+/// still in progress. False when it is no longer in progress.
+pub async fn fail_if_in_progress(db: &Db, id: i64, now: NaiveDateTime) -> DbResult<bool> {
+    db.ensure_writable()?;
+    let updated = sqlx::query(
+        "UPDATE application_deployment_queues SET status = 'failed', finished_at = $2, updated_at = $2 \
+         WHERE id = $1 AND status = 'in_progress'",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(db.pool())
+    .await?
+    .rows_affected();
+    Ok(updated > 0)
 }

@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::StartContext;
 use super::common::{
-    CONFIGURATION_DIR, b64, ca_mount, cpuset, database_labels, finish_commands, healthcheck,
-    limits, networks, php_filled, ports, volume_entries,
+    CONFIGURATION_DIR, b64, ca_mount, cpuset, database_labels, finish_commands,
+    health_check_port_arguments, healthcheck, limits, networks, php_filled, ports, volume_entries,
 };
 use super::env::{add_coolify_variables, has_key};
 
@@ -95,11 +95,32 @@ pub(super) fn start_commands(ctx: &StartContext<'_>) -> (Vec<String>, String) {
             command.push_str(" --tls --tls_cert_file /etc/dragonfly/certs/server.crt --tls_key_file /etc/dragonfly/certs/server.key --tls_ca_cert_file /etc/dragonfly/certs/coolify-ca.crt");
         }
     }
-    let test: Vec<&str> = if keydb {
-        vec!["CMD", "keydb-cli", "--pass", &password, "ping"]
+    // v4.7.9: KeyDB pings without Coolify's password when its `keydb.conf` sets its own, and on
+    // the port of that file; Dragonfly with SSL pings over TLS.
+    let keydb_conf = d.str("keydb_conf").unwrap_or_default();
+    let port_arguments = health_check_port_arguments(Some(keydb_conf), "-p");
+    let mut test: Vec<&str> = Vec::new();
+    if keydb {
+        test.extend(["CMD", "keydb-cli"]);
+        if !keydb_conf.contains("requirepass") {
+            test.extend(["--pass", password.as_str()]);
+        }
+        test.extend(port_arguments.iter().map(String::as_str));
     } else {
-        vec!["CMD", "redis-cli", "-a", &password, "ping"]
-    };
+        test.extend(["CMD", "redis-cli", "-a", password.as_str()]);
+        if d.bool("enable_ssl") {
+            test.extend([
+                "--tls",
+                "--cacert",
+                "/etc/dragonfly/certs/coolify-ca.crt",
+                "--cert",
+                "/etc/dragonfly/certs/server.crt",
+                "--key",
+                "/etc/dragonfly/certs/server.key",
+            ]);
+        }
+    }
+    test.push("ping");
 
     let mut service = PhpValue::map([
         ("image", PhpValue::from(d.str("image").unwrap_or_default())),

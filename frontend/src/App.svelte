@@ -94,7 +94,8 @@
   $effect(() => {
     const user = session.info?.user.id;
     const team = session.info?.current_team?.id;
-    if (user === undefined || team === undefined) pluginNav.reset();
+    // A forced password reset shows no menus until the new password is set.
+    if (user === undefined || team === undefined || session.info?.force_password_reset) pluginNav.reset();
     else pluginNav.load();
   });
   setUnauthenticatedHandler(() => {
@@ -253,7 +254,8 @@
   <TwoFactorChallenge />
 {:else if !session.info || guestPages.includes(router.current.name)}
   <Login />
-{:else if router.current.name === 'force-password-reset'}
+{:else if router.current.name === 'force-password-reset' || session.info.force_password_reset}
+  <!-- `CheckForcePasswordReset` redirects every page, so the page behind it never loads. -->
   <ForcePasswordReset />
 {:else if router.current.name === 'two-factor-required'}
   <TwoFactorRequired />

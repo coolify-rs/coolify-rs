@@ -22,7 +22,7 @@
     transferred: boolean;
     resources_to_delete: string[];
     detached_applications: { name: string; server_name: string | null; action: string }[];
-    checkboxes: { id: string; label: string; default_warning: string }[];
+    checkboxes: { id: string; label: string; default_warning: string; checked?: boolean }[];
   }
   let plan = $state<DeleteData | null>(null);
 
@@ -47,11 +47,11 @@
   // `Server\Delete::render`.
   const checkboxes = $derived.by(() => {
     if (!facts || facts.transferred) return [];
-    const list: { id: string; label: string; defaultWarning: string }[] = [];
+    const list: { id: string; label: string; defaultWarning: string; checked?: boolean }[] = [];
     const f = facts as ServerFacts & Record<string, unknown>;
     // "Delete all resources (n total): names" and the SSH key option.
     for (const c of plan?.checkboxes ?? []) {
-      list.push({ id: c.id, label: c.label, defaultWarning: c.default_warning });
+      list.push({ id: c.id, label: c.label, defaultWarning: c.default_warning, checked: c.checked });
     }
     if (f.hetzner_server_id) {
       list.push({ id: 'delete_from_hetzner', label: 'Also delete server from Hetzner Cloud', defaultWarning: 'The actual server on Hetzner Cloud will NOT be deleted.' });

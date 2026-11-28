@@ -2,7 +2,9 @@
 //! `Project/Database/ScheduledBackups`, `Project/Database/CreateScheduledBackup`,
 //! `Project/Database/Backup/Execution`, `Project\Database\BackupEdit`,
 //! `Project\Database\BackupExecutions` and `Concerns/ManagesDatabaseBackup`, with the
-//! `/download/backup/{executionId}` route of routes/web.php.
+//! `/download/backup/{executionId}` route of routes/web.php. v4.7.9: one Backups page, whose
+//! schedules open in a modal and whose `Backup\ExecutionHistory` lists the executions of every
+//! schedule.
 
 use axum::Extension;
 use axum::Router;
@@ -40,21 +42,18 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/ui/databases/{uuid}/backups/{backup}/delete",
             post(destroy),
         )
+        .route("/ui/databases/{uuid}/backup-executions", get(history))
         .route(
-            "/ui/databases/{uuid}/backups/{backup}/executions",
-            get(executions),
+            "/ui/databases/{uuid}/backup-executions/cleanup-failed",
+            post(history_cleanup_failed),
         )
         .route(
-            "/ui/databases/{uuid}/backups/{backup}/executions/cleanup-failed",
-            post(cleanup_failed),
+            "/ui/databases/{uuid}/backup-executions/cleanup-deleted",
+            post(history_cleanup_deleted),
         )
         .route(
-            "/ui/databases/{uuid}/backups/{backup}/executions/cleanup-deleted",
-            post(cleanup_deleted),
-        )
-        .route(
-            "/ui/databases/{uuid}/backups/{backup}/executions/{execution}/delete",
-            post(delete_execution),
+            "/ui/databases/{uuid}/backup-executions/{execution}/delete",
+            post(history_delete),
         )
         .route("/ui/backup-downloads", post(prepare_download))
         .route("/ui/backup-downloads/{id}", get(check_download))
@@ -124,11 +123,20 @@ async fn index(
             "enabled": row.get("enabled"),
             "save_s3": row.get("save_s3"),
             "s3_names": storage_names(&state, row).await?,
+            // v4.7.9: the storages with their bucket or type, for the S3 badge and its tooltip.
+            "s3": crate::ui_volume_backups::s3_rows(&state, row, "scheduled_database_backup_s3_storage", "scheduled_database_backup_id").await?,
             "latest_status": latest.as_ref().and_then(|l| l.get("status")),
+            "latest_finished_at": latest.as_ref().and_then(|l| l.get("finished_at")),
             "executions_count": row.get("executions_count"),
         }));
     }
-    Ok(ok(json!({"schedules": schedules})).into_response())
+    Ok(ok(json!({
+        "schedules": schedules,
+        "team_id": d.team_id,
+        // `can('manageBackups', $database)`.
+        "can_manage": ctx.is_team_admin(),
+    }))
+    .into_response())
 }
 
 /// `CreateScheduledBackup::submit`.
@@ -460,8 +468,16 @@ async fn action(
                 "info",
             )
             .await;
-            // Upstream's `success` event is lost in the full redirect to the executions page.
-            Ok(ok(json!({"redirect_executions": true})).into_response())
+            // v4.7.9: a standalone database shows its executions on the same page. A service
+            // database goes to the executions of the schedule, where the `success` event is lost.
+            if d.is_service() {
+                return Ok(ok(json!({"redirect_executions": true})).into_response());
+            }
+            Ok(ok(toasts(&[(
+                "success",
+                "Backup queued. It will be available in a few minutes.",
+            )]))
+            .into_response())
         }
         _ => Err(ApiError::Message(StatusCode::NOT_FOUND, "Not found.")),
     }
@@ -505,32 +521,24 @@ async fn destroy(
         return Err(BAD_PASSWORD);
     }
     let b = find_backup(&state, &ctx, &d, &backup).await?;
-    let id = parts::id_of(&b);
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
-    let executions = parts::executions_of(&state.db, id).await?;
-    if selected(&input, "delete_associated_backups_locally")
-        && let Some(server) = server_of(&state, &d).await?
+    // v4.7.9: `DeleteScheduledDatabaseBackup::run($this->backup, $server, ...)`.
+    let server = server_of(&state, &d).await?;
+    if let Err(message) = jobs
+        .delete_scheduled_database_backup(
+            &b,
+            server.as_ref(),
+            selected(&input, "delete_associated_backups_locally"),
+            selected(&input, "delete_associated_backups_s3"),
+        )
+        .await
     {
-        let files: Vec<String> = executions
-            .iter()
-            .filter_map(|e| parts::str_of(e, "filename"))
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned)
-            .collect();
-        jobs.delete_local_backups(&files, &server).await;
+        return Ok(ok(toasts(&[(
+            "error",
+            &format!("Failed to delete backup: {message}"),
+        )]))
+        .into_response());
     }
-    if selected(&input, "delete_associated_backups_s3") {
-        for e in &executions {
-            if let Err(message) = jobs.delete_s3_copies(e).await {
-                return Ok(ok(toasts(&[(
-                    "error",
-                    &format!("Failed to delete backup: {message}"),
-                )]))
-                .into_response());
-            }
-        }
-    }
-    parts::delete_backup(&state.db, id).await?;
     crate::audit::log(
         &state,
         &ctx,
@@ -570,94 +578,261 @@ async fn secrets(state: &AppState, d: &DatabaseRow) -> Vec<String> {
     out
 }
 
-/// `BackupExecutions`: one page, each row with `s3Replicas`.
-async fn executions(
+/// The ids of the backup schedules of a database (`$database->scheduledBackups()->select('id')`).
+async fn schedule_ids(state: &AppState, d: &DatabaseRow) -> Result<Vec<i64>, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM scheduled_database_backups WHERE database_type = $1 AND database_id = $2",
+    )
+    .bind(d.morph())
+    .bind(d.id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(coolify_db::DbError::from)?)
+}
+
+/// `ExecutionHistory::SORT_COLUMNS` with the direction of a `sortBy` value such as `size_desc`.
+fn history_sort(sort_by: &str) -> Option<(&'static str, &'static str)> {
+    let (column, direction) = sort_by.split_once('_')?;
+    let column = match column {
+        "schedule" => "schedule",
+        "status" => "status",
+        "started" => "started",
+        "size" => "size",
+        _ => return None,
+    };
+    let direction = match direction {
+        "asc" => "ASC",
+        "desc" => "DESC",
+        _ => return None,
+    };
+    Some((column, direction))
+}
+
+/// The `ORDER BY` of `ExecutionHistory::executionQuery()`.
+fn history_order(column: &str, direction: &str) -> String {
+    let first = match column {
+        "schedule" => format!(
+            "(SELECT b.frequency FROM scheduled_database_backups b WHERE b.id = e.scheduled_database_backup_id) {direction}, "
+        ),
+        "status" => format!("e.status {direction}, "),
+        "size" => format!("CAST(NULLIF(e.size::text, '') AS BIGINT) {direction}, "),
+        _ => String::new(),
+    };
+    let created = if column == "started" {
+        direction
+    } else {
+        "DESC"
+    };
+    format!("{first}e.created_at {created}, e.id DESC")
+}
+
+/// v4.7.9 `Backup\ExecutionHistory::render()`: the executions of every backup schedule of the
+/// database, one page, sorted on the server.
+async fn history(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
-    Path((uuid, backup)): Path<(String, String)>,
+    Path(uuid): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    let b = find_backup(&state, &ctx, &d, &backup).await?;
-    let skip = q
-        .get("skip")
+    let db = &state.db;
+    // `updatedPerPage()`: 1 to 100.
+    let per_page = q
+        .get("per_page")
         .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0);
-    let (rows, total) = pages::executions_page(&state.db, parts::id_of(&b), skip, 10).await?;
+        .unwrap_or(10)
+        .clamp(1, 100);
+    let mut page = q
+        .get("page")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let sort_by = q
+        .get("sort")
+        .filter(|s| history_sort(s).is_some())
+        .map_or("started_desc", String::as_str);
+    let (column, direction) = history_sort(sort_by).unwrap_or(("started", "DESC"));
+    let ids = schedule_ids(&state, &d).await?;
+    let schedules = pages::scheduled_backups(db, d.morph(), d.id).await?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scheduled_database_backup_executions WHERE scheduled_database_backup_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_one(db.pool())
+    .await
+    .map_err(coolify_db::DbError::from)?;
+    // A page after the last one shows the last page.
+    let last_page = ((total + per_page - 1) / per_page).max(1);
+    page = page.min(last_page);
+    let texts: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT row_to_json(e)::text FROM scheduled_database_backup_executions e WHERE e.scheduled_database_backup_id = ANY($1) ORDER BY {} LIMIT $2 OFFSET $3",
+        history_order(column, direction)
+    ))
+    .bind(&ids)
+    .bind(per_page)
+    .bind((page - 1) * per_page)
+    .fetch_all(db.pool())
+    .await
+    .map_err(coolify_db::DbError::from)?;
     let secrets = secrets(&state, &d).await;
     let locked: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let mut list = Vec::with_capacity(rows.len());
-    for row in rows {
-        let replicas = pages::execution_replicas(&state.db, parts::id_of(&row)).await?;
-        let mut r = row;
-        if let Some(m) = r.get("message").and_then(Value::as_str) {
-            let safe = coolify_compat::redact::redact_text(m, &[], &locked);
-            r.insert("message".into(), json!(safe));
-        }
-        r.insert("replicas".into(), json!(replicas));
-        list.push(Value::Object(r));
+    let mut list = Vec::with_capacity(texts.len());
+    for text in texts {
+        let Ok(row) = serde_json::from_str::<Record>(&text) else {
+            continue;
+        };
+        list.push(history_row(&state, &d, &schedules, &row, &locked).await?);
     }
+    let timezone = server_of(&state, &d).await?.and_then(|s| {
+        s.settings
+            .get("server_timezone")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
     Ok(ok(json!({
         "executions": list,
         "total": total,
-        "server_timezone": server_of(&state, &d).await?.and_then(|s| s.settings.get("server_timezone").and_then(Value::as_str).map(str::to_owned)),
+        "page": page,
+        "per_page": per_page,
+        "last_page": last_page,
+        "sort": sort_by,
+        "server_timezone": timezone,
         "s3_downloads": s3_downloads_enabled(&state).await,
-        // `$backup->dump_all`: the name of an execution without a database name.
-        "dump_all": parts::bool_of(&b, "dump_all"),
+        "can_delete": ctx.is_team_admin(),
+        "can_manage": ctx.is_team_admin(),
     }))
     .into_response())
 }
 
-/// `BackupExecutions::cleanupFailed`.
-async fn cleanup_failed(
+/// `ExecutionHistory::formatExecution()`.
+async fn history_row(
+    state: &AppState,
+    d: &DatabaseRow,
+    schedules: &[Record],
+    row: &Record,
+    locked: &[&str],
+) -> Result<Value, ApiError> {
+    let id = parts::id_of(row);
+    let schedule_id = row
+        .get("scheduled_database_backup_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let schedule = schedules
+        .iter()
+        .find(|s| parts::id_of(s) == schedule_id)
+        .and_then(|s| parts::str_of(s, "frequency"))
+        .unwrap_or_default();
+    // `$execution->s3Replicas` with their storages: a storage of another team is "Unavailable".
+    // The storage as `ReplicaRow` (name, bucket, team, type), then `s3_uploaded` and
+    // `s3_storage_deleted` of the replica.
+    type Replica = (
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<bool>,
+        Option<bool>,
+    );
+    let replicas: Vec<Replica> =
+        sqlx::query_as(
+            "SELECT s.name::text, s.bucket::text, s.team_id, s.type::text, r.s3_uploaded, r.s3_storage_deleted FROM database_backup_s3_replicas r LEFT JOIN s3_storages s ON s.id = r.s3_storage_id WHERE r.execution_id = $1 ORDER BY r.id",
+        )
+        .bind(id)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(coolify_db::DbError::from)?;
+    let labels: Vec<crate::ui_volume_backups::ReplicaRow> = replicas
+        .iter()
+        .map(|(name, bucket, team, kind, _, _)| (name.clone(), bucket.clone(), *team, kind.clone()))
+        .collect();
+    let s3_storages = crate::ui_volume_backups::replica_storages_text(&labels, d.team_id);
+    let s3_names: Vec<String> = replicas
+        .iter()
+        .map(|(name, _, team, _, _, _)| {
+            if *team == Some(d.team_id) {
+                name.clone().unwrap_or_default()
+            } else {
+                "Unavailable".to_owned()
+            }
+        })
+        .collect();
+    let has_live_s3_copies = replicas
+        .iter()
+        .any(|(_, _, _, _, uploaded, deleted)| *uploaded == Some(true) && *deleted != Some(true));
+    let status = parts::str_of(row, "status").unwrap_or_default().to_owned();
+    // `isDownloadable()`
+    let downloadable = status == "success"
+        && (!parts::bool_of(row, "local_storage_deleted")
+            || parts::bool_of(row, "s3_uploaded") && !parts::bool_of(row, "s3_storage_deleted"));
+    let message =
+        parts::str_of(row, "message").map(|m| coolify_compat::redact::redact_text(m, &[], locked));
+    Ok(json!({
+        "id": id,
+        "uuid": row.get("uuid"),
+        "schedule": schedule,
+        "s3_names": s3_names,
+        "s3_tooltip": (!s3_storages.is_empty()).then(|| format!("S3 storage: {s3_storages}")),
+        "status": status,
+        "started_at": row.get("created_at"),
+        // `$execution->finished_at ?? $execution->updated_at`
+        "finished_at": row.get("finished_at").filter(|v| !v.is_null()).or_else(|| row.get("updated_at")),
+        "size": row.get("size"),
+        "message": message,
+        "filename": row.get("filename"),
+        "local_storage_deleted": parts::bool_of(row, "local_storage_deleted"),
+        "has_live_s3_copies": has_live_s3_copies,
+        "download_url": downloadable.then(|| format!("/download/backup/{id}")),
+    }))
+}
+
+/// `ExecutionHistory::cleanupFailed()`: the failed executions of every schedule.
+async fn history_cleanup_failed(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
-    Path((uuid, backup)): Path<(String, String)>,
+    Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
     if !ctx.is_team_admin() {
         return Err(ApiError::Unauthorized);
     }
-    let b = find_backup(&state, &ctx, &d, &backup).await?;
-    pages::delete_failed_executions(&state.db, parts::id_of(&b)).await?;
+    for id in schedule_ids(&state, &d).await? {
+        pages::delete_failed_executions(&state.db, id).await?;
+    }
     Ok(ok(toasts(&[("success", "Failed backups cleaned up.")])).into_response())
 }
 
-/// `BackupExecutions::cleanupDeleted`.
-async fn cleanup_deleted(
+/// `ExecutionHistory::cleanupDeleted()`.
+async fn history_cleanup_deleted(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
-    Path((uuid, backup)): Path<(String, String)>,
-    body: Bytes,
+    Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
     if !ctx.is_team_admin() {
         return Err(ApiError::Unauthorized);
     }
-    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if !confirmed(&state, &ctx, &input).await? {
-        return Err(BAD_PASSWORD);
+    let mut count = 0;
+    for id in schedule_ids(&state, &d).await? {
+        count += pages::delete_local_deleted_executions(&state.db, id).await?;
     }
-    let b = find_backup(&state, &ctx, &d, &backup).await?;
-    let count = pages::delete_local_deleted_executions(&state.db, parts::id_of(&b)).await?;
-    if count > 0 {
-        let message = format!("Cleaned up {count} backup entries deleted from local storage.");
-        Ok(ok(toasts(&[("success", &message)])).into_response())
-    } else {
-        Ok(ok(toasts(&[(
+    if count == 0 {
+        return Ok(ok(toasts(&[(
             "info",
             "No backup entries found that are deleted from local storage.",
         )]))
-        .into_response())
+        .into_response());
     }
+    let message = format!("Cleaned up {count} backup entries deleted from local storage.");
+    Ok(ok(toasts(&[("success", &message)])).into_response())
 }
 
-/// `BackupExecutions::deleteBackup`.
-async fn delete_execution(
+/// `ExecutionHistory::deleteExecution()`: the execution with its local file and, when selected,
+/// its S3 copies. A local file that the server cannot delete keeps the execution
+/// (`deleteBackupsLocally(..., throwError: true)`).
+async fn history_delete(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
-    Path((uuid, backup, execution)): Path<(String, String, i64)>,
+    Path((uuid, execution)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
@@ -668,35 +843,46 @@ async fn delete_execution(
     if !confirmed(&state, &ctx, &input).await? {
         return Err(BAD_PASSWORD);
     }
-    let b = find_backup(&state, &ctx, &d, &backup).await?;
-    let rows = parts::executions_of(&state.db, parts::id_of(&b)).await?;
-    let Some(row) = rows.iter().find(|e| parts::id_of(e) == execution) else {
-        return Ok(ok(toasts(&[("error", "Backup execution not found.")])).into_response());
+    let ids = schedule_ids(&state, &d).await?;
+    let text: Option<String> = sqlx::query_scalar(
+        "SELECT row_to_json(e)::text FROM scheduled_database_backup_executions e WHERE e.uuid = $1 AND e.scheduled_database_backup_id = ANY($2)",
+    )
+    .bind(&execution)
+    .bind(&ids)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(coolify_db::DbError::from)?;
+    let Some(row) = text.and_then(|t| serde_json::from_str::<Record>(&t).ok()) else {
+        return Err(ApiError::Message(StatusCode::NOT_FOUND, "Not found."));
     };
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
-    if let Some(file) = parts::str_of(row, "filename").filter(|f| !f.is_empty())
-        && !parts::bool_of(row, "local_storage_deleted")
+    let failed = |message: String| {
+        let mut res = toasts(&[("error", &format!("Failed to delete backup: {message}"))]);
+        res["deleted"] = json!(false);
+        ok(res).into_response()
+    };
+    if let Some(file) = parts::str_of(&row, "filename").filter(|f| !f.is_empty())
+        && !parts::bool_of(&row, "local_storage_deleted")
     {
         let Some(server) = server_of(&state, &d).await? else {
-            return Ok(ok(toasts(&[(
-                "error",
-                "Failed to delete backup: The backup server is unavailable.",
-            )]))
-            .into_response());
+            return Ok(failed("The backup server is unavailable.".to_owned()));
         };
-        jobs.delete_local_backups(&[file.to_owned()], &server).await;
+        if let Err(message) = jobs
+            .try_delete_local_backups(&[file.to_owned()], &server)
+            .await
+        {
+            return Ok(failed(message));
+        }
     }
     if selected(&input, "delete_backup_s3")
-        && let Err(message) = jobs.delete_s3_copies(row).await
+        && let Err(message) = jobs.delete_s3_copies(&row).await
     {
-        return Ok(ok(toasts(&[(
-            "error",
-            &format!("Failed to delete backup: {message}"),
-        )]))
-        .into_response());
+        return Ok(failed(message));
     }
-    parts::delete_execution(&state.db, execution).await?;
-    Ok(ok(toasts(&[("success", "Backup deleted.")])).into_response())
+    parts::delete_execution(&state.db, parts::id_of(&row)).await?;
+    let mut res = toasts(&[("success", "Backup deleted.")]);
+    res["deleted"] = json!(true);
+    Ok(ok(res).into_response())
 }
 
 /// `Route::get('/download/backup/{executionId}')`.
@@ -954,19 +1140,37 @@ async fn download_volume_inner(
     ctx: &AuthCtx,
     execution: &str,
 ) -> Result<Response, ApiError> {
-    if !ctx.is_team_admin() {
-        return Ok(message(
-            StatusCode::FORBIDDEN,
-            "Only team admins/owners can download backups.",
-        ));
-    }
     let id = execution.parse::<i64>().map_err(|_| ApiError::Internal)?;
     let (row, backup) = vb::execution_by_id(&state.db, id)
         .await?
         .ok_or(ApiError::Internal)?;
-    let team = backup.get("team_id").and_then(Value::as_i64).unwrap_or(-1);
-    if ctx.team_id != 0 && ctx.team_id != team {
-        return Ok(message(StatusCode::FORBIDDEN, "Permission denied."));
+    let Some(team) = backup.get("team_id").and_then(Value::as_i64) else {
+        return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
+    };
+    // 4.7.7: `can('update', $backup->targetResource())` instead of an admin of the team.
+    let resource = match vb::target_of(&state.db, &backup).await? {
+        Some(target) => {
+            vb::resource_access(
+                &state.db,
+                parts::str_of(&target.row, "resource_type").unwrap_or_default(),
+                target
+                    .row
+                    .get("resource_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-1),
+            )
+            .await?
+        }
+        None => None,
+    };
+    if !resource
+        .as_ref()
+        .is_some_and(|r| can_update_resource(ctx, r))
+    {
+        return Ok(message(
+            StatusCode::FORBIDDEN,
+            "You need write access on this resource to download its backups.",
+        ));
     }
     const NOT_LOCAL: &str = "Backup not found locally on the server.";
     let filename = parts::str_of(&row, "filename")
@@ -1023,17 +1227,24 @@ fn message(code: StatusCode, text: &str) -> Response {
     PhpJson(code, json!({"message": text})).into_response()
 }
 
+/// `can('update', $resource)` of the resource a volume backup belongs to. The session's access
+/// covers the current team only, so a resource of another team is refused.
+fn can_update_resource(ctx: &AuthCtx, r: &vb::ResourceAccess) -> bool {
+    use coolify_domain::AccessLevel;
+    if r.team_id != ctx.team_id {
+        return false;
+    }
+    if r.instance_database && r.team_id == coolify_domain::ROOT_TEAM_ID {
+        return ctx.can_instance_database(AccessLevel::Write);
+    }
+    ctx.can_resource(AccessLevel::Write, Some(r.environment_id), &r.uuid)
+}
+
 async fn download_inner(
     state: &AppState,
     ctx: &AuthCtx,
     execution: &str,
 ) -> Result<Response, ApiError> {
-    if !ctx.is_team_admin() {
-        return Ok(message(
-            StatusCode::FORBIDDEN,
-            "Only team admins/owners can download backups.",
-        ));
-    }
     let Some(id) = execution.parse::<i64>().ok() else {
         return Err(ApiError::Internal);
     };
@@ -1054,13 +1265,20 @@ async fn download_inner(
         dbs::find_of_kind(&state.db, kind, database_id).await?
     };
     let team_id = database.as_ref().map(|d| d.team_id);
-    if ctx.team_id != 0 {
-        let Some(team) = team_id else {
-            return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
-        };
-        if team != ctx.team_id {
-            return Ok(message(StatusCode::FORBIDDEN, "Permission denied."));
-        }
+    let Some(team) = team_id else {
+        return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
+    };
+    // 4.7.7: `can('manageBackups', $database)` (write access on it) instead of an admin of the
+    // team. The session's access covers the current team only.
+    if team != ctx.team_id
+        || !database
+            .as_ref()
+            .is_some_and(|d| ctx.can_db(coolify_domain::AccessLevel::Write, d))
+    {
+        return Ok(message(
+            StatusCode::FORBIDDEN,
+            "You need write access on this database to download its backups.",
+        ));
     }
     let filename = parts::str_of(&row, "filename")
         .unwrap_or_default()
@@ -1099,4 +1317,31 @@ async fn download_inner(
         StatusCode::NOT_FOUND,
         "Backup not found locally on the server.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{history_order, history_sort};
+
+    /// v4.7.9 `ExecutionHistory::sortExecutions()`: only the sort columns and directions.
+    #[test]
+    fn execution_history_sorts_on_known_columns() {
+        assert_eq!(history_sort("size_desc"), Some(("size", "DESC")));
+        assert_eq!(history_sort("schedule_asc"), Some(("schedule", "ASC")));
+        assert_eq!(history_sort("target_asc"), None);
+        assert_eq!(history_sort("size_sideways"), None);
+        assert_eq!(history_sort("started"), None);
+        assert_eq!(
+            history_order("started", "ASC"),
+            "e.created_at ASC, e.id DESC"
+        );
+        assert_eq!(
+            history_order("status", "DESC"),
+            "e.status DESC, e.created_at DESC, e.id DESC"
+        );
+        assert!(
+            history_order("size", "ASC")
+                .starts_with("CAST(NULLIF(e.size::text, '') AS BIGINT) ASC, ")
+        );
+    }
 }

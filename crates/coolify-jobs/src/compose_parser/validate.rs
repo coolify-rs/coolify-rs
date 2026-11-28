@@ -29,12 +29,45 @@ pub fn is_valid_volume_name(name: &str) -> bool {
     VOLUME_NAME.is_match(name)
 }
 
-/// `parseDockerComposeYaml()`: strips a UTF-8 BOM and parses with the higher alias limit.
+/// `parseDockerComposeYaml()`: strips a UTF-8 BOM and parses with the higher alias limit. A file
+/// that does not parse is read once more with its anchors joined to their keys (v4.7.9,
+/// f73a9de35); the error stays the one of the file as written.
 pub fn parse_docker_compose_yaml(
     compose: &str,
 ) -> Result<PhpValue, coolify_compat::yaml_parse::ParseError> {
     let compose = compose.strip_prefix('\u{feff}').unwrap_or(compose);
-    coolify_compat::yaml_parse::parse(compose, MAX_COLLECTION_ALIASES)
+    match coolify_compat::yaml_parse::parse(compose, MAX_COLLECTION_ALIASES) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => {
+            let joined = join_compose_anchors_to_their_keys(compose);
+            if joined == compose {
+                return Err(e);
+            }
+            coolify_compat::yaml_parse::parse(&joined, MAX_COLLECTION_ALIASES).map_err(|_| e)
+        }
+    }
+}
+
+static ANCHOR_BELOW_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?m)^([ \t]*)((?:- )?[^\s#][^\n]*?:)[ \t]*(?:#[^\n]*)?\r?\n([ \t]+)(&[^\s#]+)[ \t]*(?:#[^\n]*)?\r?$",
+    )
+});
+
+/// `joinComposeAnchorsToTheirKeys($compose)`: moves an anchor that is on its own line below a key
+/// to the line of the key (`key:\n  &name` becomes `key: &name`). Docker Compose accepts both
+/// forms, but Symfony YAML only reads the second. Only used after a failed parse, so a valid file
+/// (for example a block scalar with such lines) stays unchanged.
+pub fn join_compose_anchors_to_their_keys(compose: &str) -> String {
+    ANCHOR_BELOW_KEY
+        .replace_all(compose, |c: &regex::Captures<'_>| {
+            if c[3].len() > c[1].len() {
+                format!("{}{} {}", &c[1], &c[2], &c[4])
+            } else {
+                c[0].to_owned()
+            }
+        })
+        .into_owned()
 }
 
 /// `validateShellSafePath($input, $context)`.
@@ -89,12 +122,15 @@ const VALID_MODES: [&str; 13] = [
     "consistent",
 ];
 
-static ENV_WITH_DEFAULT_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r"^\$\{[^}]+:-[^}]*\}"));
 static WINDOWS_DRIVE: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z]:"));
-static SIMPLE_ENV_VAR: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\$\{[a-zA-Z_][a-zA-Z0-9_]*\}\n?\z"));
-static ENV_VAR_WITH_PATH: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\$\{[a-zA-Z_][a-zA-Z0-9_]*\}[/\w.\-]*\n?\z"));
+static ANY_VARIABLE: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{[^}]*\}"));
+static MASKED_VARIABLE: LazyLock<Regex> = LazyLock::new(|| re("\x00(\\d+)\x00"));
+static PLAIN_VARIABLE: LazyLock<Regex> = LazyLock::new(|| re(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"));
+static SOURCE_VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}"));
+
+/// The plain values that a resource sets (`composeVolumeSourceVariables()`).
+pub type VolumeVariables = std::collections::BTreeMap<String, String>;
 
 /// `strrpos`-based split of `rest` into target and an optional valid mode.
 fn split_mode(rest: &str) -> (String, Option<String>) {
@@ -111,43 +147,68 @@ fn split_mode(rest: &str) -> (String, Option<String>) {
     }
 }
 
+/// `rejectComposeVolumeTargetVariable($target, $prefix)` (v4.7.9, ac23e4f62): Coolify stores the
+/// container path and uses it in backups, file storages, and transfers, so it must be a literal
+/// path.
+pub fn reject_compose_volume_target_variable(target: &str, prefix: &str) -> Result<(), String> {
+    if target.contains("${") {
+        return Err(format!(
+            "{prefix}: the container path {target} contains a variable. Coolify does not support variables in the container path of a volume. Write the path without variables, for example /app/data."
+        ));
+    }
+    Ok(())
+}
+
 /// `parseDockerVolumeString($volumeString)`.
-#[allow(clippy::too_many_lines)]
 pub fn parse_docker_volume_string(volume: &str) -> Result<VolumeString, String> {
+    parse_docker_volume_string_with(volume, None)
+}
+
+/// `parseDockerVolumeString($volumeString, $variables)` (v4.7.9): a Compose variable such as
+/// `${VAR:-/data}` can contain a colon, so the split does not look inside variables. With
+/// `variables`, the source resolves them as Docker Compose does
+/// ([`resolve_compose_volume_source_variables`]).
+#[allow(clippy::too_many_lines)]
+pub fn parse_docker_volume_string_with(
+    volume: &str,
+    variables: Option<&VolumeVariables>,
+) -> Result<VolumeString, String> {
     let volume = volume.trim_matches([' ', '\t', '\n', '\r', '\0', '\x0B']);
-    let mut source: Option<String>;
-    let mut target: Option<String> = None;
+    let mut variable_texts: Vec<String> = Vec::new();
+    let masked = ANY_VARIABLE
+        .replace_all(volume, |c: &regex::Captures<'_>| {
+            variable_texts.push(c[0].to_owned());
+            format!("\0{}\0", variable_texts.len() - 1)
+        })
+        .into_owned();
+    let restore = |part: Option<String>| -> Option<String> {
+        part.map(|p| {
+            MASKED_VARIABLE
+                .replace_all(&p, |c: &regex::Captures<'_>| {
+                    c[1].parse::<usize>()
+                        .ok()
+                        .and_then(|i| variable_texts.get(i).cloned())
+                        .unwrap_or_else(|| c[0].to_owned())
+                })
+                .into_owned()
+        })
+    };
+    let volume = masked.as_str();
+    let source: Option<String>;
+    let target: Option<String>;
     let mut mode: Option<String> = None;
 
-    let env_end = ENV_WITH_DEFAULT_PREFIX.find(volume).map(|m| m.end());
-    let colon_count = match env_end {
-        Some(end) => volume[end..].matches(':').count(),
-        None => volume.matches(':').count(),
-    };
+    let colon_count = volume.matches(':').count();
 
     if colon_count == 0 {
         source = Some(volume.to_owned());
         target = Some(volume.to_owned());
     } else if colon_count == 1 {
-        if let Some(end) = env_end {
-            source = Some(volume[..end].to_owned());
-            let remaining = &volume[end..];
-            target = Some(remaining.strip_prefix(':').unwrap_or(remaining).to_owned());
-        } else {
-            let mut parts = volume.split(':');
-            source = parts.next().map(str::to_owned);
-            target = parts.next().map(str::to_owned);
-        }
+        let mut parts = volume.split(':');
+        source = parts.next().map(str::to_owned);
+        target = parts.next().map(str::to_owned);
     } else if colon_count == 2 {
-        if let Some(end) = env_end {
-            source = Some(volume[..end].to_owned());
-            let remaining = &volume[end..];
-            if let Some(rest) = remaining.strip_prefix(':') {
-                let (t, m) = split_mode(rest);
-                target = Some(t);
-                mode = m;
-            }
-        } else if WINDOWS_DRIVE.is_match(volume) {
+        if WINDOWS_DRIVE.is_match(volume) {
             match volume[2..].find(':').map(|i| i + 2) {
                 Some(second) => {
                     source = Some(volume[..second].to_owned());
@@ -201,21 +262,38 @@ pub fn parse_docker_volume_string(volume: &str) -> Result<VolumeString, String> 
         mode = m;
     }
 
+    let mut source = restore(source);
+    let target = restore(target);
+    let mode = restore(mode);
+
     if let Some(s) = source.as_deref()
         && !php::empty_str(s)
     {
-        source = Some(resolve_compose_volume_source_default(s));
+        source = Some(resolve_compose_volume_source_variables(s, variables));
     }
 
-    if let Some(s) = source.as_deref()
-        && !SIMPLE_ENV_VAR.is_match(s)
-        && !ENV_VAR_WITH_PATH.is_match(s)
-    {
-        validate_shell_safe_path(s, "volume source").map_err(|e| {
-            format!("Invalid Docker volume definition: {e} Please use safe path names without shell metacharacters.")
-        })?;
+    if let Some(s) = source.as_deref() {
+        // A ${VAR} that is left is resolved by Docker Compose, not by a shell. The text around it
+        // must be safe.
+        validate_shell_safe_path(&PLAIN_VARIABLE.replace_all(s, ""), "volume source").map_err(
+            |e| {
+                format!("Invalid Docker volume definition: {e} Please use safe path names without shell metacharacters.")
+            },
+        )?;
+        // Coolify creates and manages the host path, so it must know the value of each variable
+        // in it.
+        if variables.is_some()
+            && super::volumes::source_is_local(s)
+            && let Some(c) = PLAIN_VARIABLE.captures(s)
+        {
+            let name = &c[1];
+            return Err(format!(
+                "Invalid Docker volume definition: the host path {s} uses the variable {name}, which has no value. Set {name} in the environment variables of the resource, or add a default, for example ${{{name}:-/data}}."
+            ));
+        }
     }
     if let Some(t) = target.as_deref() {
+        reject_compose_volume_target_variable(t, "Invalid Docker volume definition")?;
         validate_shell_safe_path(t, "volume target").map_err(|e| {
             format!("Invalid Docker volume definition: {e} Please use safe path names without shell metacharacters.")
         })?;
@@ -227,21 +305,45 @@ pub fn parse_docker_volume_string(volume: &str) -> Result<VolumeString, String> 
     })
 }
 
-static WHOLE_BRACED: LazyLock<Regex> = LazyLock::new(|| re(r"^\$\{([^}]+)\}\n?\z"));
-
-/// `resolveComposeVolumeSourceDefault($source)`.
+/// `resolveComposeVolumeSourceVariables($source)` without values: a variable with a default
+/// becomes the default and a variable without one stays as written.
 pub fn resolve_compose_volume_source_default(source: &str) -> String {
-    let Some(c) = WHOLE_BRACED.captures(source) else {
-        return source.to_owned();
+    resolve_compose_volume_source_variables(source, None)
+}
+
+/// `resolveComposeVolumeSourceVariables($source, $variables)` (v4.7.9): resolves the Compose
+/// variables in a volume source as Docker Compose does: `${VAR}` is the value of VAR, and
+/// `${VAR:-default}` or `${VAR-default}` is the value of VAR or else the default. Only non-empty
+/// values count. Without `variables`, or when the result with them is not a host path, a variable
+/// with a default becomes the default and a variable without one stays as written. So a named
+/// volume keeps the name that it always had, and an empty default gives `${VAR}`.
+pub fn resolve_compose_volume_source_variables(
+    source: &str,
+    variables: Option<&VolumeVariables>,
+) -> String {
+    let resolve = |values: Option<&VolumeVariables>| -> String {
+        SOURCE_VARIABLE
+            .replace_all(source, |c: &regex::Captures<'_>| {
+                let name = &c[1];
+                if let Some(value) = values.and_then(|v| v.get(name)).filter(|v| !v.is_empty()) {
+                    return value.clone();
+                }
+                match c.get(2).map(|m| m.as_str()).filter(|d| !d.is_empty()) {
+                    Some(default) => default.to_owned(),
+                    None => format!("${{{name}}}"),
+                }
+            })
+            .into_owned()
     };
-    let inner = &c[1];
-    let Some((var, default)) = inner.split_once(":-") else {
-        return source.to_owned();
+    let without_values = resolve(None);
+    let Some(variables) = variables else {
+        return without_values;
     };
-    if default.is_empty() {
-        format!("${{{var}}}")
+    let with_values = resolve(Some(variables));
+    if super::volumes::source_is_local(&with_values) {
+        with_values
     } else {
-        default.to_owned()
+        without_values
     }
 }
 
@@ -506,6 +608,10 @@ pub fn validate_docker_compose_for_injection(compose: &str) -> Result<(), String
                             validate_compose_array_volume_source(source)?;
                         }
                         if let Some(PhpValue::Str(target)) = get(volume, "target") {
+                            reject_compose_volume_target_variable(
+                                target,
+                                "Invalid Docker volume definition (array syntax)",
+                            )?;
                             validate_shell_safe_path(target, "volume target").map_err(|e| {
                                 format!("Invalid Docker volume definition (array syntax): {e} Please use safe path names without shell metacharacters.")
                             })?;
@@ -556,6 +662,94 @@ pub fn validate_docker_compose_for_injection(compose: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `joinComposeAnchorsToTheirKeys()` (f73a9de35): an anchor on its own line below the key.
+    #[test]
+    fn anchors_below_their_key_are_joined() {
+        let compose = "x-common:\n  &common\n  image: nginx\nservices:\n  web:\n    <<: *common\n";
+        assert_eq!(
+            join_compose_anchors_to_their_keys(compose),
+            "x-common: &common\n  image: nginx\nservices:\n  web:\n    <<: *common\n"
+        );
+        // An anchor at the indentation of the key is not its value.
+        assert_eq!(join_compose_anchors_to_their_keys("a:\n&x\n"), "a:\n&x\n");
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> VolumeVariables {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// `resolveComposeVolumeSourceVariables()` (v4.7.9, 020513ff8 with the v4.7.8 fix): a value
+    /// counts only when the result is a host path, so a named volume keeps its name.
+    #[test]
+    fn volume_sources_resolve_their_variables() {
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA:-./data}", None),
+            "./data"
+        );
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA-./d}", None),
+            "./d"
+        );
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA:-}", None),
+            "${DATA}"
+        );
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA}/config", None),
+            "${DATA}/config"
+        );
+        let v = vars(&[("DATA", "/srv/data"), ("NAME", "volume")]);
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA}/config", Some(&v)),
+            "/srv/data/config"
+        );
+        assert_eq!(
+            resolve_compose_volume_source_variables("${DATA:-./data}", Some(&v)),
+            "/srv/data"
+        );
+        // The value gives a volume name: the source stays as without values.
+        assert_eq!(
+            resolve_compose_volume_source_variables("${NAME:-x}", Some(&v)),
+            "x"
+        );
+        assert_eq!(
+            resolve_compose_volume_source_variables("${MISSING:-./m}", Some(&v)),
+            "./m"
+        );
+    }
+
+    #[test]
+    fn volume_strings_with_variables() {
+        let Ok(v) = parse_docker_volume_string("${DATA:-/srv/a:b}:/data:ro") else {
+            panic!("not parsed");
+        };
+        assert_eq!(v.source.as_deref(), Some("/srv/a:b"));
+        assert_eq!(v.target.as_deref(), Some("/data"));
+        assert_eq!(v.mode.as_deref(), Some("ro"));
+        let values = vars(&[("DATA", "/srv/data")]);
+        let Ok(v) = parse_docker_volume_string_with("${DATA}/config:/config", Some(&values)) else {
+            panic!("not parsed");
+        };
+        assert_eq!(v.source.as_deref(), Some("/srv/data/config"));
+        assert_eq!(
+            parse_docker_volume_string_with("./${UNSET}/x:/x", Some(&values))
+                .err()
+                .unwrap_or_default(),
+            "Invalid Docker volume definition: the host path ./${UNSET}/x uses the variable UNSET, which has no value. Set UNSET in the environment variables of the resource, or add a default, for example ${UNSET:-/data}."
+        );
+        // Without values the variable stays for Docker Compose.
+        assert!(parse_docker_volume_string("./${UNSET}/x:/x").is_ok());
+        assert_eq!(
+            parse_docker_volume_string("data:${TARGET}")
+                .err()
+                .unwrap_or_default(),
+            "Invalid Docker volume definition: the container path ${TARGET} contains a variable. Coolify does not support variables in the container path of a volume. Write the path without variables, for example /app/data."
+        );
+    }
 
     /// `validateComposeServiceName()`: Docker refuses a container name that starts with ".",
     /// "-" or "_", and Coolify puts the service name at the start of the container name.

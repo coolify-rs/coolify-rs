@@ -120,12 +120,19 @@ pub(crate) async fn helper_image(db: &coolify_db::Db) -> String {
     )
 }
 
-/// `railpackBuilderHelperCommand(..., railpackBuilderBootstrapScript().'; docker buildx prune ...')`.
-pub(crate) fn railpack_prune_command(helper_image: &str) -> String {
-    let script = railpack_locked_script(&format!(
-        "{}; docker buildx prune --builder coolify-railpack -af",
+/// v4.7.9 `railpackBuilderPruneScript()`: prunes the build cache of the Railpack builder. Only a
+/// Railpack deployment creates the builder, so the prune is skipped when it does not exist. The
+/// prune fails on a stopped builder, so it starts it first.
+pub(crate) fn railpack_builder_prune_script() -> String {
+    format!(
+        "if DOCKER_CONFIG=/root/.docker docker buildx inspect coolify-railpack >/dev/null 2>&1; then {}; DOCKER_CONFIG=/root/.docker docker buildx prune --builder coolify-railpack -af; fi",
         railpack_bootstrap_script()
-    ));
+    )
+}
+
+/// `railpackBuilderHelperCommand(..., railpackBuilderPruneScript())`.
+pub(crate) fn railpack_prune_command(helper_image: &str) -> String {
+    let script = railpack_locked_script(&railpack_builder_prune_script());
     format!(
         "docker run --rm -v $HOME/.docker/buildx:/root/.docker/buildx -v /var/run/docker.sock:/var/run/docker.sock {helper_image} bash -c '{script}' 2>/dev/null || true"
     )
@@ -658,10 +665,10 @@ mod tests {
 
     #[test]
     fn railpack_prune_bootstraps_under_its_own_lock() {
-        // `railpackBuilderHelperCommand(..., railpackBuilderBootstrapScript().'; docker buildx prune ...')`
+        // `railpackBuilderHelperCommand(..., railpackBuilderPruneScript())`
         assert_eq!(
             railpack_prune_command("ghcr.io/coollabsio/coolify-helper:1.0.13"),
-            "docker run --rm -v $HOME/.docker/buildx:/root/.docker/buildx -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/coollabsio/coolify-helper:1.0.13 bash -c 'exec 9>/root/.docker/buildx/coolify-railpack.lock; if flock -s 9; then :; else exit $?; fi; exec 8>/root/.docker/buildx/coolify-railpack-bootstrap.lock; flock -x 8; DOCKER_CONFIG=/root/.docker docker buildx inspect --bootstrap coolify-railpack >/dev/null 2>&1; flock -u 8; docker buildx prune --builder coolify-railpack -af; status=$?; if flock -n -x 9; then DOCKER_CONFIG=/root/.docker docker buildx stop coolify-railpack >/dev/null 2>&1; fi; exit $status' 2>/dev/null || true"
+            "docker run --rm -v $HOME/.docker/buildx:/root/.docker/buildx -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/coollabsio/coolify-helper:1.0.13 bash -c 'exec 9>/root/.docker/buildx/coolify-railpack.lock; if flock -s 9; then :; else exit $?; fi; if DOCKER_CONFIG=/root/.docker docker buildx inspect coolify-railpack >/dev/null 2>&1; then exec 8>/root/.docker/buildx/coolify-railpack-bootstrap.lock; flock -x 8; DOCKER_CONFIG=/root/.docker docker buildx inspect --bootstrap coolify-railpack >/dev/null 2>&1; flock -u 8; DOCKER_CONFIG=/root/.docker docker buildx prune --builder coolify-railpack -af; fi; status=$?; if flock -n -x 9; then DOCKER_CONFIG=/root/.docker docker buildx stop coolify-railpack >/dev/null 2>&1; fi; exit $status' 2>/dev/null || true"
         );
     }
 

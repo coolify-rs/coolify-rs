@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use super::StartContext;
 use super::common::{
-    CONFIGURATION_DIR, b64, docker_stop_command, pull_image_commands, readme, slug,
+    CONFIGURATION_DIR, b64, docker_stop_command, health_check_port_arguments, pull_image_commands,
+    readme, slug,
 };
 use super::env::{add_coolify_variables, has_key};
 
@@ -59,6 +60,17 @@ pub(super) fn start_commands(p: &StartContext<'_>) -> (Vec<String>, String) {
             env.push(format!("{key}={value}"));
         }
     }
+    // v4.7.9: the image reads these only when it creates the data directory on the first start.
+    for (key, column) in [
+        ("POSTGRES_INITDB_ARGS", "postgres_initdb_args"),
+        ("POSTGRES_HOST_AUTH_METHOD", "postgres_host_auth_method"),
+    ] {
+        if let Some(value) = d.str(column).filter(|v| !v.trim().is_empty())
+            && !has_key(&env, key)
+        {
+            env.push(format!("{key}={value}"));
+        }
+    }
     add_coolify_variables(&mut env, p);
 
     // generate_init_scripts
@@ -83,6 +95,9 @@ pub(super) fn start_commands(p: &StartContext<'_>) -> (Vec<String>, String) {
                 b64(content),
                 quote(&target)
             ));
+            // v4.7.9: the entrypoint runs init scripts as the postgres user; a strict server
+            // umask leaves the file unreadable.
+            commands.push(format!("chmod 644 {}", quote(&target)));
             init_scripts.push(target);
         }
     }
@@ -111,11 +126,24 @@ pub(super) fn start_commands(p: &StartContext<'_>) -> (Vec<String>, String) {
     }
 
     let int = |k: &str, default: i64| d.int(k).unwrap_or(default);
+    // v4.7.9: `healthCheckHostArguments()` (Supabase images over 127.0.0.1) and
+    // `healthCheckPortArguments($this->database->postgres_conf)`.
+    let image = s("image");
+    let mut test: Vec<String> = vec!["CMD".into(), "psql".into()];
+    if let Some(host) = coolify_db::databases::postgres_client_host(&image) {
+        test.extend(["-h".to_owned(), host.to_owned()]);
+    }
+    test.extend(health_check_port_arguments(d.str("postgres_conf"), "-p"));
+    test.extend([
+        "-U".to_owned(),
+        user.clone(),
+        "-d".to_owned(),
+        db_name.clone(),
+        "-c".to_owned(),
+        "SELECT 1".to_owned(),
+    ]);
     let health = PhpValue::map([
-        (
-            "test",
-            PhpValue::strings(["CMD", "psql", "-U", &user, "-d", &db_name, "-c", "SELECT 1"]),
-        ),
+        ("test", PhpValue::strings(test)),
         (
             "interval",
             PhpValue::from(format!("{}s", int("health_check_interval", 15))),
@@ -244,6 +272,14 @@ pub(super) fn start_commands(p: &StartContext<'_>) -> (Vec<String>, String) {
     service.set("volumes", volumes);
     p.apply_docker_options(&mut service);
     if command.len() > 1 {
+        // v4.7.9: the Supabase image keeps its config (listen_addresses, preloaded extensions) in
+        // /etc/postgresql and starts with "postgres -D /etc/postgresql". Keep that directory when
+        // this command replaces the image CMD.
+        if conf.is_none() && coolify_db::databases::is_supabase_image(&image) {
+            // `array_splice($command, 1, 0, ['-D', '/etc/postgresql'])`
+            command.insert(1, "/etc/postgresql".to_owned());
+            command.insert(1, "-D".to_owned());
+        }
         service.set("command", PhpValue::strings(command));
     }
     if d.raw.get("health_check_enabled").and_then(Value::as_bool) == Some(false) {
@@ -291,7 +327,7 @@ pub(super) fn start_commands(p: &StartContext<'_>) -> (Vec<String>, String) {
     }
     commands.push(format!(
         "{} 2>/dev/null || true",
-        docker_stop_command(10, name, p.server.docker_version())
+        docker_stop_command(30, name, p.server.docker_version())
     ));
     commands.push(format!("docker rm -f {name} 2>/dev/null || true"));
     commands.push(format!("docker compose -f {dir}/docker-compose.yml up -d"));

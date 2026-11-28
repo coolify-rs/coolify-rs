@@ -416,6 +416,7 @@ impl DeploymentImageScan {
             return self.pin_bypassed_image(ctx).await;
         }
 
+        let mut pull_error = None;
         if self.is_build_pack("dockerimage") && !self.start_pinned {
             ctx.add_log_entry(
                 &format!("Pulling image ({image_ref}) to scan it before the start."),
@@ -427,12 +428,32 @@ impl DeploymentImageScan {
                 ctx.server_docker_config_prefix(),
                 quote(image_ref)
             );
-            ctx.execute_remote_command(vec![GateCommand::new(pull).hidden()])
+            // v4.7.9: a failed pull (`DeploymentException`) is kept until the inspect tells
+            // whether the image is on the server.
+            if let Err(e) = ctx
+                .execute_remote_command(vec![GateCommand::new(pull).hidden()])
                 .await
-                .map_err(GateStop::Deployment)?;
+            {
+                pull_error = Some(e);
+            }
         }
 
         let image = self.inspect_image_for_scan(ctx, image_ref).await?;
+
+        // v4.7.9: an image that is only on the server cannot be pulled; the gate scans the local
+        // image.
+        if let Some(e) = pull_error {
+            if image.is_none() {
+                return Err(GateStop::Deployment(e));
+            }
+            ctx.add_log_entry(
+                &format!(
+                    "Could not pull the image ({image_ref}) from the registry. Scanning the image that is already on the server."
+                ),
+                STDERR,
+            )
+            .await;
+        }
 
         if let Some(inspected) = &image
             && ctx.rollback()
@@ -669,14 +690,19 @@ impl DeploymentImageScan {
             return Ok(());
         }
 
-        let compose =
-            compose_gate_images(&ctx.generated_docker_compose()).map_err(GateStop::Failed)?;
+        let parsed = parse_compose(&ctx.generated_docker_compose()).map_err(GateStop::Failed)?;
+        let service_images = self
+            .compose_service_images(&parsed, ctx.pull_request_id() != 0)
+            .await
+            .map_err(GateStop::Failed)?;
+        let compose = compose_gate_images(&service_images, &compose_service_names(&parsed));
         for image in &compose.images {
             self.check_gate(ctx, image).await?;
         }
 
         if !self.gate_settled && compose.service_without_image {
-            // A raw Compose service without an image gets a name that Coolify does not know.
+            // A raw Compose service without an image gets a name that Coolify does not know, and
+            // Coolify cannot resolve some variables in an image.
             self.gate_settled = true;
             self.apply_gate(
                 ctx,
@@ -692,8 +718,12 @@ impl DeploymentImageScan {
             return Ok(());
         }
 
-        let yaml = with_pull_policy_never(&ctx.generated_docker_compose(), &self.checked_images)
-            .map_err(GateStop::Failed)?;
+        let yaml = with_pull_policy_never(
+            &ctx.generated_docker_compose(),
+            &service_images,
+            &self.checked_images,
+        )
+        .map_err(GateStop::Failed)?;
         ctx.set_generated_docker_compose(yaml.clone());
         self.write_compose_file_to_workdir(ctx, yaml).await
     }
@@ -890,13 +920,21 @@ impl DeploymentImageScan {
 
         // Images that the gate scanned before the start need no second scan; the others (a scan
         // that could not run, a rollback image that ran before) are scanned now.
+        let is_compose = self.is_build_pack("dockercompose");
+        let compose_images = if is_compose {
+            let parsed = parse_compose(&ctx.generated_docker_compose())?;
+            self.compose_service_images(&parsed, ctx.pull_request_id() != 0)
+                .await?
+        } else {
+            Vec::new()
+        };
         let images = images_after_start(
-            self.is_build_pack("dockercompose"),
-            &ctx.generated_docker_compose(),
+            is_compose,
+            &compose_images,
             ctx.production_image_name().as_deref(),
             self.pinned_image.as_deref(),
             &self.scanned_images,
-        )?;
+        );
 
         if !images.is_empty() {
             // `ScanResourceImagesJob::dispatch($application, $deployment->id, $images, false, $baseImageRef)`.
@@ -908,6 +946,23 @@ impl DeploymentImageScan {
             self.jobs.dispatch_scan_resource_images(job, 0);
         }
         Ok(())
+    }
+
+    /// v4.7.9 `composeServiceImages($compose)`: the image that each service of the Compose file
+    /// starts, keyed by the service name, with the variables of the deployment resolved. Services
+    /// without an image, or with a variable that Coolify cannot resolve, are left out.
+    async fn compose_service_images(
+        &self,
+        compose: &PhpValue,
+        preview: bool,
+    ) -> Result<Vec<(String, String)>, String> {
+        resource_scans::resolve_compose_images(
+            &self.jobs,
+            &self.application,
+            resource_scans::service_images(compose),
+            preview,
+        )
+        .await
     }
 
     /// `writeComposeFileToWorkdir()`: writes the Compose file again after the gate changed it,
@@ -1688,15 +1743,6 @@ fn array_get<'a>(value: &'a PhpValue, key: &str) -> Option<&'a PhpValue> {
     }
 }
 
-/// `collect(data_get($compose, 'services', []))`: a value that is not an array is one item.
-fn compose_services(compose: &PhpValue) -> Vec<&PhpValue> {
-    match array_get(compose, "services") {
-        Some(PhpValue::Array(services)) => services.iter().map(|(_, service)| service).collect(),
-        Some(other) => vec![other],
-        None => Vec::new(),
-    }
-}
-
 /// `data_get($service, 'image')` when it is a string.
 fn service_image(service: &PhpValue) -> Option<&str> {
     match array_get(service, "image") {
@@ -1710,35 +1756,59 @@ fn service_image(service: &PhpValue) -> Option<&str> {
 struct ComposeGateImages {
     /// The images of the services, each once, in the order of the file.
     images: Vec<String>,
-    /// A service has no image (a raw Compose service that is built).
+    /// A service has no image (a raw Compose service that is built), or an image with a variable
+    /// that Coolify cannot resolve.
     service_without_image: bool,
 }
 
-fn compose_gate_images(yaml: &str) -> Result<ComposeGateImages, String> {
-    let compose = parse_compose(yaml)?;
-    let services = compose_services(&compose);
+/// The keys of `(array) ($compose['services'] ?? [])`: a value that is not an array is one item.
+fn compose_service_names(compose: &PhpValue) -> Vec<String> {
+    match array_get(compose, "services") {
+        Some(PhpValue::Array(services)) => {
+            services.iter().map(|(name, _)| name.as_string()).collect()
+        }
+        Some(_) => vec!["0".to_owned()],
+        None => Vec::new(),
+    }
+}
+
+/// `checkComposeGate()`: `service_images` are the resolved images of the services by name
+/// (`composeServiceImages()`), `service_names` every service of the file.
+fn compose_gate_images(
+    service_images: &[(String, String)],
+    service_names: &[String],
+) -> ComposeGateImages {
     let mut images: Vec<String> = Vec::new();
-    for image in services.iter().filter_map(|service| service_image(service)) {
-        if !image.is_empty() && !images.iter().any(|known| known == image) {
-            images.push(image.to_owned());
+    for (_, image) in service_images {
+        if !images.iter().any(|known| known == image) {
+            images.push(image.clone());
         }
     }
-    Ok(ComposeGateImages {
+    ComposeGateImages {
         images,
-        service_without_image: services
+        service_without_image: service_names
             .iter()
-            .any(|service| service_image(service).is_none()),
-    })
+            .any(|name| !service_images.iter().any(|(service, _)| service == name)),
+    }
 }
 
 /// The Compose file of `checkComposeGate()` with `pull_policy: never` for every service whose
-/// image the gate checked, so Compose cannot pull a different image for it.
-fn with_pull_policy_never(yaml: &str, checked_images: &[String]) -> Result<String, String> {
+/// image the gate checked, so Compose cannot pull a different image for it. `service_images`
+/// are the resolved images of the services by name (v4.7.9: an image set with a variable is
+/// matched by the image it starts).
+fn with_pull_policy_never(
+    yaml: &str,
+    service_images: &[(String, String)],
+    checked_images: &[String],
+) -> Result<String, String> {
     let mut compose = parse_compose(yaml)?;
     if let Some(PhpValue::Array(services)) = compose.get_mut("services") {
-        for (_, service) in services.iter_mut() {
-            let checked = service_image(service)
-                .is_some_and(|image| checked_images.iter().any(|checked| checked == image));
+        for (name, service) in services.iter_mut() {
+            let name = name.as_string();
+            let checked = service_images
+                .iter()
+                .find(|(service, _)| *service == name)
+                .is_some_and(|(_, image)| checked_images.iter().any(|checked| checked == image));
             if checked {
                 service.set("pull_policy", PhpValue::Str("never".to_owned()));
             }
@@ -1774,33 +1844,31 @@ fn skips_scan_after_start(skip_build: bool, is_additional_server: bool, rollback
 
 /// The images `dispatchScanAfterStart()` scans: the started images that the gate did not scan
 /// before the start.
+/// `compose_images` are the resolved images of the services of a Compose deploy
+/// (`composeServiceImages()`).
 fn images_after_start(
     is_compose: bool,
-    generated_docker_compose: &str,
+    compose_images: &[(String, String)],
     production_image_name: Option<&str>,
     pinned_image: Option<&str>,
     scanned_images: &[String],
-) -> Result<Vec<String>, String> {
+) -> Vec<String> {
     let scanned = |image: &str| scanned_images.iter().any(|known| known == image);
     if is_compose {
-        let compose = parse_compose(generated_docker_compose)?;
         let mut images: Vec<String> = Vec::new();
-        for image in compose_services(&compose)
-            .into_iter()
-            .filter_map(service_image)
-        {
-            if !image.is_empty() && !scanned(image) && !images.iter().any(|known| known == image) {
-                images.push(image.to_owned());
+        for (_, image) in compose_images {
+            if !scanned(image) && !images.iter().any(|known| known == image) {
+                images.push(image.clone());
             }
         }
-        return Ok(images);
+        return images;
     }
-    Ok(match production_image_name {
+    match production_image_name {
         Some(image_name) if !scanned(image_name) => {
             vec![pinned_image.unwrap_or(image_name).to_owned()]
         }
         _ => Vec::new(),
-    })
+    }
 }
 
 /// `data_get($overrides, $serviceName)`: a dot in the name walks into nested arrays, like
@@ -2146,32 +2214,51 @@ mod tests {
         assert!(compose_with_image("services: [\n  web", "gate-app", &pinned).is_err());
     }
 
+    /// `compose_gate_images()` of a Compose file whose variables have no value.
+    fn gate_images_of(yaml: &str) -> ComposeGateImages {
+        let compose = parse_compose(yaml).unwrap();
+        let images = resource_scans::service_images(&compose)
+            .into_iter()
+            .filter(|(_, image)| !image.contains('$'))
+            .collect::<Vec<_>>();
+        compose_gate_images(&images, &compose_service_names(&compose))
+    }
+
     #[test]
     fn reads_the_images_of_a_compose_deploy_each_once() {
         let compose = "services:\n    web:\n        image: 'nginx:1.27'\n    cache:\n        image: 'redis:7'\n    web2:\n        image: 'nginx:1.27'\n";
         assert_eq!(
-            compose_gate_images(compose),
-            Ok(ComposeGateImages {
+            gate_images_of(compose),
+            ComposeGateImages {
                 images: strings(&["nginx:1.27", "redis:7"]),
                 service_without_image: false,
-            })
+            }
         );
 
         // A raw Compose service without an image gets a name that Coolify does not know.
         let built = "services:\n    web:\n        build: .\n";
         assert_eq!(
-            compose_gate_images(built),
-            Ok(ComposeGateImages {
+            gate_images_of(built),
+            ComposeGateImages {
                 images: Vec::new(),
                 service_without_image: true,
-            })
+            }
         );
         assert_eq!(
-            compose_gate_images("version: '3'\n"),
-            Ok(ComposeGateImages {
+            gate_images_of("version: '3'\n"),
+            ComposeGateImages {
                 images: Vec::new(),
                 service_without_image: false,
-            })
+            }
+        );
+
+        // v4.7.9: an image with a variable that Coolify cannot resolve cannot be gated.
+        assert_eq!(
+            gate_images_of("services:\n    app:\n        image: '${REGISTRY}/app:${TAG}'\n"),
+            ComposeGateImages {
+                images: Vec::new(),
+                service_without_image: true,
+            }
         );
     }
 
@@ -2181,14 +2268,35 @@ mod tests {
             "services:\n    web:\n        image: 'nginx:1.27'\n    worker:\n        image: 'appuuid_worker:{GATE_COMMIT}'\n        build:\n            context: .\n    cache:\n        image: 'redis:7'\n"
         );
         let checked = strings(&["nginx:1.27", &format!("appuuid_worker:{GATE_COMMIT}")]);
+        let images = resource_scans::service_images(&parse_compose(&compose).unwrap());
 
-        let yaml = with_pull_policy_never(&compose, &checked).unwrap();
+        let yaml = with_pull_policy_never(&compose, &images, &checked).unwrap();
 
         assert_eq!(pull_policy_of(&yaml, "web").as_deref(), Some("never"));
         assert_eq!(pull_policy_of(&yaml, "worker").as_deref(), Some("never"));
         // An image the gate could not inspect is pulled as usual.
         assert_eq!(pull_policy_of(&yaml, "cache"), None);
         assert_eq!(image_of(&yaml, "web").as_deref(), Some("nginx:1.27"));
+    }
+
+    #[test]
+    fn stops_compose_from_pulling_a_resolved_image_and_keeps_its_variable() {
+        let compose = "services:\n    app:\n        image: '${APP_IMAGE:-ghcr.io/example/app:1.0}'\n    cache:\n        image: 'redis:${CACHE_VERSION}'\n";
+        // `composeServiceImages()` resolved the variables of the deployment.
+        let images = vec![
+            ("app".to_owned(), "ghcr.io/example/app:1.0".to_owned()),
+            ("cache".to_owned(), "redis:7".to_owned()),
+        ];
+        let checked = strings(&["ghcr.io/example/app:1.0", "redis:7"]);
+
+        let yaml = with_pull_policy_never(compose, &images, &checked).unwrap();
+
+        assert_eq!(pull_policy_of(&yaml, "app").as_deref(), Some("never"));
+        assert_eq!(pull_policy_of(&yaml, "cache").as_deref(), Some("never"));
+        assert_eq!(
+            image_of(&yaml, "app").as_deref(),
+            Some("${APP_IMAGE:-ghcr.io/example/app:1.0}")
+        );
     }
 
     #[test]
@@ -2229,41 +2337,42 @@ mod tests {
         let built = format!("appuuid:{GATE_COMMIT}");
         // The gate is off: the started image is scanned after the deploy.
         assert_eq!(
-            images_after_start(false, "", Some(&built), None, &[]),
-            Ok(vec![built.clone()])
+            images_after_start(false, &[], Some(&built), None, &[]),
+            vec![built.clone()]
         );
         // The gate scanned it before the start.
         assert_eq!(
-            images_after_start(false, "", Some(&built), None, std::slice::from_ref(&built)),
-            Ok(Vec::new())
+            images_after_start(false, &[], Some(&built), None, std::slice::from_ref(&built)),
+            Vec::<String>::new()
         );
         // The gate pinned the image, but its scan could not run: the pinned image is scanned.
         let pinned = format!("ghcr.io/team/app@{GATE_REPO_DIGEST}");
         assert_eq!(
-            images_after_start(false, "", Some(&built), Some(&pinned), &[]),
-            Ok(vec![pinned])
+            images_after_start(false, &[], Some(&built), Some(&pinned), &[]),
+            vec![pinned]
         );
         // The image was never named.
         assert_eq!(
-            images_after_start(false, "", None, None, &[]),
-            Ok(Vec::new())
+            images_after_start(false, &[], None, None, &[]),
+            Vec::<String>::new()
         );
 
         // A Compose image whose gate scan could not run is scanned after the start.
         let compose = "services:\n    web:\n        image: 'nginx:1.27'\n    cache:\n        image: 'redis:7'\n    cache2:\n        image: 'redis:7'\n    job:\n        build: .\n";
+        let images = resource_scans::service_images(&parse_compose(compose).unwrap());
         assert_eq!(
             images_after_start(
                 true,
-                compose,
+                &images,
                 Some("ignored"),
                 None,
                 &strings(&["nginx:1.27"])
             ),
-            Ok(strings(&["redis:7"]))
+            strings(&["redis:7"])
         );
         assert_eq!(
-            images_after_start(true, compose, None, None, &[]),
-            Ok(strings(&["nginx:1.27", "redis:7"]))
+            images_after_start(true, &images, None, None, &[]),
+            strings(&["nginx:1.27", "redis:7"])
         );
     }
 

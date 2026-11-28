@@ -247,6 +247,10 @@ async fn normal_inner(
                     pr.pull_request_id,
                     pr.html_url.as_deref(),
                     "gitea",
+                    super::is_preview_from_same_repository(
+                        p::get(&payload, "pull_request.head.repo.id"),
+                        p::get(&payload, "pull_request.base.repo.id"),
+                    ),
                 )
                 .await?;
                 let result = queue_deployment(
@@ -429,8 +433,18 @@ async fn manual_inner(
                         out.push(json!({"application": name_of(&a), "status": "skipped", "message": "PR title contains [skip cd] or [skip ci]. Skipping preview deployment."}));
                         continue;
                     }
-                    ensure_preview(state, &a, m.pull_request_id, m.html_url.as_deref(), "gitea")
-                        .await?;
+                    ensure_preview(
+                        state,
+                        &a,
+                        m.pull_request_id,
+                        m.html_url.as_deref(),
+                        "gitea",
+                        super::is_preview_from_same_repository(
+                            p::get(&payload, "pull_request.head.repo.id"),
+                            p::get(&payload, "pull_request.base.repo.id"),
+                        ),
+                    )
+                    .await?;
                     let result = queue_deployment(
                         state,
                         &a,

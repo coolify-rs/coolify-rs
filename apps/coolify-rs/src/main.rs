@@ -25,6 +25,7 @@ use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetReques
 use tower_http::trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer};
 
 mod plugin_cli;
+mod user_cli;
 
 /// glibc's malloc keeps freed memory in per-thread arenas, so after a burst of large responses the
 /// process stayed at its peak. mimalloc returns it to the system.
@@ -32,7 +33,7 @@ mod plugin_cli;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The upstream release whose API contract and schema this build implements.
-const UPSTREAM_COMPAT_VERSION: &str = "4.7.6";
+const UPSTREAM_COMPAT_VERSION: &str = "4.7.9";
 
 #[derive(Parser)]
 #[command(name = "coolify-rs", version, about)]
@@ -63,6 +64,16 @@ enum Cmd {
     /// `dns:release-orphaned-records`: release managed DNS records no live resource references.
     #[command(name = "dns:release-orphaned-records")]
     ReleaseOrphanedDnsRecords,
+    /// `user:allow-sso-link`: let the next SSO sign-in link an account that an invitation created,
+    /// and remove its password, passkeys, two-factor authentication, sessions, and API tokens.
+    #[command(name = "user:allow-sso-link")]
+    UserAllowSsoLink {
+        /// The email address of the account.
+        email: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        force: bool,
+    },
     /// Plugin tools: conformance check and the plugin registry's keys and index (no database needed).
     Plugin {
         #[command(subcommand)]
@@ -295,11 +306,20 @@ async fn spawn_terminal_listener(addr: SocketAddr, state: AppState) {
         }
     };
     tracing::info!(%addr, "terminal websocket listening");
-    let router = coolify_api::terminal_ws::router(state).layer(TraceLayer::new_for_http());
+    // The plain HTTP session cookie names of `TrustProxies` (4.7.7) need the peer address.
+    let router = coolify_api::terminal_ws::router(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            coolify_api::session::secure_cookies_over_https,
+        ))
+        .layer(TraceLayer::new_for_http());
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
         {
             tracing::warn!(error = %e, "terminal port stopped");
         }
@@ -467,10 +487,14 @@ async fn run() -> Result<()> {
         coolify_db::bootstrap::create_schema(&cfg.db.url)
             .await
             .context("creating the schema")?;
-        // The dump is Coolify v4.6.0; the v4.7.5 migrations bring it to this build's schema.
-        coolify_db::bootstrap::apply_migrations(&cfg.db.url, coolify_db::bootstrap::MIGRATIONS)
-            .await
-            .context("applying schema changes")?;
+        // The dump is Coolify v4.6.0; the v4.7.x migrations bring it to this build's schema.
+        coolify_db::bootstrap::apply_migrations_with_key(
+            &cfg.db.url,
+            coolify_db::bootstrap::MIGRATIONS,
+            cfg.encrypter.as_ref(),
+        )
+        .await
+        .context("applying schema changes")?;
         println!("schema created");
         return Ok(());
     }
@@ -486,10 +510,14 @@ async fn run() -> Result<()> {
         stop_log_drains = coolify_db::bootstrap::highlight_log_drain_servers(&cfg.db.url)
             .await
             .context("reading the Highlight log drains")?;
-        let ran =
-            coolify_db::bootstrap::apply_migrations(&cfg.db.url, coolify_db::bootstrap::MIGRATIONS)
-                .await
-                .context("applying schema changes")?;
+        // `remove_duplicate_environment_variables` reads the values with APP_KEY.
+        let ran = coolify_db::bootstrap::apply_migrations_with_key(
+            &cfg.db.url,
+            coolify_db::bootstrap::MIGRATIONS,
+            cfg.encrypter.as_ref(),
+        )
+        .await
+        .context("applying schema changes")?;
         if !ran.is_empty() {
             tracing::info!(?ran, "schema changes applied");
         }
@@ -532,6 +560,13 @@ async fn run() -> Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("{out}");
+            Ok(())
+        }
+        Cmd::UserAllowSsoLink { email, force } => {
+            let code = user_cli::allow_sso_link(&db, &email, force).await?;
+            if code != user_cli::SUCCESS {
+                std::process::exit(code);
+            }
             Ok(())
         }
         Cmd::CheckSchema => {

@@ -700,6 +700,9 @@ pub(crate) fn fluent_bit_check(value: &str, parsers_only: bool) -> Option<String
     static PLUGIN: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z0-9_]+\n?\z"));
     let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
     let mut section: Option<String> = None;
+    // 4.7.7: the config replaces the whole Fluent Bit config, so it needs the forward input that
+    // the containers send their logs to.
+    let mut has_forward_input = false;
     for (number, raw) in normalized.split('\n').enumerate() {
         let line = coolify_remote::text::php_trim(raw);
         let n = number + 1;
@@ -751,7 +754,14 @@ pub(crate) fn fluent_bit_check(value: &str, parsers_only: bool) -> Option<String
             if ["lua", "wasm", "exec", "exec_wasi", "file"].contains(&plugin.as_str()) {
                 return Some(format!("line {n} uses the {plugin} plugin."));
             }
+            has_forward_input = has_forward_input || (current == "INPUT" && plugin == "forward");
         }
+    }
+    if !parsers_only && !has_forward_input {
+        return Some(
+            "it has no [INPUT] section with \"Name forward\". Containers send their logs to this input on port 24224."
+                .to_owned(),
+        );
     }
     None
 }
@@ -1117,4 +1127,36 @@ pub async fn tunnel_disable(
     m.insert("message".into(), json!(message));
     m.extend(tunnel_transform(&fresh));
     Ok(ok(Value::Object(m)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_fluent_bit_config_needs_the_forward_input() {
+        let missing = "it has no [INPUT] section with \"Name forward\". Containers send their logs to this input on port 24224.";
+        assert_eq!(
+            fluent_bit_check("[OUTPUT]\n    Name stdout\n    Match *\n", false).as_deref(),
+            Some(missing)
+        );
+        // A forward output is not the input.
+        assert_eq!(
+            fluent_bit_check("[OUTPUT]\n    Name forward\n", false).as_deref(),
+            Some(missing)
+        );
+        assert_eq!(
+            fluent_bit_check(
+                "[INPUT]\n    Name forward\n    Listen 0.0.0.0\n    Port 24224\n[OUTPUT]\n    Name stdout\n",
+                false
+            ),
+            None
+        );
+        // A parsers file has no inputs, and an empty value is not checked.
+        assert_eq!(
+            fluent_bit_check("[PARSER]\n    Name json\n    Format json\n", true),
+            None
+        );
+        assert_eq!(fluent_bit_check("  ", false), None);
+    }
 }

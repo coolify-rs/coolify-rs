@@ -32,6 +32,7 @@
   let manualId = $state('');
   let manualTag = $state('');
   let manualError = $state('');
+  let manualTagError = $state('');
   let tags = $state<Record<number, string>>({});
   // The open menu: `${kind}-${pull_request_id}`.
   let menu = $state<string | null>(null);
@@ -127,6 +128,7 @@
 
   async function submitManual() {
     manualError = '';
+    manualTagError = '';
     try {
       const r = await previewsUi.manual(uuid, manualId, manualTag);
       manualId = '';
@@ -140,6 +142,7 @@
       await load();
     } catch (e) {
       if (e instanceof ApiError && e.errors.pull_request_id?.length) manualError = e.errors.pull_request_id[0];
+      else if (e instanceof ApiError && e.errors.tag?.length) manualTagError = e.errors.tag[0];
       else notify.failure(message(e));
     }
   }
@@ -179,7 +182,7 @@
           <Listbox
             id="isPrDeploymentsPublicEnabled"
             label="PR deployment access"
-            helper="When public, anyone can trigger PR deployments. Otherwise only PRs from branches in the same repository are deployed and fork PRs are blocked.<br><br><span class='font-bold'>Secrets:</span> the code of a fork PR can read all environment variables of its preview. When public, previews do not get preview variables that still have the production value, and shared variables are resolved only in preview variables, not in the compose file of the PR. This is not full isolation: the preview runs on the same server as production, and with the Docker Compose build pack coolify-rs deploys the compose file of the PR, which can, for example, mount host paths. Give previews their own values, and do not use production secrets in them."
+            helper="When public, anyone can trigger PR deployments. Otherwise only PRs from branches in the same repository are deployed and fork PRs are blocked. This setting applies only while preview deployments are enabled. When they are disabled, previews that you deploy by hand are deployed as repository members only.<br><br><span class='font-bold'>Docker Compose:</span> with repository members only, a preview of a branch in the same repository deploys the compose file of its PR. Public previews, and previews added by PR number or through the API, deploy the compose file of the base branch.<br><br><span class='font-bold'>Secrets:</span> the code of a fork PR can read all environment variables of its preview. When public, previews do not get preview variables that have the same value as in production (after shared variables are resolved), and shared variables are resolved only in preview variables, not in the compose file. This is not full isolation: the preview runs on the same server as production. Give previews their own values, and do not use production secrets in them."
             value={data.public_enabled}
             disabled={!canUpdate || !data.enabled}
             options={[
@@ -237,8 +240,8 @@
             submitManual();
           }}
         >
-          <FormInput id="manualPullRequestId" label="Preview ID" helper="Used for domains, logs, container names, and cleanup." error={manualError} bind:value={manualId} />
-          <FormInput id="manualDockerTag" label="Docker tag" helper="For example, pr_1234." bind:value={manualTag} />
+          <FormInput id="manualPullRequestId" label="Preview ID" helper="A positive whole number, for example 1234. Used for domains, logs, container names, and cleanup." error={manualError} bind:value={manualId} />
+          <FormInput id="manualDockerTag" label="Docker tag" helper="For example, pr_1234." error={manualTagError} bind:value={manualTag} />
           {#if canUpdate}
             <button type="submit" class="button">Deploy preview</button>
           {/if}
@@ -279,7 +282,7 @@
                         <span class="min-w-0 truncate">Open preview</span>
                       </a>
                     {/if}
-                    {#if preview.pull_request_html_url}
+                    {#if preview.pull_request_html_url?.startsWith('https://') || preview.pull_request_html_url?.startsWith('http://')}
                       <a target="_blank" rel="noreferrer" title="Open pull request in a new tab" class="listbox-option justify-start! gap-2.5!" href={preview.pull_request_html_url} role="menuitem">
                         <Reicon name="external-link" class="size-3.5 opacity-70" />
                         <span class="min-w-0 truncate">Open pull request</span>
@@ -317,20 +320,20 @@
                   </span>
                 </button>
                 {#if menu === `actions-${pr}`}
-                  <div class="listbox-panel top-full! right-0! left-auto! z-[90]! mt-1! w-52! min-w-52!" role="menu">
+                  <div class="listbox-panel top-full! right-0! left-auto! z-[90]! mt-1! w-max! min-w-52!" role="menu">
                     {#if canUpdate}
-                      <button type="button" class="listbox-option justify-start! gap-2.5!" role="menuitem" onclick={() => runDeploy(() => previewsUi.rebuild(uuid, pr))}>
-                        <Reicon name="refresh" class="size-3.5 opacity-70" />
-                        Rebuild
-                      </button>
                       <button
                         type="button"
                         class="listbox-option justify-start! gap-2.5!"
                         role="menuitem"
                         onclick={() => runDeploy(() => previewsUi.deploy(uuid, { pull_request_id: pr, tag: preview.docker_registry_image_tag ?? '' }))}
                       >
-                        <Reicon name="play-circle" class="size-3.5 opacity-70" />
+                        <Reicon name={isStopped ? 'play-circle' : 'refresh'} class="size-3.5 shrink-0 opacity-70" />
                         {isStopped ? 'Deploy' : 'Redeploy'}
+                      </button>
+                      <button type="button" class="listbox-option justify-start! gap-2.5!" role="menuitem" onclick={() => runDeploy(() => previewsUi.rebuild(uuid, pr))}>
+                        <Reicon name="refresh" class="size-3.5 shrink-0 opacity-70" />
+                        {isStopped ? 'Deploy (without cache)' : 'Redeploy (without cache)'}
                       </button>
                       <!-- `!$previewIsStopped || can('delete')`: Delete shows with the same permission here. -->
                       <div class="my-1 border-t border-neutral-200 dark:border-white/[0.08]"></div>

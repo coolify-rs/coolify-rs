@@ -190,6 +190,7 @@ pub async fn database_backup(
         backup_id: 0,
         service_uuid: None,
         is_instance_database: false,
+        trigger: Default::default(),
     }
 }
 

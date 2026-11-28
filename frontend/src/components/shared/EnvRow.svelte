@@ -338,8 +338,8 @@
             label="Build time"
             disabled={!canUpdate}
             bind:value={isBuildtime}
-            helper="Make this variable available during the Docker build process. Useful for build secrets and dependencies."
-            options={[{ value: true, label: 'Available during build' }, { value: false, label: 'Not available during build' }]}
+            helper="Make this variable available during the Docker build process. Useful for build secrets and dependencies.<br><br>A change to a build-time variable needs a new build, because the variable can change the image. A restart cannot apply it. Select <b>Not available during build</b> when only the running application reads the variable. Then a restart applies a change."
+            options={[{ value: true, label: 'Available during build (a change needs a rebuild)' }, { value: false, label: 'Not available during build' }]}
           />
           <Listbox
             id="is_runtime"

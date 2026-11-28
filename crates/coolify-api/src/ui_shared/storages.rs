@@ -10,6 +10,7 @@ use axum::{Extension, Json, Router};
 use coolify_db::database_parts::{self as parts, NewFileVolume};
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue as C};
+use coolify_jobs::compose_parser::replaced_host_path::{VolumeOwner, replaced_compose_host_path};
 use coolify_jobs::databases::paths;
 use coolify_jobs::server::ServerInfo;
 use regex::Regex;
@@ -109,6 +110,10 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{b}/file/{{id}}/instant"), post(instant_file))
         .route(&format!("{b}/file/{{id}}/load"), post(load_file))
         .route(&format!("{b}/file/{{id}}/convert"), post(convert_file))
+        .route(
+            &format!("{b}/file/{{id}}/use-variable-path"),
+            post(use_variable_path),
+        )
         .route(&format!("{b}/file/{{id}}/delete"), post(delete_file))
 }
 
@@ -298,6 +303,8 @@ fn file_json(state: &AppState, res: &Res, r: &Record, can: bool, dir: &str) -> V
         "is_too_large": too_large,
         "is_read_only": file_read_only(res, r) || too_large,
         "can_delete_from_server": !flag(r, "is_host_file") && !paths::is_outside_resource_directory(fs_path, dir),
+        // v4.7.9: the path that the Compose variable gives while the saved host path is kept.
+        "variable_fs_path": text(r, "variable_fs_path").filter(|p| !p.trim().is_empty()),
     })
 }
 
@@ -320,6 +327,39 @@ async fn show(
                     text(&v, "name").unwrap_or_default(),
                 )
                 .await?);
+        // v4.7.9 `'replacedHostPath' => $this->isComposeOrService ? $storage->replacedComposeHostPath() : null`;
+        // `type()` is 'service' for a service application or database too.
+        let compose_or_service = res.is_compose()
+            || matches!(
+                res.class,
+                Class::ServiceApplication | Class::ServiceDatabase
+            );
+        let replaced_host_path = match (&state.jobs, compose_or_service) {
+            (Some(jobs), true) => {
+                let owner = match res.class {
+                    Class::Application => Some(VolumeOwner::Application(res.id)),
+                    Class::ServiceApplication | Class::ServiceDatabase => res
+                        .int("service_id")
+                        .map(|service_id| VolumeOwner::ServicePart {
+                            service_id,
+                            name: &res.name,
+                        }),
+                    _ => None,
+                };
+                match owner {
+                    Some(owner) => {
+                        replaced_compose_host_path(
+                            jobs,
+                            owner,
+                            text(&v, "name").unwrap_or_default(),
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
         volumes.push(json!({
             "id": id_of(&v),
             "name": v.get("name"),
@@ -328,6 +368,7 @@ async fn show(
             "is_preview_suffix_enabled": v.get("is_preview_suffix_enabled").and_then(Value::as_bool).unwrap_or(true),
             "is_read_only": volume_read_only(&res) || !can,
             "is_shared": shared,
+            "replaced_host_path": replaced_host_path,
         }));
     }
     let files = parts::file_storages(&state.db, &res.morph, res.id).await?;
@@ -1022,6 +1063,62 @@ async fn load_file(
 }
 
 /// `FileStorage::convertToDirectory` and `convertToFile`.
+/// `FileStorage::useVariablePath()` (v4.7.9, 171eae00a): switches a storage that kept its saved
+/// host path to the path that its Compose variable gives. The next deployment mounts the new
+/// path; the data at the saved path stays where it is.
+async fn use_variable_path(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    meta: Meta,
+    Path((kind, uuid, id)): PI,
+) -> ApiResult {
+    let res = find(&state, &ctx, &kind, &uuid).await?;
+    if !ctx.is_team_admin() {
+        return Ok(unauthorized());
+    }
+    let Some(r) = file_of(&state, &res, id).await? else {
+        return Ok(toast_error(StatusCode::NOT_FOUND, "Storage not found."));
+    };
+    let Some(variable_path) = text(&r, "variable_fs_path")
+        .filter(|p| !p.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(toast_error(
+            StatusCode::CONFLICT,
+            "This storage already uses the path of its variable.",
+        ));
+    };
+    parts::update_row(
+        &state.db,
+        FILE_TABLE,
+        id,
+        &[
+            ("fs_path", C::Text(Some(variable_path.clone()))),
+            ("variable_fs_path", C::Text(None)),
+        ],
+        state.now(),
+    )
+    .await?;
+    let mut next = r.clone();
+    next.insert("fs_path".into(), Value::String(variable_path));
+    next.insert("variable_fs_path".into(), Value::Null);
+    audit(
+        &state,
+        &ctx,
+        &meta,
+        &res,
+        "updated",
+        &next,
+        false,
+        json!({"changed_fields": ["fs_path", "variable_fs_path"], "operation": "switched_to_variable_path"}),
+    )
+    .await;
+    Ok(ok(json!({
+        "message": "The storage uses the path of its variable from the next deployment."
+    }))
+    .into_response())
+}
+
 async fn convert_file(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,

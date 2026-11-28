@@ -297,6 +297,28 @@ pub async fn repository_access(
     token: &str,
     repository: &str,
 ) -> Result<(u16, Value), String> {
+    repository_answer(db, source, token, repository)
+        .await
+        .map(|a| (a.status, a.body))
+}
+
+/// A GitHub answer with the headers that `githubRateLimitMessage()` reads.
+#[derive(Debug, Clone)]
+pub struct GithubAnswer {
+    pub status: u16,
+    pub headers: reqwest::header::HeaderMap,
+    pub body: Value,
+}
+
+/// `Http::GitHub(...)->timeout(20)->retry(3, 200, isTransientGithubFailure(...), throw: false)
+/// ->get("/repos/{$gitRepository}")` (4.7.7): only a dropped connection or a 5xx answer is tried
+/// again, so a rate-limited 403 or 429 comes back at once with its headers.
+pub async fn repository_answer(
+    db: Option<&Db>,
+    source: &Record,
+    token: &str,
+    repository: &str,
+) -> Result<GithubAnswer, String> {
     let api = field(source, "api_url").unwrap_or_default();
     let http = git_http::client(
         db,
@@ -305,26 +327,86 @@ pub async fn repository_access(
         Duration::from_secs(20),
     )
     .await?;
-    let mut attempt = 1;
-    loop {
-        let r = http
-            .get(format!("{api}/repos/{repository}"))
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("Accept", "application/vnd.github.v3+json")
-            .header("Authorization", format!("Bearer {token}"))
-            .send_retry()
-            .await;
-        match r {
-            Ok(resp) if resp.status().is_success() || attempt == 3 => {
-                let status = resp.status().as_u16();
-                return Ok((status, resp.json().await.unwrap_or(Value::Null)));
-            }
-            Err(e) if attempt == 3 => return Err(e.to_string()),
-            _ => {}
-        }
-        attempt += 1;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = send_transient_retry_every(
+        || {
+            http.get(format!("{api}/repos/{repository}"))
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("Accept", "application/vnd.github.v3+json")
+                .header("Authorization", format!("Bearer {token}"))
+        },
+        Duration::from_millis(200),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response.json().await.unwrap_or(Value::Null);
+    Ok(GithubAnswer {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// PHP `is_numeric()` of a header value: digits with an optional sign, fraction and exponent,
+/// surrounding whitespace allowed.
+fn header_is_numeric(v: &str) -> Option<f64> {
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("nan") || t.to_ascii_lowercase().contains("inf") {
+        return None;
     }
+    t.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// `githubRateLimitMessage($response)` (4.7.7): GitHub answers a rate-limited request with 403 or
+/// 429, the same status as a missing permission. The message that tells when to try again, or
+/// `None` when the failure is not a rate limit.
+pub fn github_rate_limit_message(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &Value,
+    now: chrono::DateTime<Utc>,
+) -> Option<String> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let retry_after = header_is_numeric(&header("Retry-After"));
+    let reset = header_is_numeric(&header("X-RateLimit-Reset"));
+    let message = match body.get("message") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if header("X-RateLimit-Remaining") != "0"
+        && retry_after.is_none()
+        && !message.to_lowercase().contains("rate limit")
+    {
+        return None;
+    }
+    let retry_at = match (retry_after, reset) {
+        (Some(seconds), _) => now + chrono::Duration::seconds(seconds as i64),
+        (None, Some(timestamp)) => {
+            chrono::DateTime::from_timestamp(timestamp as i64, 0).unwrap_or(now)
+        }
+        (None, None) => now + chrono::Duration::minutes(1),
+    };
+    let text = format!(
+        "GitHub API rate limit exceeded. Try again after {} UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api.",
+        retry_at.format("%Y-%m-%d %H:%M:%S")
+    );
+    let request_id = header("X-GitHub-Request-Id");
+    Some(if request_id.trim().is_empty() {
+        text
+    } else {
+        format!("{text} GitHub request ID: {request_id}.")
+    })
 }
 
 fn authed(request: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
@@ -384,6 +466,22 @@ pub async fn get_with_token(
     endpoint: &str,
     query: &[(&str, &str)],
 ) -> Result<(u16, Value), String> {
+    let (status, body, _) =
+        get_with_token_headers(db, source, token, endpoint, query, false).await?;
+    Ok((status, body))
+}
+
+/// [`get_with_token`] with the headers of the answer. `transient_only`: v4.7.9
+/// `->retry(3, 200, isTransientGithubFailure(...), throw: false)`, so only a dropped connection or
+/// a 5xx answer is tried again and a rate-limited 403 or 429 comes back at once with its headers.
+async fn get_with_token_headers(
+    db: &Db,
+    source: &Record,
+    token: &str,
+    endpoint: &str,
+    query: &[(&str, &str)],
+    transient_only: bool,
+) -> Result<(u16, Value, reqwest::header::HeaderMap), String> {
     let api = field(source, "api_url").unwrap_or_default().to_owned();
     let http = git_http::client(
         Some(db),
@@ -393,9 +491,23 @@ pub async fn get_with_token(
     )
     .await?;
     let url = format!("{api}/{}", endpoint.trim_start_matches('/'));
-    let response = git_http::retry(|| authed(http.get(&url), token).query(query)).await?;
+    let response = if transient_only {
+        send_transient_retry_every(
+            || authed(http.get(&url), token).query(query),
+            Duration::from_millis(200),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        git_http::retry(|| authed(http.get(&url), token).query(query)).await?
+    };
     let status = response.status().as_u16();
-    Ok((status, response.json().await.unwrap_or(Value::Null)))
+    let headers = response.headers().clone();
+    Ok((
+        status,
+        response.json().await.unwrap_or(Value::Null),
+        headers,
+    ))
 }
 
 /// `loadRepositoryByPage($source, $token, $page)`.
@@ -406,19 +518,23 @@ pub async fn repository_page(
     page: i64,
 ) -> Result<Value, String> {
     let page_text = page.to_string();
-    let (status, body) = get_with_token(
+    let (status, body, headers) = get_with_token_headers(
         db,
         source,
         token,
         "/installation/repositories",
         &[("per_page", "100"), ("page", page_text.as_str())],
+        true,
     )
     .await?;
     if status != 200 {
-        let error = body
-            .get("message")
-            .and_then(Value::as_str)
-            .map_or_else(|| format!("HTTP {status}"), str::to_owned);
+        let error = github_rate_limit_message(status, &headers, &body, chrono::Utc::now())
+            .or_else(|| {
+                body.get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
         return Err(format!(
             "Failed to load repositories for {} with error: {error}",
             field(source, "name").unwrap_or_default()
@@ -756,6 +872,16 @@ pub async fn fetch_permissions(db: &Db, enc: &Encrypter, source: &Record) -> Res
                 answer
             ));
         }
+        // v4.7.9: the installation also names the account that installed the App.
+        if let Some(map) = body.as_object_mut() {
+            map.insert(
+                "installation_account".into(),
+                answer
+                    .pointer("/account/login")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
         answer.get("permissions").cloned().unwrap_or(Value::Null)
     };
     if let Some(map) = body.as_object_mut() {
@@ -826,6 +952,15 @@ pub async fn sync_permissions(
     .execute(db.pool())
     .await
     .map_err(|e| e.to_string())?;
+    // v4.7.9 `if ($installation) { $this->github_app->installation_account = data_get($installation, 'account.login'); }`.
+    if let Some(account) = info.get("installation_account") {
+        sqlx::query("UPDATE github_apps SET installation_account = $1 WHERE id = $2")
+            .bind(account.as_str())
+            .bind(source.get("id").and_then(Value::as_i64))
+            .execute(db.pool())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -918,63 +1053,171 @@ pub async fn manifest_conversion(
     response.json().await.map_err(|e| e.to_string())
 }
 
-/// `githubInstallationVerificationError()`: why the installation does not belong to this App.
+/// The answer of `GET /app/installations/{id}`: status, `Date` header and JSON body (null when the
+/// body is not JSON).
+#[derive(Debug, Clone)]
+pub struct InstallationAnswer {
+    pub status: u16,
+    pub date: Option<String>,
+    pub body: Value,
+}
+
+impl InstallationAnswer {
+    pub fn successful(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+/// `requestGithubInstallation()` (4.7.7): the installation, asked with the App's JWT.
+pub async fn request_installation(
+    db: &Db,
+    enc: &Encrypter,
+    source: &Record,
+    installation_id: &str,
+) -> Result<InstallationAnswer, String> {
+    let jwt = jwt(db, enc, source).await?;
+    let api = field(source, "api_url").unwrap_or_default().to_owned();
+    let http = git_http::client(
+        Some(db),
+        git_http::may_use_private_networks(source),
+        &api,
+        Duration::from_secs(10),
+    )
+    .await?;
+    let response = http
+        .get(format!("{api}/app/installations/{installation_id}"))
+        .header("Authorization", format!("Bearer {jwt}"))
+        .header("Accept", "application/vnd.github+json")
+        .send_retry()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status().as_u16();
+    let date = date_header(&response);
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    Ok(InstallationAnswer { status, date, body })
+}
+
+/// `verifiedGithubInstallation()` (4.7.7): the installation, or the reason the verification
+/// failed.
+pub async fn verified_installation(
+    db: &Db,
+    enc: &Encrypter,
+    source: &Record,
+    installation_id: &str,
+) -> Result<Value, String> {
+    let has_key = app_private_key(db, enc, source)
+        .await
+        .is_ok_and(|k| !k.is_empty());
+    let app_id = id_text(source, "app_id");
+    if app_id.is_empty() || app_id == "null" || !has_key {
+        return Err("The GitHub App ID or private key is missing.".into());
+    }
+    let answer = async {
+        let answer = request_installation(db, enc, source, installation_id).await?;
+        if !answer.successful() {
+            assert_clock_in_sync(answer.date.as_deref())?;
+        }
+        Ok::<_, String>(answer)
+    }
+    .await;
+    let answer = answer.map_err(|e| e.replace("<br>", " "))?;
+    if !answer.successful() {
+        return Err(format!(
+            "GitHub API returned HTTP {}: {}",
+            answer.status,
+            answer
+                .body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("no error message found")
+        ));
+    }
+    let answered = answer
+        .body
+        .get("app_id")
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+        .unwrap_or_default();
+    if !answer.body.is_object() || answered != app_id {
+        return Err("The installation belongs to a different GitHub App.".to_owned());
+    }
+    Ok(answer.body)
+}
+
+/// `githubInstallationVerificationError()` of 4.7.6: why the installation does not belong to
+/// this App.
 pub async fn installation_verification_error(
     db: &Db,
     enc: &Encrypter,
     source: &Record,
     installation_id: &str,
 ) -> Option<String> {
-    let has_key = app_private_key(db, enc, source)
+    verified_installation(db, enc, source, installation_id)
         .await
-        .is_ok_and(|k| !k.is_empty());
-    let app_id = id_text(source, "app_id");
-    if app_id.is_empty() || app_id == "null" || !has_key {
-        return Some("The GitHub App ID or private key is missing.".into());
-    }
-    let answer = async {
-        let jwt = jwt(db, enc, source).await?;
-        let api = field(source, "api_url").unwrap_or_default().to_owned();
-        let http = git_http::client(
-            Some(db),
-            git_http::may_use_private_networks(source),
-            &api,
-            Duration::from_secs(10),
-        )
-        .await?;
-        let response = http
-            .get(format!("{api}/app/installations/{installation_id}"))
-            .header("Authorization", format!("Bearer {jwt}"))
-            .header("Accept", "application/vnd.github+json")
-            .send_retry()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            assert_clock_in_sync(date_header(&response).as_deref())?;
+        .err()
+}
+
+/// `installationReplacesSourceInstallation()` (4.7.7) after its first check, with the answer for
+/// the source's current installation (`None` when asking failed): it was removed at GitHub, or it
+/// belongs to the same account as the new one (a reinstall).
+pub fn installation_replaces(current: Option<&InstallationAnswer>, new: &Value) -> bool {
+    match current {
+        None => false,
+        Some(answer) if answer.status == 404 => true,
+        Some(answer) => {
+            answer.successful() && answer.body.pointer("/account/id") == new.pointer("/account/id")
         }
-        Ok::<_, String>(response)
     }
-    .await;
-    let response = match answer {
-        Ok(r) => r,
-        Err(e) => return Some(e.replace("<br>", " ")),
+}
+
+/// `syncGithubAppOwner()` (4.7.7): GitHub registers the App on the account that it shows in its
+/// form, not always on the organization of the manifest URL. The new `organization` (the owner
+/// when it is an organization), and the warning when the owner is not the requested organization.
+/// `None` when the answer names no owner: nothing changes.
+pub fn synced_owner(
+    requested: Option<&str>,
+    owner: &Value,
+) -> Option<(Option<String>, Option<String>)> {
+    let login = owner
+        .get("login")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|l| !l.trim().is_empty())?;
+    let requested = normalize_organization(requested).filter(|r| !r.trim().is_empty());
+    let kind = owner.get("type").and_then(Value::as_str);
+    let is_organization = kind == Some("Organization");
+    let organization = is_organization.then(|| login.clone());
+    let Some(requested) = requested else {
+        return Some((organization, None));
     };
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    if !status.is_success() {
-        return Some(format!(
-            "GitHub API returned HTTP {}: {}",
-            status.as_u16(),
-            body.get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("no error message found")
-        ));
+    if is_organization && requested.to_lowercase() == login.to_lowercase() {
+        return Some((organization, None));
     }
-    let answered = body
-        .get("app_id")
-        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-        .unwrap_or_default();
-    (answered != app_id).then(|| "The installation belongs to a different GitHub App.".to_owned())
+    let (login, requested) = (html_escape(&login), html_escape(&requested));
+    let account = if kind == Some("User") {
+        format!("personal account {login}")
+    } else {
+        format!("account {login}")
+    };
+    Some((
+        organization,
+        Some(format!(
+            "GitHub registered this GitHub App on your {account}, not on the organization {requested}. \
+             It can only be installed on {login}. Make sure that your GitHub user is an owner or a GitHub App manager of {requested}, \
+             then delete this GitHub App on GitHub and in Coolify, and create it again."
+        )),
+    ))
+}
+
+/// `e()`: `htmlspecialchars` with quotes.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#039;")
 }
 
 /// `githubApiUrlFromHtmlUrl($htmlUrl)`.
@@ -1016,6 +1259,75 @@ pub fn normalize_organization(v: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
     use rsa::pkcs1::EncodeRsaPrivateKey;
+
+    #[test]
+    fn the_github_app_owner_follows_the_registration() {
+        use serde_json::json;
+        // No owner in the answer: nothing changes.
+        assert_eq!(synced_owner(Some("acme"), &json!({})), None);
+        // Registered on the requested organization (any case): no warning.
+        assert_eq!(
+            synced_owner(
+                Some("/Acme/"),
+                &json!({"login": "acme", "type": "Organization"})
+            ),
+            Some((Some("acme".to_owned()), None))
+        );
+        // No organization asked for: a personal App clears it.
+        assert_eq!(
+            synced_owner(None, &json!({"login": "alice", "type": "User"})),
+            Some((None, None))
+        );
+        // Asked for an organization, registered on the user.
+        let (organization, warning) =
+            synced_owner(Some("acme"), &json!({"login": "alice", "type": "User"})).unwrap();
+        assert_eq!(organization, None);
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                "GitHub registered this GitHub App on your personal account alice, not on the organization acme. \
+                 It can only be installed on alice. Make sure that your GitHub user is an owner or a GitHub App manager of acme, \
+                 then delete this GitHub App on GitHub and in Coolify, and create it again."
+            )
+        );
+        // Another organization.
+        let (organization, warning) = synced_owner(
+            Some("acme"),
+            &json!({"login": "other", "type": "Organization"}),
+        )
+        .unwrap();
+        assert_eq!(organization.as_deref(), Some("other"));
+        assert!(
+            warning
+                .unwrap()
+                .starts_with("GitHub registered this GitHub App on your account other, ")
+        );
+    }
+
+    #[test]
+    fn an_installation_replaces_a_removed_or_same_account_one() {
+        use serde_json::json;
+        let answer = |status: u16, body: Value| InstallationAnswer {
+            status,
+            date: None,
+            body,
+        };
+        let new = json!({"account": {"id": 7, "login": "acme"}});
+        assert!(installation_replaces(Some(&answer(404, Value::Null)), &new));
+        assert!(installation_replaces(
+            Some(&answer(200, json!({"account": {"id": 7}}))),
+            &new
+        ));
+        assert!(!installation_replaces(
+            Some(&answer(200, json!({"account": {"id": 8}}))),
+            &new
+        ));
+        assert!(!installation_replaces(
+            Some(&answer(500, Value::Null)),
+            &new
+        ));
+        assert!(!installation_replaces(None, &new));
+    }
 
     /// A one-route GitHub API stand-in: `/repos/o/r` answers 200, everything else 404.
     async fn fake_api() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -1063,13 +1375,77 @@ mod tests {
             (200, Some(42))
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // A failed answer is tried three times and the last one is returned.
+        // 4.7.7: only a transient failure is tried again; a 404 answers at once.
         let (status, body) = repository_access(None, &source, "tok", "o/missing")
             .await
             .unwrap();
         assert_eq!(status, 404);
         assert_eq!(body["message"], "Not Found");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rate_limits_are_reported_with_the_time_to_retry() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use serde_json::json;
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            h
+        };
+        // A missing permission is no rate limit.
+        assert_eq!(
+            github_rate_limit_message(403, &headers(&[]), &json!({"message": "Forbidden"}), now),
+            None
+        );
+        assert_eq!(
+            github_rate_limit_message(
+                404,
+                &headers(&[("X-RateLimit-Remaining", "0")]),
+                &json!({}),
+                now
+            ),
+            None
+        );
+        // The reset time of the primary limit, with the request id.
+        assert_eq!(
+            github_rate_limit_message(
+                403,
+                &headers(&[
+                    ("X-RateLimit-Remaining", "0"),
+                    ("X-RateLimit-Reset", "1700000600"),
+                    ("X-GitHub-Request-Id", "ABCD:1234"),
+                ]),
+                &json!({"message": "API rate limit exceeded"}),
+                now
+            )
+            .as_deref(),
+            Some(
+                "GitHub API rate limit exceeded. Try again after 2023-11-14 22:23:20 UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api. GitHub request ID: ABCD:1234."
+            )
+        );
+        // A secondary limit: Retry-After wins.
+        assert_eq!(
+            github_rate_limit_message(429, &headers(&[("Retry-After", "60")]), &json!({}), now)
+                .as_deref(),
+            Some(
+                "GitHub API rate limit exceeded. Try again after 2023-11-14 22:14:20 UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api."
+            )
+        );
+        // Only the message names it: one minute.
+        assert!(
+            github_rate_limit_message(
+                403,
+                &headers(&[]),
+                &json!({"message": "You have exceeded a secondary rate limit"}),
+                now
+            )
+            .unwrap()
+            .contains("2023-11-14 22:14:20 UTC")
+        );
     }
 
     /// Answers 503 to the first `fail` requests, then 200.
@@ -1147,6 +1523,54 @@ mod tests {
         assert_eq!(
             error,
             "System time is out of sync with GitHub API time:<br>- System time: 2026-11-01 12:00:00 UTC<br>- GitHub time: 2026-11-01 12:05:00 UTC<br>- Difference: 300 seconds<br>Please synchronize your system clock."
+        );
+    }
+
+    /// Upstream `githubRateLimitMessage()`.
+    #[test]
+    fn rate_limited_answers_say_when_to_try_again() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            h
+        };
+        // 2026-01-01 00:00:00 UTC.
+        let now = chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap();
+        let body = serde_json::json!({"message": "API rate limit exceeded for installation."});
+        assert_eq!(
+            github_rate_limit_message(
+                403,
+                &headers(&[
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "1767229200"),
+                    ("x-github-request-id", "AB:CD")
+                ]),
+                &body,
+                now
+            )
+            .as_deref(),
+            Some(
+                "GitHub API rate limit exceeded. Try again after 2026-01-01 01:00:00 UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api. GitHub request ID: AB:CD."
+            )
+        );
+        assert_eq!(
+            github_rate_limit_message(429, &headers(&[("retry-after", "30")]), &Value::Null, now)
+                .as_deref(),
+            Some(
+                "GitHub API rate limit exceeded. Try again after 2026-01-01 00:00:30 UTC. See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api."
+            )
+        );
+        let denied = serde_json::json!({"message": "Resource not accessible by integration"});
+        assert_eq!(
+            github_rate_limit_message(403, &headers(&[]), &denied, now),
+            None
+        );
+        assert_eq!(
+            github_rate_limit_message(404, &headers(&[]), &body, now),
+            None
         );
     }
 

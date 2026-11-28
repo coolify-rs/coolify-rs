@@ -239,6 +239,39 @@ impl CommitDetails {
     }
 }
 
+/// The authority of a URL without its scheme (`host[:port]`, without `user:password@`) and the
+/// rest of it (`Url::withUserInfo('')`). `None` without a host.
+fn without_user_info(rest: &str) -> Option<(&str, &str)> {
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, tail))
+}
+
+/// `Application::sourceRepositoryUrl()` (v4.7.9): the web URL of the repository of an
+/// application with a Git source. The repository is usually stored as `owner/name`, but deploy key
+/// and public applications can store a full SSH or http(s) URL.
+fn source_repository_url(html_url: &str, git_repository: &str) -> String {
+    // `httpsUrlFromSshGitRepository()`.
+    if let Some(https) = crate::github::ssh_git_url_to_https(git_repository) {
+        return https.strip_suffix(".git").unwrap_or(&https).to_owned();
+    }
+    if let Some((scheme, rest)) = git_repository.split_once("://")
+        && matches!(scheme, "http" | "https")
+    {
+        let trimmed = rest.strip_suffix(".git").unwrap_or(rest);
+        if let Some((host, tail)) = without_user_info(trimmed) {
+            return format!("{scheme}://{host}{tail}");
+        }
+    }
+    format!("{html_url}/{git_repository}")
+}
+
 /// `Application::gitCommitLink($link)`.
 pub fn git_commit_link(
     source_html_url: Option<&str>,
@@ -252,7 +285,10 @@ pub fn git_commit_link(
         } else {
             "commit"
         };
-        return Some(format!("{html}/{repo}/{path}/{commit}"));
+        return Some(format!(
+            "{}/{path}/{commit}",
+            source_repository_url(html, repo)
+        ));
     }
     let repo = git_repository?;
     let repo = crate::github::ssh_git_url_to_https(repo).unwrap_or_else(|| repo.to_owned());
@@ -262,14 +298,7 @@ pub fn git_commit_link(
     }
     // `Url::fromString(...)->withUserInfo('')`.
     let trimmed = rest.strip_suffix(".git").unwrap_or(rest);
-    let (authority, tail) = match trimmed.find(['/', '?', '#']) {
-        Some(i) => trimmed.split_at(i),
-        None => (trimmed, ""),
-    };
-    let host = authority.rsplit('@').next()?;
-    if host.is_empty() {
-        return None;
-    }
+    let (host, tail) = without_user_info(trimmed)?;
     let path = tail.split(['?', '#']).next().unwrap_or_default();
     let path = if path.ends_with('/') {
         path.to_owned()
@@ -449,6 +478,40 @@ pub struct DatabaseBackup {
     /// `StandalonePostgresql::isInstanceDatabase()`: the database of Coolify itself (id 0).
     #[serde(default)]
     pub is_instance_database: bool,
+    /// `$trigger` (v4.7.9): what started the run.
+    #[serde(default)]
+    pub trigger: BackupTrigger,
+}
+
+/// `App\Enums\BackupTrigger` (v4.7.9): what started a run of a database backup. Notifications
+/// show it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupTrigger {
+    #[default]
+    Scheduled,
+    Manual,
+    BeforeUpdate,
+}
+
+impl BackupTrigger {
+    /// The enum value, as the webhook payload sends it.
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::Manual => "manual",
+            Self::BeforeUpdate => "before_update",
+        }
+    }
+
+    /// `label()`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::Manual => "Manual",
+            Self::BeforeUpdate => "Before Coolify update",
+        }
+    }
 }
 
 impl DatabaseBackup {
@@ -875,6 +938,9 @@ pub enum Notification {
     VolumeBackupSuccess {
         backup: VolumeBackup,
         warning: Option<String>,
+        /// `$uploadFailed` (v4.7.9): the archive is on the server, but its upload failed.
+        #[serde(default)]
+        upload_failed: bool,
     },
     VolumeBackupFailed {
         backup: VolumeBackup,
@@ -1066,7 +1132,37 @@ fn recovery_summary(
     }
 }
 
-fn volume_success_summary(b: &VolumeBackup, warning: Option<&str>) -> String {
+/// `VolumeBackup\BackupSuccess::level()` (v4.7.9): a failed upload is an error, a warning a
+/// warning.
+fn volume_success_level(warning: Option<&str>, upload_failed: bool) -> &'static str {
+    if upload_failed {
+        "error"
+    } else if truthy(warning) {
+        "warning"
+    } else {
+        "success"
+    }
+}
+
+/// `VolumeBackup\BackupSuccess::title()` (v4.7.9).
+fn volume_success_title(level: &str) -> &'static str {
+    match level {
+        "error" => "Storage backup upload failed",
+        "warning" => "Storage backup succeeded with a warning",
+        _ => "Storage backup successful",
+    }
+}
+
+/// `VolumeBackup\BackupSuccess::summary()`. v4.7.9: a failed upload keeps the local archive.
+fn volume_success_summary(b: &VolumeBackup, warning: Option<&str>, upload_failed: bool) -> String {
+    if upload_failed {
+        return format!(
+            "Storage backup of {} ({}) was created on the server, but the upload to the backup storage failed. The local archive is kept. {}",
+            b.target,
+            b.resource(),
+            warning.unwrap_or_default()
+        );
+    }
     let s = format!(
         "Storage backup of {} ({}) was successful.",
         b.target,
@@ -1269,16 +1365,14 @@ impl Notification {
                 })
             }
             // Only with a warning: `throttleSubject()` is null without one.
-            Notification::VolumeBackupSuccess { backup, warning }
-                if backup.backup_id != 0 && truthy(warning.as_deref()) =>
-            {
-                Some(Throttle {
-                    notifiable_type: SCHEDULED_VOLUME_BACKUP_MODEL.into(),
-                    notifiable_id: backup.backup_id,
-                    notification: VOLUME_BACKUP_SUCCESS_CLASS,
-                    minutes: FAILURE_REMINDER_INTERVAL_MINUTES,
-                })
-            }
+            Notification::VolumeBackupSuccess {
+                backup, warning, ..
+            } if backup.backup_id != 0 && truthy(warning.as_deref()) => Some(Throttle {
+                notifiable_type: SCHEDULED_VOLUME_BACKUP_MODEL.into(),
+                notifiable_id: backup.backup_id,
+                notification: VOLUME_BACKUP_SUCCESS_CLASS,
+                minutes: FAILURE_REMINDER_INTERVAL_MINUTES,
+            }),
             _ => None,
         }
     }
@@ -1400,7 +1494,13 @@ impl Notification {
             ),
             BackupSuccess(b) => mail(
                 format!("Coolify: Backup successfully done for {}", b.name),
-                views::backup_success(app, &b.name, b.database_name.as_deref(), &b.frequency),
+                views::backup_success(
+                    app,
+                    &b.name,
+                    b.database_name.as_deref(),
+                    &b.frequency,
+                    Some(b.trigger.label()),
+                ),
             ),
             BackupFailed { backup: b, output } => mail(
                 format!(
@@ -1412,6 +1512,7 @@ impl Notification {
                     &b.name,
                     b.database_name.as_deref(),
                     &b.frequency,
+                    Some(b.trigger.label()),
                     output,
                     Some(FAILURE_REMINDER_TEXT),
                 ),
@@ -1443,6 +1544,7 @@ impl Notification {
                     &b.name,
                     b.database_name.as_deref(),
                     &b.frequency,
+                    Some(b.trigger.label()),
                     s3_error,
                     s3_url(ctx, s3_uuid.as_deref()).as_deref(),
                 ),
@@ -1575,21 +1677,27 @@ impl Notification {
                     views::traefik_version_outdated(app, servers.len(), &with_urls),
                 )
             }
-            VolumeBackupSuccess { backup: b, warning } => mail(
-                if truthy(warning.as_deref()) {
-                    format!(
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => mail(
+                match volume_success_level(warning.as_deref(), *upload_failed) {
+                    "error" => {
+                        format!("Coolify: Storage backup upload failed for {}", b.resource())
+                    }
+                    "warning" => format!(
                         "Coolify: Storage backup succeeded with a warning for {}",
                         b.resource()
-                    )
-                } else {
-                    format!(
+                    ),
+                    _ => format!(
                         "Coolify: Storage backup successfully done for {}",
                         b.resource()
-                    )
+                    ),
                 },
                 views::volume_backup_result(
                     app,
-                    &volume_success_summary(b, warning.as_deref()),
+                    &volume_success_summary(b, warning.as_deref(), *upload_failed),
                     &b.frequency,
                     None,
                     None,
@@ -1816,6 +1924,7 @@ impl Notification {
                     D::SUCCESS,
                 );
                 m.field("Frequency", &b.frequency, true);
+                m.field("Trigger", b.trigger.label(), true);
                 m
             }
             BackupFailed { backup: b, output } => {
@@ -1826,6 +1935,7 @@ impl Notification {
                 )
                 .critical();
                 m.field("Frequency", &b.frequency, true);
+                m.field("Trigger", b.trigger.label(), true);
                 m.field("Output", output, false);
                 m
             }
@@ -1854,6 +1964,7 @@ impl Notification {
                     D::WARNING,
                 );
                 m.field("Frequency", &b.frequency, true);
+                m.field("Trigger", b.trigger.label(), true);
                 m.field("Storage Error", s3_error, false);
                 if let Some(u) = s3_url(ctx, s3_uuid.as_deref()) {
                     m.field("Storage", format!("[Check Configuration]({u})"), false);
@@ -2069,16 +2180,21 @@ impl Notification {
                     D::WARNING,
                 )
             }
-            VolumeBackupSuccess { backup: b, warning } => {
-                let warned = truthy(warning.as_deref());
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => {
+                let level = volume_success_level(warning.as_deref(), *upload_failed);
+                let (icon, color) = match level {
+                    "error" => (":cross_mark: ", D::ERROR),
+                    "warning" => (":warning: ", D::WARNING),
+                    _ => (":white_check_mark: ", D::SUCCESS),
+                };
                 let mut m = D::new(
-                    if warned {
-                        ":warning: Storage backup succeeded with a warning"
-                    } else {
-                        ":white_check_mark: Storage backup successful"
-                    },
-                    volume_success_summary(b, warning.as_deref()),
-                    if warned { D::WARNING } else { D::SUCCESS },
+                    format!("{icon}{}", volume_success_title(level)),
+                    volume_success_summary(b, warning.as_deref(), *upload_failed),
+                    color,
                 );
                 m.field("Frequency", &b.frequency, true);
                 b.discord_link(&mut m);
@@ -2286,16 +2402,18 @@ impl Notification {
                 },
             },
             BackupSuccess(b) => telegram(format!(
-                "Coolify: Database backup for {} (db:{}) with frequency of {} was successful.",
+                "Coolify: Database backup for {} (db:{}) with frequency of {} was successful.\nTrigger: {}",
                 b.name,
                 b.db(),
-                b.frequency
+                b.frequency,
+                b.trigger.label()
             )),
             BackupFailed { backup: b, output } => telegram(format!(
-                "Coolify: Database backup for {} (db:{}) with frequency of {} was FAILED.\n\nReason:\n{output}",
+                "Coolify: Database backup for {} (db:{}) with frequency of {} was FAILED.\nTrigger: {}\n\nReason:\n{output}",
                 b.name,
                 b.db(),
-                b.frequency
+                b.frequency,
+                b.trigger.label()
             )),
             BackupMissing {
                 database_name,
@@ -2311,10 +2429,11 @@ impl Notification {
                 s3_uuid,
             } => {
                 let mut message = format!(
-                    "Coolify: Database backup for {} (db:{}) with frequency of {} succeeded locally but failed to upload to the backup storage.\n\nStorage Error:\n{s3_error}",
+                    "Coolify: Database backup for {} (db:{}) with frequency of {} succeeded locally but failed to upload to the backup storage.\nTrigger: {}\n\nStorage Error:\n{s3_error}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 );
                 if let Some(u) = s3_url(ctx, s3_uuid.as_deref()) {
                     message.push_str(&format!("\n\nCheck Storage Configuration: {u}"));
@@ -2445,10 +2564,14 @@ impl Notification {
                 }
                 telegram(message)
             }
-            VolumeBackupSuccess { backup: b, warning } => TelegramMessage {
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => TelegramMessage {
                 message: format!(
                     "Coolify: {}\n\nFrequency: {}",
-                    volume_success_summary(b, warning.as_deref()),
+                    volume_success_summary(b, warning.as_deref(), *upload_failed),
                     b.frequency
                 ),
                 buttons: b.open_button(),
@@ -2636,20 +2759,22 @@ impl Notification {
                 "Database backup successful",
                 "success",
                 format!(
-                    "Database backup for {} (db:{}) was successful.<br/><br/><b>Frequency:</b> {}.",
+                    "Database backup for {} (db:{}) was successful.<br/><br/><b>Frequency:</b> {}.<br/><b>Trigger:</b> {}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 ),
             ),
             BackupFailed { backup: b, output } => P::new(
                 "Database backup failed",
                 "error",
                 format!(
-                    "Database backup for {} (db:{}) was FAILED<br/><br/><b>Frequency:</b> {} .<br/><b>Reason:</b> {output}",
+                    "Database backup for {} (db:{}) was FAILED<br/><br/><b>Frequency:</b> {}.<br/><b>Trigger:</b> {}<br/><b>Reason:</b> {output}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 ),
             ),
             BackupMissing {
@@ -2667,10 +2792,11 @@ impl Notification {
                 s3_uuid,
             } => {
                 let mut message = format!(
-                    "Database backup for {} (db:{}) was created successfully on local storage, but failed to upload to the backup storage.<br/><br/><b>Frequency:</b> {}.<br/><b>Storage Error:</b> {s3_error}",
+                    "Database backup for {} (db:{}) was created successfully on local storage, but failed to upload to the backup storage.<br/><br/><b>Frequency:</b> {}.<br/><b>Trigger:</b> {}<br/><b>Storage Error:</b> {s3_error}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 );
                 if let Some(u) = s3_url(ctx, s3_uuid.as_deref()) {
                     message.push_str(&format!(
@@ -2854,18 +2980,18 @@ impl Notification {
                 }
                 P::new("Traefik proxy outdated", "warning", message)
             }
-            VolumeBackupSuccess { backup: b, warning } => {
-                let warned = truthy(warning.as_deref());
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => {
+                let level = volume_success_level(warning.as_deref(), *upload_failed);
                 P::new(
-                    if warned {
-                        "Storage backup succeeded with a warning"
-                    } else {
-                        "Storage backup successful"
-                    },
-                    if warned { "warning" } else { "success" },
+                    volume_success_title(level),
+                    level,
                     format!(
                         "{}<br/><br/><b>Frequency:</b> {}.",
-                        volume_success_summary(b, warning.as_deref()),
+                        volume_success_summary(b, warning.as_deref(), *upload_failed),
                         b.frequency
                     ),
                 )
@@ -3100,20 +3226,22 @@ impl Notification {
             BackupSuccess(b) => slack(
                 "Database backup successful",
                 format!(
-                    "Database backup for {} (db:{}) was successful.\n\n*Frequency:* {}",
+                    "Database backup for {} (db:{}) was successful.\n\n*Frequency:* {}\n\n*Trigger:* {}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 ),
                 SLACK_SUCCESS,
             ),
             BackupFailed { backup: b, output } => slack(
                 "Database backup failed",
                 format!(
-                    "Database backup for {} (db:{}) has FAILED.\n\n*Frequency:* {}\n\n*Error Output:* {output}",
+                    "Database backup for {} (db:{}) has FAILED.\n\n*Frequency:* {}\n\n*Trigger:* {}\n\n*Error Output:* {output}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 ),
                 SLACK_ERROR,
             ),
@@ -3132,10 +3260,11 @@ impl Notification {
                 s3_uuid,
             } => {
                 let mut description = format!(
-                    "Database backup for {} (db:{}) was created successfully on local storage, but failed to upload to the backup storage.\n\n*Frequency:* {}\n\n*Storage Error:* {s3_error}",
+                    "Database backup for {} (db:{}) was created successfully on local storage, but failed to upload to the backup storage.\n\n*Frequency:* {}\n\n*Trigger:* {}\n\n*Storage Error:* {s3_error}",
                     b.name,
                     b.db(),
-                    b.frequency
+                    b.frequency,
+                    b.trigger.label()
                 );
                 if let Some(u) = s3_url(ctx, s3_uuid.as_deref()) {
                     description.push_str(&format!("\n\n*Storage:* <{u}|Check Configuration>"));
@@ -3325,21 +3454,25 @@ impl Notification {
                     SLACK_WARNING,
                 )
             }
-            VolumeBackupSuccess { backup: b, warning } => {
-                let warned = truthy(warning.as_deref());
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => {
+                let level = volume_success_level(warning.as_deref(), *upload_failed);
                 slack(
-                    if warned {
-                        "Storage backup succeeded with a warning"
-                    } else {
-                        "Storage backup successful"
-                    },
+                    volume_success_title(level),
                     format!(
                         "{}\n\n*Frequency:* {}{}",
-                        volume_success_summary(b, warning.as_deref()),
+                        volume_success_summary(b, warning.as_deref(), *upload_failed),
                         b.frequency,
                         b.slack_link()
                     ),
-                    if warned { SLACK_WARNING } else { SLACK_SUCCESS },
+                    match level {
+                        "error" => SLACK_ERROR,
+                        "warning" => SLACK_WARNING,
+                        _ => SLACK_SUCCESS,
+                    },
                 )
             }
             VolumeBackupFailed { backup: b, output } => slack(
@@ -3507,6 +3640,7 @@ impl Notification {
                 "database_uuid": b.uuid,
                 "database_type": b.database_name,
                 "frequency": b.frequency,
+                "trigger": b.trigger.value(),
                 "url": b.url(ctx),
             }),
             BackupFailed { backup: b, output } => json!({
@@ -3517,6 +3651,7 @@ impl Notification {
                 "database_uuid": b.uuid,
                 "database_type": b.database_name,
                 "frequency": b.frequency,
+                "trigger": b.trigger.value(),
                 "error_output": output,
                 "url": b.url(ctx),
             }),
@@ -3547,6 +3682,7 @@ impl Notification {
                     "database_uuid": b.uuid,
                     "database_type": b.database_name,
                     "frequency": b.frequency,
+                    "trigger": b.trigger.value(),
                     "s3_error": s3_error,
                     "url": b.url(ctx),
                 });
@@ -3713,18 +3849,19 @@ impl Notification {
                     "servers": list,
                 })
             }
-            VolumeBackupSuccess { backup: b, warning } => json!({
+            VolumeBackupSuccess {
+                backup: b,
+                warning,
+                upload_failed,
+            } => json!({
                 "success": true,
-                "message": if truthy(warning.as_deref()) {
-                    "Storage backup succeeded with a warning"
-                } else {
-                    "Storage backup successful"
-                },
+                "message": volume_success_title(volume_success_level(warning.as_deref(), *upload_failed)),
                 "event": "volume_backup_success",
                 "resource_name": b.resource(),
                 "storage": b.target,
                 "frequency": b.frequency,
                 "warning": warning,
+                "upload_failed": upload_failed,
                 "url": b.url,
             }),
             VolumeBackupFailed { backup: b, output } => json!({
@@ -4275,6 +4412,7 @@ mod tests {
                 backup_id: 0,
                 service_uuid: None,
                 is_instance_database: false,
+                trigger: BackupTrigger::Scheduled,
             },
             output: "x".into(),
         };
@@ -4295,6 +4433,7 @@ mod tests {
             backup_id,
             service_uuid: None,
             is_instance_database: false,
+            trigger: BackupTrigger::Scheduled,
         }
     }
 
@@ -4386,6 +4525,7 @@ mod tests {
         let with_warning = Notification::VolumeBackupSuccess {
             backup: volume_backup(4),
             warning: Some("slow".into()),
+            upload_failed: false,
         };
         assert_eq!(
             with_warning.throttle().unwrap().notification,
@@ -4394,8 +4534,63 @@ mod tests {
         let clean = Notification::VolumeBackupSuccess {
             backup: volume_backup(4),
             warning: None,
+            upload_failed: false,
         };
         assert!(clean.throttle().is_none());
+    }
+
+    /// v4.7.9: the backup notifications name what started the run.
+    #[test]
+    fn backup_notifications_name_the_trigger() {
+        let mut backup = database_backup(3);
+        backup.trigger = BackupTrigger::BeforeUpdate;
+        let success = Notification::BackupSuccess(backup.clone());
+        assert_eq!(
+            success.to_telegram(&ctx()).message,
+            "Coolify: Database backup for db (db:app) with frequency of daily was successful.\nTrigger: Before Coolify update"
+        );
+        assert_eq!(
+            success.to_webhook(&ctx())["trigger"],
+            json!("before_update")
+        );
+        let failed = Notification::BackupFailed {
+            backup,
+            output: "boom".into(),
+        };
+        assert_eq!(failed.to_webhook(&ctx())["trigger"], json!("before_update"));
+        assert!(
+            failed
+                .to_slack(&ctx())
+                .description
+                .contains("\n\n*Trigger:* Before Coolify update\n\n*Error Output:* boom")
+        );
+    }
+
+    /// v4.7.9: a failed upload of a storage backup is an error, with the local archive kept.
+    #[test]
+    fn a_failed_storage_backup_upload_is_an_error() {
+        let failed = Notification::VolumeBackupSuccess {
+            backup: volume_backup(4),
+            warning: Some("Storage upload failed: s3: boom".into()),
+            upload_failed: true,
+        };
+        assert_eq!(
+            failed.throttle().unwrap().notification,
+            VOLUME_BACKUP_THROTTLES.1[1]
+        );
+        let webhook = failed.to_webhook(&ctx());
+        assert_eq!(webhook["message"], json!("Storage backup upload failed"));
+        assert_eq!(webhook["upload_failed"], json!(true));
+        assert_eq!(
+            volume_success_summary(
+                &volume_backup(4),
+                Some("Storage upload failed: s3: boom"),
+                true
+            ),
+            "Storage backup of Volume data (web) was created on the server, but the upload to the backup storage failed. The local archive is kept. Storage upload failed: s3: boom"
+        );
+        assert_eq!(volume_success_level(Some("slow"), false), "warning");
+        assert_eq!(volume_success_level(None, false), "success");
     }
 
     /// The failed backup mails end with the reminder of the daily throttle.
@@ -4406,9 +4601,12 @@ mod tests {
             "db",
             Some("app"),
             "daily",
+            Some(BackupTrigger::Manual.label()),
             "boom",
             Some(FAILURE_REMINDER_TEXT),
         );
+        // v4.7.9: the trigger is its own paragraph before the reason.
+        assert!(failed.contains("<p>Trigger: Manual</p>"));
         // `layout()` renders the Markdown of the mail: the reminder is its own paragraph.
         assert!(failed.contains(&format!("<p>boom</p>\n<p>{FAILURE_REMINDER_TEXT}</p>\n")));
         let volume = views::volume_backup_result(
@@ -4496,6 +4694,27 @@ mod tests {
             Some("https://gitlab.com/a/b/commit/abc")
         );
         assert_eq!(git_commit_link(None, Some("not a url"), None, "abc"), None);
+        // v4.7.9 `sourceRepositoryUrl()`: a source with a full repository URL.
+        assert_eq!(
+            git_commit_link(
+                Some("https://github.com"),
+                Some("git@github.com:a/b.git"),
+                Some("main"),
+                "abc"
+            )
+            .as_deref(),
+            Some("https://github.com/a/b/commit/abc")
+        );
+        assert_eq!(
+            git_commit_link(
+                Some("https://bitbucket.org"),
+                Some("https://user:token@bitbucket.org/a/b.git"),
+                Some("main"),
+                "abc"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/a/b/commits/abc")
+        );
     }
 
     #[test]

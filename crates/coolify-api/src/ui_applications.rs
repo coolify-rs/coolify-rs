@@ -435,8 +435,28 @@ pub async fn state(
     };
     // `Heading::imageScanGate()`: the badge of a blocked or unscanned latest deployment.
     let image_scan_gate = image_scan_gate::heading_gate(&state, &fresh).await;
+    // `Heading::restartPlan()` (v4.7.9, 2b2421b1d): what the Restart button does, from the same
+    // configuration diff that the deployment job uses to skip the build.
+    let restart_plan = if fresh.str("build_pack") == Some("dockerimage") {
+        json!({"builds": false, "reasons": []})
+    } else {
+        match state.encrypter.as_ref() {
+            Some(enc) => {
+                match coolify_jobs::applications::snapshot::pending_diff(&state.db, enc, &fresh)
+                    .await
+                {
+                    Ok(diff) => {
+                        json!({"builds": diff.requires_build(), "reasons": diff.build_reasons()})
+                    }
+                    Err(_) => json!({"builds": false, "reasons": []}),
+                }
+            }
+            None => json!({"builds": false, "reasons": []}),
+        }
+    };
     Ok(ok(json!({
         "image_scan_gate": image_scan_gate,
+        "restart_plan": restart_plan,
         "source_is_public": source_is_public,
         "has_build_servers": build.0,
         "build_server_fallback": build.1,
@@ -846,7 +866,7 @@ pub async fn deployment(
         "server_name": d.str("server_name"),
         "created_at": d.str("created_at"),
         "finished_at": d.str("finished_at"),
-        "is_keep_alive": !matches!(d.status.as_str(), "finished" | "failed"),
+        "is_keep_alive": !matches!(d.status.as_str(), "finished" | "failed" | "skipped"),
         "host_key_changed": host_key_changed,
         "debug": debug,
         "lines": log_lines(d.str("logs"), debug),
@@ -1680,6 +1700,10 @@ pub async fn delete(
         flag("delete_volumes"),
         flag("delete_configurations"),
         flag("delete_connected_networks"),
+        // v4.7.9 `deleteBackups`: off unless selected.
+        m.get("delete_backups")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     );
     tracing::info!(target: "audit", event = "application.deleted", team_id = ctx.team_id, application_uuid = %a.uuid, "deletion queued");
     Ok(ok(json!({"message": "Application deletion request queued."})).into_response())

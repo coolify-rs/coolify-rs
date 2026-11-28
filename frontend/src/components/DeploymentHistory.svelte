@@ -164,7 +164,7 @@
   }
 
   function statusLabel(s: string): string {
-    const map: Record<string, string> = { finished: 'Success', in_progress: 'In progress', 'cancelled-by-user': 'Cancelled', queued: 'Queued' };
+    const map: Record<string, string> = { finished: 'Success', in_progress: 'In progress', 'cancelled-by-user': 'Cancelled', skipped: 'Skipped', queued: 'Queued' };
     return map[s] ?? headline(s);
   }
   function statusType(s: string): 'success' | 'warning' | 'error' | 'neutral' {

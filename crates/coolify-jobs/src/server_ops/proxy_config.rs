@@ -1,7 +1,6 @@
 //! `GetProxyConfiguration`, `SaveProxyConfiguration`, `ProxyPortParser` and
 //! `generateDefaultProxyConfiguration()` (`bootstrap/helpers/proxy.php`).
 
-use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use base64::Engine as _;
@@ -149,7 +148,11 @@ fn resolve_defaults(value: &str) -> Result<Option<String>, InvalidConfiguration>
     })
 }
 
-fn published_short(definition: &str) -> Result<Option<i64>, InvalidConfiguration> {
+/// The short syntax of `publishedPort()`; sets `host_ip` to the host IP of the entry.
+fn published_short(
+    definition: &str,
+    host_ip: &mut Option<String>,
+) -> Result<Option<i64>, InvalidConfiguration> {
     let mut port = definition;
     if let Some(i) = port.rfind('/') {
         validate_protocol(&port[i + 1..])?;
@@ -160,6 +163,7 @@ fn published_short(definition: &str) -> Result<Option<i64>, InvalidConfiguration
             return invalid();
         };
         validate_host_ip(&c[1])?;
+        *host_ip = Some(c[1].to_owned());
         return host_port(&c[2], &c[3]);
     }
     let mut parts: Vec<&str> = port.split(':').collect();
@@ -167,7 +171,9 @@ fn published_short(definition: &str) -> Result<Option<i64>, InvalidConfiguration
         return invalid();
     }
     if parts.len() == 3 {
-        validate_host_ip(parts.remove(0))?;
+        let ip = parts.remove(0);
+        *host_ip = Some(ip.to_owned());
+        validate_host_ip(ip)?;
     }
     if parts.len() == 1 {
         port_or_range_str(parts[0])
@@ -180,15 +186,19 @@ fn check_port(v: &str) -> Result<(), InvalidConfiguration> {
     port_or_range_str(v).map(|_| ())
 }
 
-/// `publishedPort()`.
-fn published_port(v: &PhpValue) -> Result<Option<i64>, InvalidConfiguration> {
+/// `publishedPort()`: sets `host_ip_out` to the host IP of the entry, or `None` when it has none.
+fn published_port(
+    v: &PhpValue,
+    host_ip_out: &mut Option<String>,
+) -> Result<Option<i64>, InvalidConfiguration> {
+    *host_ip_out = None;
     match v {
         PhpValue::Str(s) if VARIABLE.is_match(s) => {
             let Some(resolved) = resolve_defaults(s)? else {
                 return Ok(None);
             };
             // The variable may be set to a valid value when Docker Compose starts the proxy.
-            Ok(published_short(&resolved).unwrap_or(None))
+            Ok(published_short(&resolved, host_ip_out).unwrap_or(None))
         }
         PhpValue::Array(items) => {
             if is_list(items) || !items.iter().any(|(k, _)| k.as_string() == "target") {
@@ -232,7 +242,10 @@ fn published_port(v: &PhpValue) -> Result<Option<i64>, InvalidConfiguration> {
             }
             match host_ip {
                 None => {}
-                Some(PhpValue::Str(ip)) => validate_host_ip(&ip)?,
+                Some(PhpValue::Str(ip)) => {
+                    validate_host_ip(&ip)?;
+                    *host_ip_out = Some(ip);
+                }
                 Some(_) => return invalid(),
             }
             let target_port = match target {
@@ -247,7 +260,7 @@ fn published_port(v: &PhpValue) -> Result<Option<i64>, InvalidConfiguration> {
             Ok(if unresolved { None } else { published_port })
         }
         PhpValue::Int(i) => port_number_int(*i).map(Some),
-        PhpValue::Str(s) => published_short(s),
+        PhpValue::Str(s) => published_short(s, host_ip_out),
         _ => invalid(),
     }
 }
@@ -274,13 +287,50 @@ fn configured_ports(configuration: &str) -> Result<Vec<PhpValue>, InvalidConfigu
 
 /// `ProxyPortParser::fromConfiguration()`: unique fixed host ports.
 pub fn ports_from_configuration(configuration: &str) -> Result<Vec<i64>, InvalidConfiguration> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
+    Ok(host_addresses_by_port(configuration)?
+        .into_iter()
+        .map(|(port, _)| port)
+        .collect())
+}
+
+/// `inet_ntop(inet_pton($ip))`: the canonical form of a validated IP.
+fn canonical_ip(ip: &str) -> String {
+    ip.parse::<std::net::IpAddr>()
+        .map_or_else(|_| ip.to_owned(), |a| a.to_string())
+}
+
+/// `ProxyPortParser::hostAddressesByPort()` (v4.7.9): the host addresses of each port that
+/// `fromConfiguration()` returns, in the order of the ports. The addresses are `None` when the
+/// port is published on all addresses (no host IP, `0.0.0.0`, or `::`).
+#[allow(clippy::type_complexity)]
+pub fn host_addresses_by_port(
+    configuration: &str,
+) -> Result<Vec<(i64, Option<Vec<String>>)>, InvalidConfiguration> {
+    let mut out: Vec<(i64, Option<Vec<String>>)> = Vec::new();
     for p in configured_ports(configuration)? {
-        if let Some(port) = published_port(&p)?
-            && seen.insert(port)
+        let mut host_ip = None;
+        let Some(port) = published_port(&p, &mut host_ip)? else {
+            continue;
+        };
+        let host_ip = host_ip.as_deref().map(canonical_ip);
+        let all = matches!(host_ip.as_deref(), None | Some("0.0.0.0" | "::"));
+        let Some(i) = out.iter().position(|(p, _)| *p == port) else {
+            out.push((
+                port,
+                if all {
+                    None
+                } else {
+                    host_ip.map(|ip| vec![ip])
+                },
+            ));
+            continue;
+        };
+        if all {
+            out[i].1 = None;
+        } else if let (Some(addresses), Some(ip)) = (out[i].1.as_mut(), host_ip)
+            && !addresses.contains(&ip)
         {
-            out.push(port);
+            addresses.push(ip);
         }
     }
     Ok(out)
@@ -878,7 +928,7 @@ pub async fn generate_default_proxy_configuration(
             if !swarm {
                 service.push(("container_name", PhpValue::Str("coolify-proxy".into())));
             }
-            service.push(("image", PhpValue::Str("traefik:v3.7".into())));
+            service.push(("image", PhpValue::Str("traefik:v3.8".into())));
             if !swarm {
                 service.push(("restart", PhpValue::Str("unless-stopped".into())));
             }
@@ -1007,6 +1057,39 @@ mod tests {
         assert!(
             publishes_only_unchecked_ports("services:\n  caddy:\n    ports:\n      - '${Y}:90'\n")
                 .unwrap()
+        );
+    }
+
+    /// Upstream `ProxyPortValidationTest`: `hostAddressesByPort()`.
+    #[test]
+    fn host_addresses_of_each_published_port() {
+        let of = |ports: &str| {
+            host_addresses_by_port(&format!("services:\n  traefik:\n    ports:\n{ports}")).unwrap()
+        };
+        let ips = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            of("      - '80:80'\n      - '443:443'\n"),
+            vec![(80, None), (443, None)]
+        );
+        assert_eq!(
+            of("      - '0.0.0.0:80:80'\n      - '[::]:443:443'\n"),
+            vec![(80, None), (443, None)]
+        );
+        assert_eq!(
+            of(
+                "      - '203.0.113.5:443:443'\n      - '[2001:DB8:0::1]:443:443'\n      - '203.0.113.5:443:443/udp'\n"
+            ),
+            vec![(443, ips(&["203.0.113.5", "2001:db8::1"]))]
+        );
+        assert_eq!(
+            of("      - '203.0.113.5:443:443'\n      - '443:443'\n"),
+            vec![(443, None)]
+        );
+        assert_eq!(
+            of(
+                "      - target: 80\n        published: 80\n        host_ip: 203.0.113.5\n      - '${BIND_IP:-198.51.100.7}:443:443'\n"
+            ),
+            vec![(80, ips(&["203.0.113.5"])), (443, ips(&["198.51.100.7"]))]
         );
     }
 

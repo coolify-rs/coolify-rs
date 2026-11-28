@@ -94,9 +94,10 @@ pub fn proxy_compose(uuid: &str, public_port: i64, network: &str) -> String {
         (
             "healthcheck",
             PhpValue::map([
+                // v4.7.9: an exec test, no shell.
                 (
                     "test",
-                    PhpValue::strings(["CMD-SHELL", "stat /etc/nginx/nginx.conf || exit 1"]),
+                    PhpValue::strings(["CMD", "stat", "/etc/nginx/nginx.conf"]),
                 ),
                 ("interval", PhpValue::from("5s")),
                 ("timeout", PhpValue::from("5s")),

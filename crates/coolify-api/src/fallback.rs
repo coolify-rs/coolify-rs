@@ -125,6 +125,10 @@ pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Respon
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return (StatusCode::METHOD_NOT_ALLOWED, "").into_response();
     }
+    // 4.7.7 `SwitchToResourceTeam`: a direct link to a record of another team of the user.
+    if *req.method() == Method::GET {
+        crate::resource_team::switch_for_page(&state, req.headers(), &path).await;
+    }
     let answer = page_answer(&state, &req.headers().clone(), &path).await;
     if matches!(answer, Some(PageAnswer::Login)) {
         return (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
@@ -159,14 +163,28 @@ pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Respon
         HeaderValue::from_static("same-origin"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    // Hashed assets can be cached forever; the HTML shell must not be.
-    let cache = if path.starts_with("/assets/") {
+    let html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("text/html"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control(&path, html)),
+    );
+    res
+}
+
+/// Hashed assets can be cached forever; the HTML shell must not be. `PreventHtmlTransform`
+/// (4.7.7): HTML also gets `no-transform` (RFC 9111), so a proxy that rewrites script tags, such
+/// as Cloudflare Rocket Loader, leaves the page alone.
+fn cache_control(path: &str, html: bool) -> &'static str {
+    if path.starts_with("/assets/") {
         "public, max-age=31536000, immutable"
+    } else if html {
+        "no-cache, no-transform"
     } else {
         "no-cache"
-    };
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    res
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +199,17 @@ mod tests {
         assert!(!upstream_has_route("DELETE", "/api/v1/nope"));
         assert!(!upstream_has_route("GET", "/api/v1/nope"));
         assert!(!upstream_has_route("PUT", "/api/v1/servers"));
+    }
+
+    #[test]
+    fn html_is_not_transformed_by_proxies() {
+        assert_eq!(cache_control("/", true), "no-cache, no-transform");
+        assert_eq!(cache_control("/project/x", true), "no-cache, no-transform");
+        assert_eq!(cache_control("/favicon.png", false), "no-cache");
+        assert_eq!(
+            cache_control("/assets/index-abc.js", false),
+            "public, max-age=31536000, immutable"
+        );
     }
 
     #[test]

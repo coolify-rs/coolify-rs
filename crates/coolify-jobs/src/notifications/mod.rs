@@ -42,12 +42,13 @@ use coolify_db::{Db, instance_settings};
 use serde_json::Value;
 
 pub use messages::{
-    CommitDetails, DATABASE_BACKUP_THROTTLES, DOCKER_CLEANUP_FAILED_THROTTLE, DatabaseBackup,
-    Deployment, DiscordMessage, FAILURE_REMINDER_INTERVAL_MINUTES, FAILURE_REMINDER_TEXT,
-    FailureEvent, Mail, MailMessage, Notification, Preview, PushoverMessage, RestartKind,
-    RestartLimit, ServerRef, SlackMessage, SslResource, TASK_AUTO_DISABLE_AFTER_FAILURES,
-    TASK_AUTO_DISABLE_AFTER_HOURS, TASK_FAILED_THROTTLE, Task, TaskResource, TelegramMessage,
-    TraefikServer, VOLUME_BACKUP_THROTTLES, VolumeBackup, blocked_titles, git_commit_link,
+    BackupTrigger, CommitDetails, DATABASE_BACKUP_THROTTLES, DOCKER_CLEANUP_FAILED_THROTTLE,
+    DatabaseBackup, Deployment, DiscordMessage, FAILURE_REMINDER_INTERVAL_MINUTES,
+    FAILURE_REMINDER_TEXT, FailureEvent, Mail, MailMessage, Notification, Preview, PushoverMessage,
+    RestartKind, RestartLimit, ServerRef, SlackMessage, SslResource,
+    TASK_AUTO_DISABLE_AFTER_FAILURES, TASK_AUTO_DISABLE_AFTER_HOURS, TASK_FAILED_THROTTLE, Task,
+    TaskResource, TelegramMessage, TraefikServer, VOLUME_BACKUP_THROTTLES, VolumeBackup,
+    blocked_titles, git_commit_link,
 };
 
 static VERSION: OnceLock<String> = OnceLock::new();
@@ -120,7 +121,7 @@ impl Ctx {
                 .get()
                 .cloned()
                 .or_else(|| std::env::var("COOLIFY_VERSION").ok())
-                .unwrap_or_else(|| "4.7.6".to_owned()),
+                .unwrap_or_else(|| "4.7.9".to_owned()),
             cloud: std::env::var("SELF_HOSTED").is_ok_and(|v| v == "false" || v == "0"),
             dev,
         }
@@ -241,12 +242,17 @@ pub async fn send_reachable_notification(
 }
 
 /// `Server::sendUnreachableNotification`: `NotificationThrottle::sendOnce(..., null, ...)`.
+/// v4.7.9: a team without a channel for the event claims no throttle, so the first notification
+/// after a channel is turned on is not swallowed.
 pub async fn send_unreachable_notification(
     db: &Db,
     encrypter: Option<&Encrypter>,
     team_id: i64,
     server: ServerRef,
 ) {
+    if !channels::any_enabled(db, encrypter, team_id, "server_unreachable").await {
+        return;
+    }
     let claimed = claim_throttle(db, SERVER_MODEL, server.id, UNREACHABLE_CLASS, None)
         .await
         .unwrap_or(false);
@@ -275,6 +281,16 @@ pub async fn backup_failure_channel_enabled(
     channels::any_enabled(db, encrypter, team_id, "backup_failure").await
 }
 
+/// `$notification->via($team) !== []`: whether any channel of the team would send it.
+pub(crate) async fn has_channels(
+    db: &Db,
+    encrypter: Option<&Encrypter>,
+    team_id: i64,
+    notification: &Notification,
+) -> bool {
+    channels::has_channels(db, encrypter, team_id, notification).await
+}
+
 /// `$team->notify($notification)`. Runs the throttle and rate limit here, then delivers on a
 /// spawned task for each channel. Never fails.
 pub async fn notify(
@@ -298,6 +314,10 @@ pub async fn deliver(
     notification: Notification,
 ) {
     plugin_events::emit(team_id, &notification);
+    // 4.7.7: a notification without enabled channels is not sent and does not claim the throttle.
+    if !channels::has_channels(db, encrypter, team_id, &notification).await {
+        return;
+    }
     if let Some(t) = notification.throttle() {
         let before = Utc::now() - chrono::Duration::minutes(t.minutes);
         match claim_throttle(

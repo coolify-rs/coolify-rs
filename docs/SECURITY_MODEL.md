@@ -97,7 +97,9 @@ coolify-rs implements this format in `crates/coolify-compat/src/encrypter.rs`:
   (client IP from the trusted-proxy resolution, never from a client header). Accounts with `force_password_reset`
   cannot sign in to coolify-rs until reset in Coolify.
 - Session id: 256-bit random, stored only as SHA-256; cookie `HttpOnly; SameSite=Lax` (+ `Secure` with
-  `COOLIFY_RS_SECURE_COOKIES=true`). Logout and password changes end sessions (the password hash fingerprint is checked
+  `COOLIFY_RS_SECURE_COOKIES=true`). Without that setting, plain HTTP requests use their own cookie names
+  (`coolify_rs_session_http`, `coolify_rs_guest_http`; Coolify 4.7.7 `TrustProxies`), because a browser does not let
+  plain HTTP overwrite the Secure cookies of an HTTPS visit. Logout and password changes end sessions (the password hash fingerprint is checked
   on every request); membership, role and the team's 2FA requirement are re-checked on every request.
 - CSRF: non-GET requests need the per-session `X-CSRF-Token` (419 otherwise); login only accepts JSON, which a
   cross-site form cannot send without a CORS preflight (no CORS is enabled).

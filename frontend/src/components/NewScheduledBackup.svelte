@@ -19,7 +19,8 @@
       const r = await backupsUi.create(uuid, frequency);
       frequency = '';
       onclose();
-      if (r.backup_uuid) router.go(`${router.path.replace(/\/persistent-storage$/, '')}/backups/${r.backup_uuid}`);
+      // v4.7.9 `CreateScheduledBackup`: the schedule opens in the modal of the Backups page.
+      if (r.backup_uuid) router.go(`${router.path.replace(/\/persistent-storage$/, '')}/backups?schedule=${r.backup_uuid}`);
     } catch (err) {
       error = err instanceof ApiError ? err : new ApiError(0, String(err));
       if (!Object.keys(error.errors).length) {

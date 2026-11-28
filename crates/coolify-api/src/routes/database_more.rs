@@ -1410,7 +1410,8 @@ pub(crate) async fn show_database_import(
     let terminal = status
         .as_str()
         .is_some_and(|s| ["finished", "error", "killed", "cancelled", "closed"].contains(&s));
-    let output = if ctx.can_read_sensitive && ctx.can_db(AccessLevel::Write, &d) {
+    // 4.7.7: `canReadResourceSecretsFromApi($resource) && can('update', $resource)`.
+    let output = if ctx.can_read_db_secrets(&d) && ctx.can_db(AccessLevel::Write, &d) {
         Value::String(decode_output(&description))
     } else {
         Value::Null

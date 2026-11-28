@@ -200,7 +200,7 @@
                   id="scannerSyftTimeout"
                   label="Syft time limit"
                   disabled={!data.can_update}
-                  helper="Time to list the packages of one image. Large images need more time."
+                  helper="Time to export one local image from Docker, and time to list its packages. Large images and slow disks need more time."
                   options={data.timeout_options}
                   value={data.values.scanner_syft_timeout}
                   onchange={(v) => saveLimit('scanner_syft_timeout', String(v))}
@@ -209,7 +209,7 @@
                   id="scannerGrypeTimeout"
                   label="Grype time limit"
                   disabled={!data.can_update}
-                  helper="Time to match the packages of one image with the vulnerability database."
+                  helper="Time to check the vulnerability database, and time to match the packages of one image with it. Slow disks need more time."
                   options={data.timeout_options}
                   value={data.values.scanner_grype_timeout}
                   onchange={(v) => saveLimit('scanner_grype_timeout', String(v))}

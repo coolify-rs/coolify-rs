@@ -32,7 +32,7 @@ const HISTORICAL_ROWS: &str = "INSERT INTO migrations (migration, batch) VALUES 
 
 #[tokio::test]
 async fn check_schema_reports_what_boot_leaves() {
-    // A long-lived Coolify 4.7.5: writable, the old names counted, nothing to apply.
+    // A long-lived Coolify 4.7.9: writable, the old names counted, nothing to apply.
     let tdb = TestDb::new(HISTORICAL_ROWS).await;
     let v = check_schema(&url(&tdb));
     assert_eq!(v["read_only_reason"], Value::Null, "{v}");
@@ -40,26 +40,31 @@ async fn check_schema_reports_what_boot_leaves() {
     assert_eq!(v["unknown_migrations"], serde_json::json!([]));
     assert_eq!(v["missing_migrations"], serde_json::json!([]));
     assert_eq!(v["applied_on_boot"], serde_json::json!([]));
-    assert_eq!(v["applied_migrations"], 524);
+    assert_eq!(v["applied_migrations"], 535);
     tdb.drop_db().await;
 
-    // Coolify v4.6.0: boot applies the twenty-seven v4.7.5 migrations, then it is writable.
+    // Coolify v4.6.0: boot applies the twenty-seven v4.7.5 migrations and the eleven of v4.7.9,
+    // then it is writable.
     let tdb = TestDb::with_baseline(SCHEMA_4_6_0, MIGRATIONS_4_6_0, "").await;
     let v = check_schema(&url(&tdb));
     assert_eq!(v["read_only_reason"], Value::Null, "{v}");
     let on_boot = v["applied_on_boot"].as_array().unwrap();
-    assert_eq!(on_boot.len(), 27);
-    assert_eq!(on_boot[0], "2026_10_29_100000_create_image_scanning_tables");
+    assert_eq!(on_boot.len(), 38);
+    assert_eq!(
+        on_boot[0],
+        "2026_10_19_210000_change_http_basic_auth_password_to_text_in_applications"
+    );
+    assert_eq!(on_boot[1], "2026_10_29_100000_create_image_scanning_tables");
     assert_eq!(v["missing_migrations"], serde_json::json!([]));
     assert_eq!(v["applied_migrations"], 493);
     tdb.drop_db().await;
 
-    // Coolify v4.5.3: boot applies the fifteen v4.6.0 migrations and the twenty-seven of v4.7.5,
-    // then it is writable.
+    // Coolify v4.5.3: boot applies the fifteen v4.6.0 migrations, the twenty-seven of v4.7.5 and
+    // the eleven of v4.7.9, then it is writable.
     let tdb = TestDb::with_baseline(SCHEMA_4_5_3, MIGRATIONS_4_5_3, "").await;
     let v = check_schema(&url(&tdb));
     assert_eq!(v["read_only_reason"], Value::Null, "{v}");
-    assert_eq!(v["applied_on_boot"].as_array().unwrap().len(), 42);
+    assert_eq!(v["applied_on_boot"].as_array().unwrap().len(), 53);
     assert_eq!(v["missing_migrations"], serde_json::json!([]));
     assert_eq!(v["applied_migrations"], 478);
     tdb.drop_db().await;
