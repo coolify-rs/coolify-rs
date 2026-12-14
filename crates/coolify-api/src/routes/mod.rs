@@ -3987,7 +3987,7 @@ pub fn router(state: AppState) -> Router {
     for (uri, mr) in by_path {
         router = router.route(&format!("/{uri}"), mr.fallback(crate::fallback::fallback));
     }
-    router
+    let router = router
         .merge(plugins::routes(state.clone()))
         .merge(plugin_registry::routes(state.clone()))
         .merge(crate::session::routes())
@@ -4021,8 +4021,17 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::ui_terminal::routes(state.clone()))
         .merge(crate::ui_plugins::routes(state.clone()))
         .merge(image_scan::routes(state.clone()))
-        .merge(crate::mcp::routes())
-        .fallback(crate::fallback::fallback)
+        .fallback(crate::fallback::fallback);
+
+    // Snapshot the assembled service before mounting MCP: bridge calls share the
+    // same guards and state, without a Router -> AppState -> Router cycle.
+    let rest = with_global_layers(router, state.clone());
+    let mcp = crate::mcp::routes(rest.clone());
+    rest.merge(with_global_layers(mcp, state))
+}
+
+fn with_global_layers(router: Router<AppState>, state: AppState) -> Router {
+    router
         .layer(from_fn_with_state(
             state.clone(),
             crate::session::secure_cookies_over_https,

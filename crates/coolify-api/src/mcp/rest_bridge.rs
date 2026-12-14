@@ -203,8 +203,9 @@ pub(crate) async fn call_rest_api(
         sub_req.extensions_mut().insert(ConnectInfo(peer));
     }
 
-    let router = crate::router(ctx.state.clone());
-    let response = router
+    let response = ctx
+        .rest
+        .clone()
         .oneshot(sub_req)
         .await
         .map_err(|_| "Something went wrong while processing the request.".to_owned())?;

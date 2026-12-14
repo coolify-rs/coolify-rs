@@ -197,6 +197,7 @@ const ALL_TOOLS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct McpCtx {
     pub state: AppState,
+    rest: Router,
     pub auth: AuthCtx,
     pub meta: Meta,
     pub bearer: Option<String>,
@@ -1010,6 +1011,7 @@ impl FromRequestParts<AppState> for OptionalPeer {
 
 async fn handle_mcp(
     State(state): State<AppState>,
+    axum::Extension(rest): axum::Extension<Router>,
     OptionalPeer(peer): OptionalPeer,
     headers: HeaderMap,
     body: Bytes,
@@ -1022,7 +1024,7 @@ async fn handle_mcp(
     {
         return ApiError::Abort(StatusCode::NOT_FOUND, "").into_response();
     }
-    let instance_row: Result<Option<(Option<bool>, Option<String>)>, sqlx::Error> = sqlx::query_as(
+    let instance_row = sqlx::query_as::<_, (Option<bool>, Option<String>)>(
         "SELECT is_mcp_server_enabled, allowed_ips FROM instance_settings WHERE id = 0",
     )
     .fetch_optional(state.db.pool())
@@ -1107,6 +1109,7 @@ async fn handle_mcp(
     let access = auth.access.clone();
     let ctx = McpCtx {
         state,
+        rest,
         auth,
         meta,
         bearer: bearer(&headers),
@@ -1135,7 +1138,9 @@ async fn handle_mcp(
     .await
 }
 
-/// Mounts `/mcp`.
-pub fn routes() -> Router<AppState> {
-    Router::new().route("/mcp", post(handle_mcp))
+/// Mount `/mcp` with a reusable REST service, not a back-reference in `AppState`.
+pub fn routes(rest: Router) -> Router<AppState> {
+    Router::new()
+        .route("/mcp", post(handle_mcp))
+        .layer(axum::Extension(rest))
 }

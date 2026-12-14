@@ -952,6 +952,37 @@ async fn discovery_and_read_tools_enforce_scrubbing_redaction_and_team_isolation
 }
 
 #[tokio::test]
+async fn rest_actions_reuse_the_mounted_router_between_requests() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut h = Harness::new().await;
+    enable_mcp(&h).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let rest = h.app.clone().layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            count.fetch_add(1, Ordering::Relaxed);
+            next.run(req)
+        },
+    ));
+    h.app = coolify_api::mcp::routes(rest).with_state(h.state.clone());
+    for name in ["First project", "Second project"] {
+        let (is_error, result) = call_tool(
+            &h,
+            "acme_owner_root",
+            "manage_project",
+            json!({"action": "create", "data": {"name": name}}),
+        )
+        .await;
+        assert!(!is_error, "{result}");
+        assert!(result["data"]["uuid"].is_string());
+    }
+    h.finish().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn rest_action_tools_work_with_api_disabled_and_enforce_confirm_and_scrubbing() {
     let s = seed_infra().await;
 
