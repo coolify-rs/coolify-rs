@@ -221,7 +221,7 @@ async fn validate_server_writes_audit_event() {
     .await
     .assert(201, r#"{"message":"Validation started."}"#);
 
-    let rows: Vec<(
+    type AuditRow = (
         Option<i64>,
         String,
         String,
@@ -230,7 +230,8 @@ async fn validate_server_writes_audit_event() {
         Option<String>,
         Option<String>,
         String,
-    )> = sqlx::query_as(
+    );
+    let rows = sqlx::query_as::<_, AuditRow>(
         "SELECT team_id, event, source, level, resource_type, resource_uuid, resource_name, metadata::text \
          FROM audit_events WHERE event = 'api.server.validated'",
     )

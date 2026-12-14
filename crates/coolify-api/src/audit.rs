@@ -208,27 +208,6 @@ pub(crate) fn first_denial_in_window(
     )
 }
 
-/// The fingerprint of `shouldRecordAuditEvent()` for a refused API request: the event, the token,
-/// the reason and the required abilities. The path is not part of it.
-pub(crate) fn denial_key(
-    database: &str,
-    event: &str,
-    token_id: i64,
-    reason: Option<&str>,
-    required_abilities: &[&str],
-) -> String {
-    failure_dedup_key(
-        database,
-        &FailureFingerprint {
-            event,
-            token_id: Some(token_id),
-            reason,
-            required_abilities: (!required_abilities.is_empty()).then_some(required_abilities),
-            ..FailureFingerprint::default()
-        },
-    )
-}
-
 /// `Auditable::recordAuditMutation`: `{api|ui}.{resource}.{action}` with `changes`.
 pub async fn mutation(
     state: &AppState,
@@ -415,27 +394,36 @@ mod tests {
     /// the fingerprint of a refused API request.
     #[test]
     fn denial_fingerprints() {
-        let a = denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["write"]);
-        assert_eq!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["write"])
-        );
-        assert_ne!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 8, Some("r"), &["write"])
-        );
-        assert_ne!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["deploy"])
-        );
-        assert_ne!(
-            a,
-            denial_key("db", "api.auth.scope_denied", 7, Some("r"), &["write"])
-        );
-        assert_ne!(
-            a,
-            denial_key("other", "api.auth.ability_denied", 7, Some("r"), &["write"])
-        );
+        let base = FailureFingerprint {
+            event: "api.auth.ability_denied",
+            token_id: Some(7),
+            reason: Some("r"),
+            required_abilities: Some(&["write"]),
+            ..FailureFingerprint::default()
+        };
+        let key = failure_dedup_key("db", &base);
+        assert_eq!(key, failure_dedup_key("db", &base));
+        assert_ne!(key, failure_dedup_key("other", &base));
+        for changed in [
+            FailureFingerprint {
+                token_id: Some(8),
+                ..base
+            },
+            FailureFingerprint {
+                required_abilities: Some(&["deploy"]),
+                ..base
+            },
+            FailureFingerprint {
+                event: "api.auth.scope_denied",
+                ..base
+            },
+            FailureFingerprint {
+                reason: Some("other"),
+                ..base
+            },
+        ] {
+            assert_ne!(key, failure_dedup_key("db", &changed));
+        }
     }
 
     /// `shouldRecordAuditEvent()`: event, IP (only when token_id is absent), reason, server_uuid,
