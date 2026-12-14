@@ -557,14 +557,21 @@ async fn stream(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
     Path(token): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let not_found = ApiError::Abort(StatusCode::NOT_FOUND, "");
+    let not_found = || {
+        if crate::response::wants_json(&headers) {
+            ApiError::Abort(StatusCode::NOT_FOUND, "").into_response()
+        } else {
+            crate::response::html_error_page(StatusCode::NOT_FOUND)
+        }
+    };
     let entry = DOWNLOADS.lock().ok().and_then(|mut m| m.remove(&token));
     let Some(entry) = entry.filter(|d| d.created.elapsed() < TOKEN_TTL) else {
-        return Err(not_found);
+        return Ok(not_found());
     };
     if entry.user_id != ctx.user_id {
-        return Err(not_found);
+        return Ok(not_found());
     }
     if entry.team_id != ctx.team_id {
         return Err(ApiError::Unauthorized);

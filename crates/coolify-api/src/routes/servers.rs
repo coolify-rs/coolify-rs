@@ -1643,6 +1643,7 @@ pub async fn reset_host_key(
 pub async fn validate_server(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
+    meta: crate::audit::Meta,
     Path(uuid): Path<String>,
     headers: HeaderMap,
     uri: Uri,
@@ -1695,6 +1696,20 @@ pub async fn validate_server(
         install,
         "server validation started"
     );
+    crate::audit::log(
+        &state,
+        &ctx,
+        &meta,
+        "api.server.validated",
+        json!({
+            "team_id": ctx.team_id,
+            "server_uuid": s.uuid,
+            "server_name": s.record.get("name"),
+            "install": install,
+        }),
+        "info",
+    )
+    .await;
     let message = if install {
         "Validation and installation started."
     } else {

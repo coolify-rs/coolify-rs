@@ -431,6 +431,38 @@ async fn create_reference(
     .await
 }
 
+fn validate_reference_body(body: &Map<String, Value>) -> Result<String, ApiError> {
+    let mut errors = Map::new();
+    match body.get("key").filter(|v| filled(v)) {
+        None => add(&mut errors, "key", "This field is required."),
+        Some(v) => {
+            if !v.is_string() {
+                add(&mut errors, "key", "The key field must be a string.");
+            }
+            if crate::validation::php_size(v) > 255 {
+                add(
+                    &mut errors,
+                    "key",
+                    "The key field must not be greater than 255 characters.",
+                );
+            }
+        }
+    }
+    for k in body.keys() {
+        if k != "key" {
+            add(&mut errors, k, "This field is not allowed.");
+        }
+    }
+    if !errors.is_empty() {
+        return Err(ApiError::Validation(errors));
+    }
+    Ok(body
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
 /// `POST /{resource_type}/{uuid}/secret-manager/references`.
 pub async fn add_reference(
     State(state): State<AppState>,
@@ -446,30 +478,7 @@ pub async fn add_reference(
         return Err(no_source());
     };
     let body = json_body(&headers, &uri, &body)?;
-    let mut errors = Map::new();
-    match body.get("key") {
-        v if v.is_none_or(|v| !filled(v)) => add(&mut errors, "key", "This field is required."),
-        Some(Value::String(k)) if k.chars().count() > 255 => add(
-            &mut errors,
-            "key",
-            "The key field must not be greater than 255 characters.",
-        ),
-        Some(Value::String(_)) => {}
-        _ => add(&mut errors, "key", "The key field must be a string."),
-    }
-    for k in body.keys() {
-        if k != "key" {
-            add(&mut errors, k, "This field is not allowed.");
-        }
-    }
-    if !errors.is_empty() {
-        return Err(ApiError::Validation(errors));
-    }
-    let key = body
-        .get("key")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let key = validate_reference_body(&body)?;
     let keys = fetch_keys(&state, &res, &link)
         .await
         .map_err(|e| fetch_failed(&e))?;
@@ -580,5 +589,33 @@ mod tests {
             settings_rules("vault", None),
             &[("mount", true), ("path", true)]
         );
+    }
+
+    #[test]
+    fn missing_reference_key_is_required() {
+        let Err(ApiError::Validation(errors)) = validate_reference_body(&Map::new()) else {
+            panic!("expected a validation error");
+        };
+        assert_eq!(errors["key"], json!(["This field is required."]));
+    }
+
+    #[test]
+    fn non_string_reference_key_reports_string_and_max_too() {
+        let mut body = Map::new();
+        body.insert("key".into(), Value::Array(vec![json!("a"); 256]));
+        match validate_reference_body(&body) {
+            Err(ApiError::Validation(errors)) => {
+                assert_eq!(
+                    Value::Object(errors),
+                    json!({
+                        "key": [
+                            "The key field must be a string.",
+                            "The key field must not be greater than 255 characters.",
+                        ]
+                    })
+                );
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
     }
 }

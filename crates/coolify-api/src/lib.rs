@@ -28,6 +28,7 @@ pub mod session;
 pub mod shared_refs;
 pub mod state;
 pub mod terminal_ws;
+pub mod throttle_api;
 pub mod throttle_failed_api;
 pub mod ui;
 pub mod ui_api_tokens;
