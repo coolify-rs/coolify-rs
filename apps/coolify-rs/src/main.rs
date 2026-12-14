@@ -653,6 +653,7 @@ async fn run() -> Result<()> {
                     allow_unverified_plugins: env("COOLIFY_RS_ALLOW_UNVERIFIED_PLUGINS")
                         .is_some_and(|v| v == "true"),
                     failed_api_request_limit: None,
+                    api_rate_limit: None,
                 },
             );
             if seeded.is_some()
