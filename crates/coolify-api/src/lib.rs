@@ -13,6 +13,7 @@ pub mod input;
 pub mod integration_token_actions;
 pub mod ip;
 pub mod laravel_url;
+pub mod mcp;
 pub mod place_resource;
 mod plugin_bridge;
 mod resource_team;

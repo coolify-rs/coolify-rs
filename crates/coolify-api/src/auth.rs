@@ -257,7 +257,10 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 /// `auth:sanctum` + `api.token.team`.
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthCtx, ApiError> {
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthCtx, ApiError> {
     let raw = bearer(headers).ok_or(ApiError::Unauthenticated)?;
     let parsed = parse_bearer_token(&raw).ok_or(ApiError::Unauthenticated)?;
     let now = state.now();
@@ -320,7 +323,7 @@ async fn ip_check(state: &AppState, client: IpAddr) -> Result<(), ApiError> {
 
 /// `Handler::unauthenticated` for `api/*`: `auditLog('api.auth.unauthenticated', ...)`, recorded once
 /// per source and reason in the window of `auditFailureDeduplicationWindow` (300 seconds).
-async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &HeaderMap) {
+pub(crate) async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &HeaderMap) {
     if crate::rules::throttle(
         &format!("audit-failure-dedup:api.auth.unauthenticated:{client}"),
         1,
@@ -355,10 +358,14 @@ async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &Heade
 pub async fn main_guard(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let headers = req.headers().clone();
     let client = client_ip(&state, &req);
+    let is_mcp_bridge = req
+        .extensions()
+        .get::<crate::mcp::rest_bridge::McpRestBridge>()
+        .is_some();
     let result = async {
         let ctx = authenticate(&state, &headers).await?;
         let settings = instance::api_settings(&state.db).await?;
-        if !settings.is_api_enabled {
+        if !settings.is_api_enabled && !is_mcp_bridge {
             return Err(ApiError::ApiDisabled);
         }
         if !api_ip_allowed(settings.allowed_ips.as_deref(), client) {
@@ -412,7 +419,7 @@ pub async fn main_guard(State(state): State<AppState>, mut req: Request, next: N
 }
 
 /// `auditLog('api.auth.token_exceeds_access', ...)` of `EnsureTokenBelongsToCurrentTeamMember`.
-async fn audit_token_exceeds_access(
+pub(crate) async fn audit_token_exceeds_access(
     state: &AppState,
     ctx: &AuthCtx,
     client: IpAddr,
