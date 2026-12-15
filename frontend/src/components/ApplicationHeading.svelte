@@ -12,7 +12,7 @@
   import ConfirmModal from './ConfirmModal.svelte';
   import DatabaseTopbar from './DatabaseTopbar.svelte';
   import DatabaseStatusSummary from './DatabaseStatusSummary.svelte';
-  import { appUi, ApiError, type ApplicationRecord, type ApplicationState } from '../lib/api';
+  import { appUi, ApiError, type ApplicationRecord, type ApplicationState, type ConfigurationDiffChange } from '../lib/api';
   import { teleport } from '../lib/databaseMenu';
   import GateStatus from './imageScan/GateStatus.svelte';
   import { router, link } from '../lib/router.svelte';
@@ -50,6 +50,24 @@
     return Math.max(Number(record.restart_count ?? 0), Number(record.max_restart_count ?? 0));
   });
   const configurationChanged = $derived(!!appState?.configuration_changed && !exited);
+  const diff = $derived(appState?.configuration_diff ?? null);
+  const diffCount = $derived(diff?.count ?? 0);
+  const diffBuildReasons = $derived(diff?.build_reasons ?? []);
+  const diffReasonsText = $derived(
+    diffBuildReasons.slice(0, 3).join(', ') +
+      (diffBuildReasons.length > 3 ? ` and ${diffBuildReasons.length - 3} more` : ''),
+  );
+  const groupedChanges = $derived.by(() => {
+    const map = new Map<string, ConfigurationDiffChange[]>();
+    for (const c of diff?.changes ?? []) {
+      const label = c.section_label || c.section || 'Configuration';
+      const list = map.get(label);
+      if (list) list.push(c);
+      else map.set(label, [c]);
+    }
+    return Array.from(map.entries());
+  });
+  const limitLabel = (s: string) => (s.length > 24 ? `${s.slice(0, 24).trimEnd()}...` : s);
   const hasMobileWarningSlot = typeof document !== 'undefined' && !!document.getElementById('configuration-warning-hud-slot-mobile');
   const healthcheckUrl = $derived(`${base}/healthcheck`);
 
@@ -103,6 +121,8 @@
   });
   let confirmRestart = $state(false);
   let confirmStop = $state(false);
+  let diffModalOpen = $state(false);
+  let expandedRows = $state<Record<string, boolean>>({});
   let menuOpen = $state<string | null>(null);
   let linksOpen = $state<string | null>(null);
   let warningOpen = $state<string | null>(null);
@@ -153,7 +173,7 @@
     if (linksOpen && !t.closest(`[data-links="${linksOpen}"]`)) linksOpen = null;
     if (warningOpen && !t.closest(`[data-warning="${warningOpen}"]`)) warningOpen = null;
   }}
-  onkeydown={(e) => e.key === 'Escape' && ((menuOpen = null), (linksOpen = null), (warningOpen = null))}
+  onkeydown={(e) => e.key === 'Escape' && ((menuOpen = null), (linksOpen = null), (warningOpen = null), (diffModalOpen = false))}
 />
 
 {#snippet deploying(cls: string)}
@@ -314,7 +334,48 @@
           </span>
           <div class="min-w-0 flex-1">
             <p class="text-[13px] font-semibold leading-4 text-neutral-950 dark:text-fg">The latest configuration has not been applied</p>
-            <p class="mt-0.5 text-[11px] leading-4 text-neutral-600 dark:text-fg-dim">Redeploy to apply.</p>
+            <p class="mt-0.5 text-[11px] leading-4 text-neutral-600 dark:text-fg-dim">
+              {#if diffCount > 0}
+                {diffCount} {diffCount === 1 ? 'change' : 'changes'} unapplied.
+                {diff?.requires_build ? 'A rebuild is necessary.' : 'A restart applies them. No build is necessary.'}
+              {:else}
+                Redeploy to apply.
+              {/if}
+            </p>
+            {#if diff?.requires_build && diffBuildReasons.length > 0}
+              <div class="mt-1.5 text-[11px] leading-4 text-neutral-600 dark:text-fg-dim">
+                <span class="font-medium text-neutral-800 dark:text-fg">Why:</span>
+                {diffReasonsText}. A restart cannot apply these changes, because they change the image.
+              </div>
+            {/if}
+            {#if diffCount > 0}
+              <div class="mt-2 flex items-center gap-3 text-[11px]">
+                {#if canDeploy && !diff?.requires_build}
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 font-semibold text-coollabs transition-colors hover:text-coollabs-100 dark:text-brand-light dark:hover:text-brand-light/80"
+                    onclick={() => {
+                      warningOpen = null;
+                      confirmRestart = true;
+                    }}
+                  >
+                    <Reicon name="restart" class="size-3" />
+                    Restart
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 font-semibold text-coollabs transition-colors hover:text-coollabs-100 dark:text-brand-light dark:hover:text-brand-light/80"
+                  onclick={() => {
+                    warningOpen = null;
+                    diffModalOpen = true;
+                  }}
+                >
+                  View changes
+                  <Reicon name="arrow-right" class="size-2.5" />
+                </button>
+              </div>
+            {/if}
           </div>
         </div>
       </div>
@@ -401,6 +462,142 @@
     </div>
   </div>
 </nav>
+
+{#if diffModalOpen && diff && diffCount > 0}
+  <div class="fixed inset-0 z-99 flex h-screen w-screen items-center justify-center p-4" role="dialog" aria-modal="true" aria-label="Configuration changes">
+    <button
+      type="button"
+      aria-label="Close configuration changes modal"
+      class="absolute inset-0 h-full w-full bg-black/55 backdrop-blur-[3px]"
+      onclick={() => (diffModalOpen = false)}
+    ></button>
+    <div
+      class="application-settings-form application-settings-section relative flex max-h-[calc(100dvh-2rem)] w-full max-w-6xl flex-col overflow-hidden"
+      style="box-shadow: 0 0 0 1px var(--coollabs-hairline), var(--shadow-modal)"
+    >
+      <header>
+        <div class="flex items-center gap-1.5">
+          <Reicon name="alert-triangle" class="size-3.5 text-amber-600 dark:text-warning" />
+          <h3>Configuration changes</h3>
+        </div>
+        <button
+          type="button"
+          aria-label="Close"
+          onclick={() => (diffModalOpen = false)}
+          class="flex size-6 items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-black/5 hover:text-neutral-800 dark:text-fg-faint dark:hover:bg-white/[0.06] dark:hover:text-fg"
+        >
+          <Reicon name="x" class="size-3.5" />
+        </button>
+      </header>
+      <div class="application-settings-section-body min-h-0 flex-1 overflow-y-auto p-3!">
+        <div class="mb-3 flex items-center justify-between gap-2 rounded-md bg-amber-50 px-2.5 py-1.5 ring-1 ring-amber-200 dark:bg-warning/[0.07] dark:ring-warning/15">
+          <div class="flex min-w-0 items-center gap-2">
+            <div class="min-w-0">
+              <p class="text-xs font-semibold text-neutral-900 dark:text-fg">
+                {diffCount} {diffCount === 1 ? 'change' : 'changes'}
+                · {diff.requires_build ? 'Deploy again to build and apply' : 'Restart to apply, no build is necessary'}
+              </p>
+              {#if diff.requires_build && diffBuildReasons.length > 0}
+                <p class="mt-0.5 text-[11px] text-neutral-600 dark:text-fg-dim">
+                  A rebuild is necessary because the changes marked
+                  <span class="font-semibold">Rebuild</span> change the image:
+                  {diffReasonsText}. Changes marked <span class="font-semibold">Restart</span> need only a new container.
+                </p>
+              {/if}
+            </div>
+          </div>
+          <StatusBadge label={diff.requires_build ? 'Rebuild required' : 'Restart required'} type="warning" />
+        </div>
+
+        <div class="space-y-3">
+          {#each groupedChanges as [sectionLabel, sectionChanges] (sectionLabel)}
+            <div>
+              <h4 class="mb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-fg-faint">{sectionLabel}</h4>
+              <div class="overflow-x-auto rounded-md ring-1 ring-neutral-200 dark:ring-white/[0.08]">
+                <div class="min-w-[560px]">
+                  <div class="grid grid-cols-[minmax(8rem,0.75fr)_minmax(12rem,1fr)_1.25rem_minmax(12rem,1fr)_1.5rem] items-center gap-2 bg-neutral-100 px-2 py-1 text-[10px] font-medium text-neutral-500 dark:bg-white/[0.04] dark:text-fg-faint">
+                    <div>Field</div>
+                    <div>Current</div>
+                    <div></div>
+                    <div>New</div>
+                    <div></div>
+                  </div>
+                  <div class="divide-y divide-neutral-200 bg-white dark:divide-white/[0.07] dark:bg-transparent">
+                    {#each sectionChanges as change (change.key)}
+                      {@const oldFull = change.old_full_value ?? change.old_display_value}
+                      {@const newFull = change.new_full_value ?? change.new_display_value}
+                      {@const labelTruncated = change.label.length > 24}
+                      {@const rowExpandable = change.expandable || labelTruncated}
+                      {@const expanded = !!expandedRows[change.key]}
+                      <div class="grid grid-cols-[minmax(8rem,0.75fr)_minmax(12rem,1fr)_1.25rem_minmax(12rem,1fr)_1.5rem] items-start gap-2 px-2 py-1.5 text-xs transition-colors hover:bg-neutral-50 dark:hover:bg-white/[0.025]">
+                        <div class="min-w-0 font-medium text-neutral-900 dark:text-fg">
+                          {#if rowExpandable}
+                            <div class="break-words {expanded ? '' : 'truncate'}">{expanded ? change.label : limitLabel(change.label)}</div>
+                          {:else}
+                            {change.label}
+                          {/if}
+                          {#if change.impact === 'build'}
+                            <span
+                              title="This change alters the image, so coolify-rs must build it again."
+                              class="mt-0.5 flex w-fit items-center rounded bg-amber-100 px-1 text-[10px] font-medium leading-4 text-amber-800 dark:bg-warning/10 dark:text-warning"
+                            >
+                              Rebuild
+                            </span>
+                          {:else}
+                            <span
+                              title="A restart applies this change. The current image is reused."
+                              class="mt-0.5 flex w-fit items-center rounded bg-neutral-100 px-1 text-[10px] font-medium leading-4 text-neutral-600 dark:bg-white/[0.06] dark:text-fg-dim"
+                            >
+                              Restart
+                            </span>
+                          {/if}
+                        </div>
+
+                        <div class="min-w-0 text-red-600 dark:text-red-400">
+                          {#if change.expandable}
+                            <div class="break-words {expanded ? 'whitespace-pre-wrap' : 'truncate'}">{expanded ? oldFull : change.old_display_value}</div>
+                          {:else}
+                            <div class="truncate">{change.old_display_value}</div>
+                          {/if}
+                        </div>
+
+                        <div class="flex justify-center pt-0.5 text-neutral-400 dark:text-fg-faint">
+                          <Reicon name="arrow-right" class="size-3" />
+                        </div>
+
+                        <div class="min-w-0 text-emerald-600 dark:text-emerald-400">
+                          {#if change.expandable}
+                            <div class="break-words {expanded ? 'whitespace-pre-wrap' : 'truncate'}">{expanded ? newFull : change.new_display_value}</div>
+                          {:else}
+                            <div class="truncate">{change.new_display_value}</div>
+                          {/if}
+                        </div>
+
+                        <div class="flex justify-end">
+                          {#if rowExpandable}
+                            <button
+                              type="button"
+                              onclick={() => (expandedRows = { ...expandedRows, [change.key]: !expanded })}
+                              aria-expanded={expanded}
+                              title="Toggle full value"
+                              class="flex size-5 items-center justify-center rounded text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-700 dark:text-fg-faint dark:hover:bg-white/[0.06] dark:hover:text-fg"
+                            >
+                              <Reicon name={expanded ? 'eye-off2' : 'eye'} class="size-3" />
+                            </button>
+                          {/if}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}
 
 {#if confirmRestart}
   <ConfirmModal

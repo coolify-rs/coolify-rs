@@ -1,5 +1,6 @@
 // Page endpoints of the instance settings (crates/coolify-api/src/ui_settings.rs).
 import { request } from './api';
+import { showToasts, type ActionResult as ToastActionResult } from './databaseApi';
 import type { EmailProvider, SmtpPreset, SmtpServerOption } from './smtpServers';
 
 export type Values = Record<string, any>;
@@ -92,5 +93,14 @@ export const settingsUi = {
   emailAction: (action: string, values: Values) => post<EmailSettingsResult>('email', action, values),
   backup: () => request<BackupPayload>('GET', '/ui/settings/backup'),
   backupAction: (action: string, values: Values = {}) => post<BackupPayload>('backup', action, values),
-  backupExecutions: (skip: number) => request<{ executions: Values[]; total: number }>('GET', `/ui/settings/backup/executions?skip=${skip}`),
+  backupExecutions: (skip: number) =>
+    request<{ executions: Values[]; total: number; s3_downloads?: boolean }>('GET', `/ui/settings/backup/executions?skip=${skip}`),
+  backupCleanupFailed: () => request<ToastActionResult>('POST', '/ui/settings/backup/executions/cleanup-failed', {}).then(showToasts),
+  backupCleanupDeleted: () => request<ToastActionResult>('POST', '/ui/settings/backup/executions/cleanup-deleted', {}).then(showToasts),
+  backupDeleteExecution: (execution: string, password: string, selected: string[]) =>
+    request<ToastActionResult & { deleted?: boolean }>(
+      'POST',
+      `/ui/settings/backup/executions/${encodeURIComponent(execution)}/delete`,
+      { password, selected },
+    ).then(showToasts),
 };

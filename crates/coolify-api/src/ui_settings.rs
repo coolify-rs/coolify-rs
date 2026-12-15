@@ -4,13 +4,16 @@
 
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use coolify_db::audit::Actor;
+use coolify_db::database_pages as db_pages;
+use coolify_db::database_parts as db_parts;
 use coolify_db::instance_settings as settings;
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue};
@@ -34,6 +37,18 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/settings/email", get(email::show).post(email::action))
         .route("/ui/settings/backup", get(backup).post(backup_action))
         .route("/ui/settings/backup/executions", get(backup_executions))
+        .route(
+            "/ui/settings/backup/executions/cleanup-failed",
+            post(backup_cleanup_failed),
+        )
+        .route(
+            "/ui/settings/backup/executions/cleanup-deleted",
+            post(backup_cleanup_deleted),
+        )
+        .route(
+            "/ui/settings/backup/executions/{execution}/delete",
+            post(backup_delete_execution),
+        )
         .route_layer(from_fn_with_state(state, crate::session::ui_guard))
 }
 
@@ -435,16 +450,24 @@ pub(crate) async fn domain_usage(state: &AppState, fqdn: &str) -> Result<Vec<Val
     let wanted = conflict_key(fqdn.trim_end_matches('/'));
     let mut conflicts = Vec::new();
     let pool = state.db.pool();
-    type AppRow = (String, Option<String>, String, String, String, String);
+    type AppRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    );
     let apps: Vec<AppRow> = sqlx::query_as(
-        "SELECT a.name, a.fqdn, a.uuid, p.uuid, e.uuid, COALESCE(a.build_pack, '') FROM applications a
+        "SELECT a.name, a.fqdn, a.docker_compose_domains, a.uuid, p.uuid, e.uuid, COALESCE(a.build_pack, '') FROM applications a
          JOIN environments e ON e.id = a.environment_id JOIN projects p ON p.id = e.project_id
          WHERE a.deleted_at IS NULL ORDER BY a.id",
     )
     .fetch_all(pool)
     .await
     .map_err(|_| ApiError::Internal)?;
-    for (name, list, uuid, project, env, _pack) in apps {
+    for (name, list, compose_domains, uuid, project, env, _pack) in apps {
         for d in list.as_deref().unwrap_or("").split(',') {
             if d.is_empty() {
                 continue;
@@ -458,6 +481,33 @@ pub(crate) async fn domain_usage(state: &AppState, fqdn: &str) -> Result<Vec<Val
                     "resource_type": "application",
                     "message": format!("Domain {naked} is already in use by application '{name}'"),
                 }));
+            }
+        }
+        if let Some(raw) = compose_domains.as_deref()
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw)
+        {
+            for (service_name, entry) in map {
+                let domains_str = entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                for d in domains_str.split(',') {
+                    let d = d.trim();
+                    if d.is_empty() {
+                        continue;
+                    }
+                    let naked = d.trim_end_matches('/');
+                    if conflict_key(naked) == wanted {
+                        conflicts.push(json!({
+                            "domain": naked,
+                            "resource_name": name,
+                            "resource_link": format!("/project/{project}/environment/{env}/application/{uuid}"),
+                            "resource_type": "application",
+                            "service_name": service_name,
+                            "message": format!("Domain {naked} is already in use by application '{name}'"),
+                        }));
+                    }
+                }
             }
         }
     }
@@ -512,13 +562,21 @@ async fn dns_target(state: &AppState) -> Option<String> {
         .address
 }
 
-/// `CloudflareDnsProvider::sendsHostnameToAnotherServer($server, $host, $ip)` for the localhost
-/// server: whether the Cloudflare zone of its team sends the proxied host to another server.
-async fn cloudflare_sends_elsewhere(state: &AppState, host: &str, ip: Option<&str>) -> bool {
+/// `CloudflareDnsProvider::sendsHostnameToAnotherServer($server, $host, $ip)`: whether the
+/// Cloudflare zone of its team sends the proxied host to another server.
+async fn cloudflare_sends_elsewhere(
+    state: &AppState,
+    server_id: Option<i64>,
+    host: &str,
+    ip: Option<&str>,
+) -> bool {
     let Some(enc) = state.encrypter.as_ref() else {
         return false;
     };
-    let team_id = match servers::find_by_id(&state.db, 0).await {
+    let Some(sid) = server_id else {
+        return false;
+    };
+    let team_id = match servers::find_by_id(&state.db, sid).await {
         Ok(Some(server)) => Some(server.team_id),
         _ => return false,
     };
@@ -531,16 +589,25 @@ async fn cloudflare_sends_elsewhere(state: &AppState, host: &str, ip: Option<&st
     let mut addresses: Vec<String> = ip.map(str::to_owned).into_iter().collect();
     // `ServerDnsAddresses::forServer($server)->addresses()`.
     addresses.extend(
-        coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(&state.db, Some(0))
-            .await
-            .address_list(),
+        coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(
+            &state.db,
+            Some(sid),
+        )
+        .await
+        .address_list(),
     );
     dns.sends_hostname_to_another_server(team_id, host, &addresses, Duration::from_secs(5))
         .await
 }
 
 /// `validateDNSEntry($fqdn, $server)`.
-async fn validate_dns_entry(state: &AppState, fqdn: &str, row: &Record, ip: Option<&str>) -> bool {
+async fn validate_dns_entry(
+    state: &AppState,
+    server_id: Option<i64>,
+    fqdn: &str,
+    row: &Record,
+    ip: Option<&str>,
+) -> bool {
     let host = fqdn
         .split_once("://")
         .map_or(fqdn, |(_, r)| r)
@@ -568,11 +635,36 @@ async fn validate_dns_entry(state: &AppState, fqdn: &str, row: &Record, ip: Opti
                 return true;
             }
             if crate::ip::is_cloudflare_ip(a) {
-                return !cloudflare_sends_elsewhere(state, host, ip).await;
+                return !cloudflare_sends_elsewhere(state, server_id, host, ip).await;
             }
         }
     }
     false
+}
+
+/// `validateDNSEntry($domain, $server)` with `dnsMismatchGuidanceMessage()` when instance DNS
+/// validation is enabled. Returns `Some(guidance_html)` on failure, `None` on pass or when disabled.
+pub(crate) async fn validate_server_dns_entry(
+    state: &AppState,
+    fqdn: &str,
+    server_id: Option<i64>,
+) -> Result<Option<String>, ApiError> {
+    let row = settings::row(&state.db).await?;
+    if row.get("is_dns_validation_enabled") != Some(&json!(true)) || fqdn.trim().is_empty() {
+        return Ok(None);
+    }
+    let target = coolify_jobs::integrations::server_dns::ServerDnsAddresses::for_server(
+        &state.db, server_id,
+    )
+    .await
+    .address;
+    if validate_dns_entry(state, server_id, fqdn, &row, target.as_deref()).await {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{}<br><br>Check this <a target='_blank' class='underline dark:text-white' href='https://coolify.io/docs/knowledge-base/dns-configuration'>documentation</a> for further help.",
+        dns_guidance(target.as_deref())
+    )))
 }
 
 /// `dnsMismatchGuidanceMessage($target, $target)`.
@@ -722,7 +814,7 @@ async fn general_action(
     let mut dns_error = None;
     if saved.get("is_dns_validation_enabled") == Some(&json!(true)) && !fqdn_text.is_empty() {
         let target = dns_target(&state).await;
-        if !validate_dns_entry(&state, &fqdn_text, &saved, target.as_deref()).await {
+        if !validate_dns_entry(&state, Some(0), &fqdn_text, &saved, target.as_deref()).await {
             dns_error = Some(format!(
                 "Validating DNS failed.<br><br>{}<br><br>Check this <a target='_blank' class='underline dark:text-white' href='https://coolify.io/docs/knowledge-base/dns-configuration'>documentation</a> for further help.",
                 dns_guidance(target.as_deref())
@@ -1880,8 +1972,14 @@ async fn backup_executions(
     if !admin(&state, &ctx).await? {
         return Ok(unauthorized());
     }
+    let s3_downloads = crate::ui_database_backups::s3_downloads_enabled(&state).await;
     let Some(b) = backup_row(&state).await? else {
-        return Ok(ok(json!({"executions": [], "total": 0})).into_response());
+        return Ok(ok(json!({
+            "executions": [],
+            "total": 0,
+            "s3_downloads": s3_downloads,
+        }))
+        .into_response());
     };
     let id = b.get("id").and_then(Value::as_i64).unwrap_or(0);
     let skip = q
@@ -1903,11 +2001,237 @@ async fn backup_executions(
     .fetch_all(state.db.pool())
     .await
     .map_err(|_| ApiError::Internal)?;
-    let list: Vec<Value> = rows
-        .iter()
-        .filter_map(|r| serde_json::from_str(r).ok())
-        .collect();
-    Ok(ok(json!({"executions": list, "total": total})).into_response())
+    let mut secret_values: Vec<String> = Vec::new();
+    if let Some(d) = database_zero(&state).await?
+        && let Some(enc) = state.encrypter.as_ref()
+        && let Some(raw_pw) = d.get("postgres_password").and_then(Value::as_str)
+        && let Ok(pw) = enc.decrypt_string(raw_pw)
+        && !pw.is_empty()
+    {
+        secret_values.push(pw);
+    }
+    let locked: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+    let mut list = Vec::with_capacity(rows.len());
+    for raw in &rows {
+        let Ok(mut row) = serde_json::from_str::<Record>(raw) else {
+            continue;
+        };
+        let exec_id = db_parts::id_of(&row);
+        type Replica = (
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<bool>,
+            Option<bool>,
+            Option<String>,
+        );
+        let replicas: Vec<Replica> = sqlx::query_as(
+            "SELECT s.name::text, s.bucket::text, s.team_id, s.type::text, r.s3_uploaded, r.s3_storage_deleted, r.message::text \
+             FROM database_backup_s3_replicas r \
+             LEFT JOIN s3_storages s ON s.id = r.s3_storage_id \
+             WHERE r.execution_id = $1 ORDER BY r.id",
+        )
+        .bind(exec_id)
+        .fetch_all(state.db.pool())
+        .await
+        .map_err(coolify_db::DbError::from)?;
+        let labels: Vec<crate::ui_volume_backups::ReplicaRow> = replicas
+            .iter()
+            .map(|(name, bucket, team, kind, _, _, _)| {
+                (name.clone(), bucket.clone(), *team, kind.clone())
+            })
+            .collect();
+        let s3_storages =
+            crate::ui_volume_backups::replica_storages_text(&labels, coolify_domain::ROOT_TEAM_ID);
+        let s3_names: Vec<String> = replicas
+            .iter()
+            .map(|(name, _, team, _, _, _, _)| {
+                if *team == Some(coolify_domain::ROOT_TEAM_ID) {
+                    name.clone().unwrap_or_default()
+                } else {
+                    "Unavailable".to_owned()
+                }
+            })
+            .collect();
+        let s3_replicas: Vec<Value> = replicas
+            .iter()
+            .map(|(name, _, team, _, uploaded, deleted, msg)| {
+                let display = if *team == Some(coolify_domain::ROOT_TEAM_ID) {
+                    name.clone().unwrap_or_else(|| "S3".to_owned())
+                } else {
+                    "Unavailable".to_owned()
+                };
+                let redacted_msg = msg
+                    .as_deref()
+                    .map(|m| coolify_compat::redact::redact_text(m, &[], &locked));
+                json!({
+                    "name": display,
+                    "s3_uploaded": uploaded,
+                    "s3_storage_deleted": deleted.unwrap_or(false),
+                    "message": redacted_msg,
+                })
+            })
+            .collect();
+        let has_live_s3_copies = if !replicas.is_empty() {
+            replicas.iter().any(|(_, _, _, _, uploaded, deleted, _)| {
+                *uploaded == Some(true) && *deleted != Some(true)
+            })
+        } else {
+            db_parts::bool_of(&row, "s3_uploaded") && !db_parts::bool_of(&row, "s3_storage_deleted")
+        };
+        let status = db_parts::str_of(&row, "status").unwrap_or_default();
+        let downloadable = status == "success"
+            && (!db_parts::bool_of(&row, "local_storage_deleted") || has_live_s3_copies);
+        if let Some(m) = db_parts::str_of(&row, "message").map(str::to_owned) {
+            row.insert(
+                "message".into(),
+                json!(coolify_compat::redact::redact_text(&m, &[], &locked)),
+            );
+        }
+        row.insert("s3_names".into(), json!(s3_names));
+        row.insert(
+            "s3_tooltip".into(),
+            json!((!s3_storages.is_empty()).then(|| format!("S3 storage: {s3_storages}"))),
+        );
+        row.insert("s3_replicas".into(), json!(s3_replicas));
+        row.insert("has_live_s3_copies".into(), json!(has_live_s3_copies));
+        row.insert(
+            "download_url".into(),
+            json!(downloadable.then(|| format!("/download/backup/{exec_id}"))),
+        );
+        list.push(Value::Object(row));
+    }
+    Ok(ok(json!({
+        "executions": list,
+        "total": total,
+        "s3_downloads": s3_downloads,
+    }))
+    .into_response())
+}
+
+/// `BackupExecutions::cleanupFailed()` for the instance backup schedule.
+async fn backup_cleanup_failed(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+) -> ApiResult {
+    if !admin(&state, &ctx).await? {
+        return Ok(unauthorized());
+    }
+    if let Some(b) = backup_row(&state).await? {
+        let id = db_parts::id_of(&b);
+        db_pages::delete_failed_executions(&state.db, id).await?;
+    }
+    Ok(ok(crate::ui_database_general::toasts(&[(
+        "success",
+        "Failed backups cleaned up.",
+    )]))
+    .into_response())
+}
+
+/// `BackupExecutions::cleanupDeleted()` for the instance backup schedule.
+async fn backup_cleanup_deleted(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+) -> ApiResult {
+    if !admin(&state, &ctx).await? {
+        return Ok(unauthorized());
+    }
+    let count = match backup_row(&state).await? {
+        Some(b) => {
+            db_pages::delete_local_deleted_executions(&state.db, db_parts::id_of(&b)).await?
+        }
+        None => 0,
+    };
+    if count == 0 {
+        return Ok(ok(crate::ui_database_general::toasts(&[(
+            "info",
+            "No backup entries found that are deleted from local storage.",
+        )]))
+        .into_response());
+    }
+    let msg = format!("Cleaned up {count} backup entries deleted from local storage.");
+    Ok(ok(crate::ui_database_general::toasts(&[("success", &msg)])).into_response())
+}
+
+/// `BackupExecutions::deleteBackup()` for the instance backup schedule.
+async fn backup_delete_execution(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Path(execution): Path<String>,
+    body: Bytes,
+) -> ApiResult {
+    if !admin(&state, &ctx).await? {
+        return Ok(unauthorized());
+    }
+    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !crate::ui::password_confirmed(
+        &state,
+        ctx.user_id,
+        input.get("password").and_then(Value::as_str),
+    )
+    .await?
+    {
+        return Err(ApiError::Message(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The provided password is incorrect.",
+        ));
+    }
+    let Some(b) = backup_row(&state).await? else {
+        return Err(ApiError::Message(StatusCode::NOT_FOUND, "Not found."));
+    };
+    let backup_id = db_parts::id_of(&b);
+    let text: Option<String> = sqlx::query_scalar(
+        "SELECT row_to_json(e)::text FROM scheduled_database_backup_executions e \
+         WHERE e.uuid = $1 AND e.scheduled_database_backup_id = $2",
+    )
+    .bind(&execution)
+    .bind(backup_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(coolify_db::DbError::from)?;
+    let Some(row) = text.and_then(|t| serde_json::from_str::<Record>(&t).ok()) else {
+        return Err(ApiError::Message(StatusCode::NOT_FOUND, "Not found."));
+    };
+    let failed = |message: String| {
+        let mut res = crate::ui_database_general::toasts(&[(
+            "error",
+            &format!("Failed to delete backup: {message}"),
+        )]);
+        res["deleted"] = json!(false);
+        ok(res).into_response()
+    };
+    if let Some(file) = db_parts::str_of(&row, "filename").filter(|f| !f.is_empty())
+        && !db_parts::bool_of(&row, "local_storage_deleted")
+    {
+        let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
+        let Some(server) = servers::find_by_id(&state.db, 0)
+            .await?
+            .map(|r| coolify_jobs::server::ServerInfo::from_row(&r))
+        else {
+            return Ok(failed("The backup server is unavailable.".to_owned()));
+        };
+        if let Err(message) = jobs
+            .try_delete_local_backups(&[file.to_owned()], &server)
+            .await
+        {
+            return Ok(failed(message));
+        }
+    }
+    let delete_s3 = input
+        .get("selected")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("delete_backup_s3")));
+    if delete_s3 {
+        let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
+        if let Err(message) = jobs.delete_s3_copies(&row).await {
+            return Ok(failed(message));
+        }
+    }
+    db_parts::delete_execution(&state.db, db_parts::id_of(&row)).await?;
+    let mut res = crate::ui_database_general::toasts(&[("success", "Backup deleted.")]);
+    res["deleted"] = json!(true);
+    Ok(ok(res).into_response())
 }
 
 /// `format_docker_envs_to_json`.

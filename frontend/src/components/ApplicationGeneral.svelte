@@ -17,6 +17,7 @@
   import RepositoryPaths from './RepositoryPaths.svelte';
   import UnsavedBar from './UnsavedBar.svelte';
   import ConfirmModal from './ConfirmModal.svelte';
+  import ServiceDomainConflict from './ServiceDomainConflict.svelte';
   import SettingsSection from './SettingsSection.svelte';
   import DatabaseSubsection from './DatabaseSubsection.svelte';
   import { appUi, ApiError, type ApplicationRecord, type ApplicationState } from '../lib/api';
@@ -111,6 +112,9 @@
   let error = $state<ApiError | null>(null);
   let networking = $state(false);
   let resetting = $state(false);
+  let domainConflicts = $state<
+    { domain: string; resource_name: string; resource_link?: string | null; resource_type: string; service_name?: string | null }[] | null
+  >(null);
   let labelsManaged = $state(untrack(() => setting('is_container_label_readonly_enabled')));
   let labelsEscaped = $state(untrack(() => setting('is_container_label_escape_enabled')));
   let basicAuth = $state(untrack(() => !!record.is_http_basic_auth_enabled));
@@ -288,7 +292,7 @@
         ...buildBody(),
       });
       showToasts(r.toasts);
-      notify.success(r.message);
+      if (r.message) notify.success(r.message);
       await reloadForm();
     } catch (e) {
       error = e instanceof ApiError ? e : new ApiError(0, String(e));
@@ -328,7 +332,7 @@
     await reloadForm();
   }
 
-  async function submit() {
+  async function submit(forceSaveDomains = false) {
     if (!canUpdate) return;
     saving = true;
     error = null;
@@ -350,6 +354,7 @@
       body.docker_compose_location = keep(record.docker_compose_location, form.dockerComposeLocation);
       body.docker_compose_custom_build_command = keep(record.docker_compose_custom_build_command, form.dockerComposeCustomBuildCommand);
       body.docker_compose_custom_start_command = keep(record.docker_compose_custom_start_command, form.dockerComposeCustomStartCommand);
+      if (forceSaveDomains) body.force_save_domains = true;
     }
     body.docker_registry_image_name = orNull(form.imageName);
     body.docker_registry_image_tag = orNull(form.imageTag);
@@ -359,9 +364,14 @@
         await appUi.settings(record.uuid, { custom_labels: form.customLabels });
       }
       const r = await appUi.update(record.uuid, body);
+      if (r.dns_error) notify.error('Validating DNS failed.', r.dns_error);
+      if (r.domain_conflicts?.length) {
+        domainConflicts = r.domain_conflicts;
+        return;
+      }
       showToasts(r.toasts);
       if (r.error) notify.failure(r.error);
-      notify.success(r.message);
+      if (r.message) notify.success(r.message);
       networking = false;
       await onsaved();
       const fresh = await appUi.state(record.uuid);
@@ -1188,5 +1198,16 @@
     step2ButtonText="Permanently Reset Labels"
     onconfirm={resetLabels}
     onclose={() => (resetting = false)}
+  />
+{/if}
+
+{#if domainConflicts}
+  <ServiceDomainConflict
+    conflicts={domainConflicts}
+    onproceed={() => {
+      domainConflicts = null;
+      submit(true);
+    }}
+    onclose={() => (domainConflicts = null)}
   />
 {/if}
