@@ -16,7 +16,7 @@
 //! `POST /servers` writes the rows upstream's model hooks write (settings with
 //! a Sentinel token and URL, the default `coolify` Docker destination, the two
 //! server shared variables) without connecting to the server; asking for
-//! `instant_validate` answers 501 until remote execution is ported.
+//! `instant_validate` queues a non-installing validation when remote execution is configured.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::LazyLock;
@@ -1623,8 +1623,9 @@ pub async fn reset_host_key(
     .into_response())
 }
 
-/// `ServersController::validate_server`: starts `ValidateServer` in the
-/// background. Installing (`install=true`) is not ported.
+/// `ServersController::validate_server`: starts `ValidateServer` in the background, or
+/// `ValidateAndInstall` when `install=true` (explicitly requested with the deploy permission;
+/// validation never installs implicitly).
 pub async fn validate_server(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,

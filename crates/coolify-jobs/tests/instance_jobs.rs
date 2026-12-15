@@ -1005,3 +1005,126 @@ async fn deployments_of_stopped_workers_fail() {
     // A deployment that is no longer in progress is not failed again.
     assert_eq!(jobs.fail_deployments_of_stopped_workers().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn a_sentinel_push_updates_the_status_of_additional_servers() {
+    let (t, jobs, _endpoint, _dir) = setup().await;
+    let db = &t.db;
+    sqlx::raw_sql(
+        "INSERT INTO servers (id, uuid, name, ip, team_id, private_key_id) \
+           VALUES (2, 'srv-2', 'web-2', '10.0.0.2', 1, 1); \
+         INSERT INTO server_settings (server_id, is_reachable, is_usable) VALUES (2, false, false); \
+         INSERT INTO standalone_dockers (id, uuid, name, network, server_id) \
+           VALUES (2, 'd2', 'coolify', 'coolify', 2); \
+         INSERT INTO additional_destinations (application_id, standalone_docker_id, server_id, status) \
+           VALUES (1, 2, 2, 'running:healthy');",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    push_server_update(&jobs, 1, json!({"containers": []}))
+        .await
+        .unwrap();
+    // The additional server is not functional, so `ComplexStatusCheck` marks its pivot exited.
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT status FROM additional_destinations WHERE application_id = 1 AND server_id = 2"
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap(),
+        "exited"
+    );
+}
+
+#[tokio::test]
+async fn a_sentinel_push_reads_swarm_service_labels() {
+    let (t, jobs, _endpoint, _dir) = setup().await;
+    let db = &t.db;
+    sqlx::raw_sql(
+        "UPDATE server_settings SET is_swarm_manager = true WHERE server_id = 1; \
+         INSERT INTO swarm_dockers (id, uuid, name, network, server_id) \
+           VALUES (5, 'sd1', 'coolify-overlay', 'coolify-overlay', 1); \
+         INSERT INTO applications (id, uuid, name, environment_id, build_pack, git_branch, git_repository, status, destination_type, destination_id) \
+           VALUES (2, 'swarm-app', 'swarm', 1, 'dockerimage', 'main', 'r', 'exited', 'App\\Models\\SwarmDocker', 5); \
+         INSERT INTO application_settings (application_id) VALUES (2);",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let data = json!({
+        "containers": [{
+            "name": "swarm_web",
+            "state": "running",
+            "health_status": "healthy",
+            "labels": {
+                "coolify.managed": "true",
+                "coolify.applicationId": "2",
+                "coolify.applicationUuid": "swarm-app",
+                "coolify.serviceName": "web",
+            },
+        }],
+    });
+    push_server_update(&jobs, 1, data).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT status FROM applications WHERE id = 2")
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        "running:healthy"
+    );
+}
+
+#[tokio::test]
+async fn traffic_analytics_regenerates_caddy_readonly_labels() {
+    let (t, jobs, _endpoint, _dir) = setup().await;
+    let db = &t.db;
+    sqlx::raw_sql(
+        "UPDATE servers SET proxy = '{\"type\":\"CADDY\"}'::json WHERE id = 1; \
+         UPDATE applications SET fqdn = 'https://app.example.test' WHERE id = 1; \
+         UPDATE application_settings SET is_container_label_readonly_enabled = true WHERE application_id = 1; \
+         UPDATE server_settings SET is_traffic_analytics_enabled = true WHERE server_id = 1;",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    coolify_jobs::server_ops::traffic::regenerate_readonly_application_labels(&jobs, 1)
+        .await
+        .unwrap();
+    let stored: String = sqlx::query_scalar("SELECT custom_labels FROM applications WHERE id = 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    use base64::Engine as _;
+    let labels = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(stored)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        labels.contains("caddy_0.log.output=file /traffic/access.log"),
+        "{labels}"
+    );
+
+    sqlx::raw_sql(
+        "UPDATE server_settings SET is_traffic_analytics_enabled = false WHERE server_id = 1;",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    coolify_jobs::server_ops::traffic::regenerate_readonly_application_labels(&jobs, 1)
+        .await
+        .unwrap();
+    let stored: String = sqlx::query_scalar("SELECT custom_labels FROM applications WHERE id = 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let labels = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(stored)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!labels.contains("caddy_0.log.output"), "{labels}");
+}

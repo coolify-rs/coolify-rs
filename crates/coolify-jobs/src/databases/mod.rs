@@ -1154,32 +1154,61 @@ impl Jobs {
         }
     }
 
-    /// `ServerManagerJob` (database statuses only): every minute, each functional server.
+    /// One status polling pass (`ServerManagerJob` -> `ServerCheckJob` -> `GetContainersStatus`).
+    /// Only servers the scheduler would dispatch are polled: the scheduler must be on, the server
+    /// must be allowed, have containers to sync, and not have a live Sentinel pushing updates.
+    pub async fn poll_status_tick(&self) {
+        use crate::server_ops::{Srv, scheduler::polls_server_containers, sentinel};
+
+        if !crate::scheduler::enabled_by_setting(
+            std::env::var("COOLIFY_RS_SCHEDULER").ok().as_deref(),
+        ) {
+            return;
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        if let Ok(list) = dbs::servers_with_databases(&self.0.db).await {
+            ids.extend(list);
+        }
+        // GetContainersStatus also covers the services of a server.
+        if let Ok(list) = coolify_db::services::servers_with_services(&self.0.db).await {
+            ids.extend(list);
+        }
+        // GetContainersStatus also covers the applications of a server.
+        if let Ok(list) = coolify_db::applications::servers_with_applications(&self.0.db).await {
+            ids.extend(list);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            if !crate::scheduler::allowed(&format!("server:{id}")) {
+                continue;
+            }
+            let Ok(Some(row)) = servers::find_by_id(&self.0.db, id).await else {
+                continue;
+            };
+            let srv = Srv::from_row(self, row);
+            if !polls_server_containers(&srv.info, sentinel::sentinel_live(&srv)) {
+                continue;
+            }
+            self.check_server_databases(id).await;
+            self.check_server_services(id).await;
+            self.check_server_applications(id).await;
+        }
+    }
+
+    /// `ServerManagerJob` (container statuses): every minute, the servers the scheduler polls.
     pub fn spawn_status_poller(&self) {
         let jobs = self.clone();
         tokio::spawn(async move {
+            if !crate::scheduler::enabled_by_setting(
+                std::env::var("COOLIFY_RS_SCHEDULER").ok().as_deref(),
+            ) {
+                return;
+            }
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                if let Ok(ids) = dbs::servers_with_databases(&jobs.0.db).await {
-                    for id in ids {
-                        jobs.check_server_databases(id).await;
-                    }
-                }
-                // GetContainersStatus also covers the services of a server.
-                if let Ok(ids) = coolify_db::services::servers_with_services(&jobs.0.db).await {
-                    for id in ids {
-                        jobs.check_server_services(id).await;
-                    }
-                }
-                // GetContainersStatus also covers the applications of a server.
-                if let Ok(ids) =
-                    coolify_db::applications::servers_with_applications(&jobs.0.db).await
-                {
-                    for id in ids {
-                        jobs.check_server_applications(id).await;
-                    }
-                }
+                jobs.poll_status_tick().await;
             }
         });
     }

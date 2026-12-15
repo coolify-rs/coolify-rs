@@ -1,7 +1,6 @@
 <script lang="ts">
-  // Port of upstream livewire/server/validate-and-install.blade.php without
-  // installation: coolify-rs validates but does not install prerequisites or
-  // Docker, so the "ask" step (which warns about installing) is not shown.
+  // Port of upstream livewire/server/validate-and-install.blade.php: a functional server's
+  // revalidation asks first because installing or updating Docker restarts its daemon.
   import Reicon from './Reicon.svelte';
   import CheckpointItem from './CheckpointItem.svelte';
   import type { ValidationProgress } from '../lib/api';
@@ -10,9 +9,18 @@
   let {
     progress,
     canRetry,
+    ask = false,
+    oncontinue,
     onretry,
     onclose,
-  }: { progress: ValidationProgress | null; canRetry: boolean; onretry: () => void; onclose: () => void } = $props();
+  }: {
+    progress: ValidationProgress | null;
+    canRetry: boolean;
+    ask?: boolean;
+    oncontinue?: () => void;
+    onretry: () => void;
+    onclose: () => void;
+  } = $props();
 
   type Status = 'pending' | 'running' | 'success' | 'error';
   const resolve = (value: boolean | null, visible: boolean, hasError: boolean): Status =>
@@ -73,38 +81,48 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col gap-4 overflow-y-auto scrollbar">
-  <div data-validation-checkpoints class="shrink-0 overflow-hidden rounded-[10px] border border-neutral-200 dark:border-white/[0.08]">
-    <div class="border-b border-neutral-200 px-4 py-2.5 dark:border-white/[0.08]">
-      <h3 class="text-[13px] font-medium text-neutral-600 dark:text-fg-dim">Validation checkpoints</h3>
+  {#if ask}
+    <div class="rounded-[10px] border border-neutral-200 bg-neutral-50 px-4 py-3 text-[13px] leading-5 text-neutral-600 dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-fg-dim">
+      This will revalidate the server, install or update Docker Engine, Docker Compose, and related
+      configuration. Docker Engine will restart, so running containers may be briefly unreachable.
     </div>
-    <div class="divide-y divide-neutral-200 dark:divide-white/[0.07]">
-      {#each checkpoints as c (c.title)}
-        <CheckpointItem title={c.title} description={c.description} status={c.status} />
-      {/each}
-    </div>
-  </div>
-
-  {#if complete}
-    <div class="mt-auto flex shrink-0 items-center justify-between gap-3 rounded-[10px] border border-emerald-500/20 bg-emerald-500/[0.06] px-4 py-3">
-      <div class="flex items-center gap-2 text-[13px] font-medium text-emerald-700 dark:text-emerald-300">
-        <Reicon name="check-circle" class="size-4 shrink-0" />
-        Validation complete
-      </div>
-      <button type="button" class="button" onclick={onclose}>Close</button>
-    </div>
-  {/if}
-
-  {#if p.error}
-    <div class="rounded-[10px] border border-red-500/20 bg-red-500/[0.06] px-4 py-3 text-[13px] leading-5 text-red-700 dark:text-red-300">
-      <div class="mb-1 flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em]">
-        <Reicon name="alert-circle" class="size-3.5 shrink-0" />
-        Validation failed
-      </div>
-      <div class="font-mono text-[12px] leading-5 whitespace-pre-line">{@html sanitizeHtml(p.error)}</div>
-    </div>
-    <button type="button" class="button" disabled={!canRetry || p.running} onclick={onretry}>
-      <Reicon name="refresh" class="size-3.5" />
-      Retry validation
+    <button type="button" class="button button-highlighted" onclick={() => oncontinue?.()}>
+      Continue
     </button>
+  {:else}
+    <div data-validation-checkpoints class="shrink-0 overflow-hidden rounded-[10px] border border-neutral-200 dark:border-white/[0.08]">
+      <div class="border-b border-neutral-200 px-4 py-2.5 dark:border-white/[0.08]">
+        <h3 class="text-[13px] font-medium text-neutral-600 dark:text-fg-dim">Validation checkpoints</h3>
+      </div>
+      <div class="divide-y divide-neutral-200 dark:divide-white/[0.07]">
+        {#each checkpoints as c (c.title)}
+          <CheckpointItem title={c.title} description={c.description} status={c.status} />
+        {/each}
+      </div>
+    </div>
+
+    {#if complete}
+      <div class="mt-auto flex shrink-0 items-center justify-between gap-3 rounded-[10px] border border-emerald-500/20 bg-emerald-500/[0.06] px-4 py-3">
+        <div class="flex items-center gap-2 text-[13px] font-medium text-emerald-700 dark:text-emerald-300">
+          <Reicon name="check-circle" class="size-4 shrink-0" />
+          Validation complete
+        </div>
+        <button type="button" class="button" onclick={onclose}>Close</button>
+      </div>
+    {/if}
+
+    {#if p.error}
+      <div class="rounded-[10px] border border-red-500/20 bg-red-500/[0.06] px-4 py-3 text-[13px] leading-5 text-red-700 dark:text-red-300">
+        <div class="mb-1 flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em]">
+          <Reicon name="alert-circle" class="size-3.5 shrink-0" />
+          Validation failed
+        </div>
+        <div class="font-mono text-[12px] leading-5 whitespace-pre-line">{@html sanitizeHtml(p.error)}</div>
+      </div>
+      <button type="button" class="button" disabled={!canRetry || p.running} onclick={onretry}>
+        <Reicon name="refresh" class="size-3.5" />
+        Retry validation
+      </button>
+    {/if}
   {/if}
 </div>
