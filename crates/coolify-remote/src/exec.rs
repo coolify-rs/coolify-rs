@@ -274,6 +274,11 @@ impl Remote {
         })
     }
 
+    /// The private data directory (`COOLIFY_RS_DATA_DIR`), where small durable state files live.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.cfg.data_dir
+    }
+
     fn ssh_dir(&self) -> PathBuf {
         self.cfg.data_dir.join("ssh")
     }
