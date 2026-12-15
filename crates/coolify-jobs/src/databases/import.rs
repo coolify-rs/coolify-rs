@@ -15,6 +15,10 @@ use rand::Rng as _;
 use serde_json::{Value, json};
 
 use super::common::{helper_image, hrtime, now};
+use super::import_cleanup::{
+    IMPORT_STOPPED_MESSAGE, STOP_REQUESTED_PROPERTY, cleanup_commands, is_uuid,
+    transport_failure_reason,
+};
 use super::s3::{S3Target, valid_bucket_name};
 use crate::Jobs;
 use crate::server::ServerInfo;
@@ -996,6 +1000,45 @@ impl Jobs {
                 )
                 .await;
             let _ = writer.await;
+            let transport_failure = match &result {
+                Err(e) => transport_failure_reason(e.code).map(|reason| (e.code, reason)),
+                Ok(_) => None,
+            };
+            if let Some((code, reason)) = transport_failure {
+                // `DatabaseImportCleanup::stopAfterTransportFailure`: the restore can still run
+                // in the database container after its SSH session ended. Keep the activity in
+                // progress until the stop and cleanup have run, then mark it failed.
+                if jobs.import_stop_eligible(activity).await {
+                    let merge = json!({
+                        "stop_requested_at": iso_now(),
+                        "stop_reason": reason,
+                        "exitCode": code,
+                    });
+                    let _ = dbs::update_activity(&jobs.0.db, activity, &merge, None, now()).await;
+                    let mut cleaned = false;
+                    for attempt in 0..3u32 {
+                        if attempt > 0 {
+                            let delay = if attempt == 1 { 5 } else { 15 };
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                        }
+                        if jobs.run_import_cleanup(&t, &cleanup, true).await {
+                            cleaned = true;
+                            break;
+                        }
+                    }
+                    if cleaned {
+                        let message = format!("{reason} {IMPORT_STOPPED_MESSAGE}");
+                        jobs.mark_failed(activity, &message).await;
+                    } else {
+                        tracing::warn!(
+                            database = %d.uuid,
+                            code = ?code,
+                            "database import cleanup after transport failure failed"
+                        );
+                    }
+                    return;
+                }
+            }
             let merge = match &result {
                 Ok(_) => json!({"status": "finished", "exitCode": 0}),
                 Err(e) => json!({"status": "error", "exitCode": e.code}),
@@ -1010,29 +1053,50 @@ impl Jobs {
         });
     }
 
+    /// `DatabaseImportCleanup::stopAfterTaskFailure` eligibility check: the import activity is
+    /// still active, no stop was requested yet, and it has storable cleanup data.
+    async fn import_stop_eligible(&self, activity: i64) -> bool {
+        let Ok(Some((props, _))) = dbs::activity_by_id(&self.0.db, activity).await else {
+            return false;
+        };
+        let operation = props.get("operation").and_then(Value::as_str) == Some(IMPORT_OPERATION);
+        let active = matches!(
+            props.get("status").and_then(Value::as_str),
+            Some("queued" | "in_progress")
+        );
+        let stop_requested = props
+            .get(STOP_REQUESTED_PROPERTY)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.is_empty());
+        let has_cleanup = props.get("cleanup").is_some_and(|cleanup| {
+            cleanup.get("serverId").is_some_and(Value::is_i64)
+                && cleanup
+                    .get("operationUuid")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_uuid)
+        });
+        operation && active && !stop_requested && has_cleanup
+    }
+
+    /// Runs the cleanup commands of `CleanupDatabaseImport`; `false` when the server command
+    /// failed, so the transport-failure stop can retry and leave the activity in progress.
+    async fn run_import_cleanup(&self, t: &Target, cleanup: &Value, stop_restore: bool) -> bool {
+        let commands = cleanup_commands(cleanup, stop_restore);
+        if commands.is_empty() {
+            return true;
+        }
+        let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
+        self.remote()
+            .run(t, &refs, RunOptions::op("database.import"))
+            .await
+            .is_ok()
+    }
+
     /// `CleanupDatabaseImport`: helper containers and temporary files.
     async fn cleanup_import(&self, t: &Target, cleanup: &Value) {
-        let text = |k: &str| cleanup.get(k).and_then(Value::as_str).map(str::to_owned);
-        let mut commands: Vec<String> = Vec::new();
-        if let Some(helper) = text("containerName") {
-            commands.push(format!(
-                "docker rm -f {} >/dev/null 2>&1 || true",
-                quote(&helper)
-            ));
-        }
-        if let (Some(container), Some(path)) = (text("container"), text("containerTmpPath")) {
-            commands.push(format!(
-                "docker exec {} rm -f {} {} >/dev/null 2>&1 || true",
-                quote(&container),
-                quote(&path),
-                quote(&format!("{path}.sh"))
-            ));
-        }
-        if let Some(path) = text("serverTmpPath") {
-            commands.push(format!("rm -f {} >/dev/null 2>&1 || true", quote(&path)));
-        }
-        if let Some(path) = text("scriptPath") {
-            commands.push(format!("rm -f {} >/dev/null 2>&1 || true", quote(&path)));
+        let commands = cleanup_commands(cleanup, false);
+        if commands.is_empty() {
+            return;
         }
         let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
         self.remote()
