@@ -245,7 +245,7 @@ impl Jobs {
     }
 
     /// `ComplexStatusCheck::handle($application)`.
-    async fn complex_status_check(
+    pub(crate) async fn complex_status_check(
         &self,
         a: &ApplicationRow,
         additional: &[coolify_db::application_ops::DestinationRow],
