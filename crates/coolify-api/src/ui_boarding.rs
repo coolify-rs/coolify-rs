@@ -306,55 +306,130 @@ async fn validate_server(state: &AppState, ctx: &AuthCtx, meta: &Meta, s: Server
         .into_response());
     }
     set("is_usable", true).await?;
-    // `getProxyType` -> `selectProxy(TRAEFIK)` keeps the other proxy attributes.
-    let proxy = s
+    // `validateDockerVersion`: auto-fetch server details now that validation passed.
+    let old_metadata = s
         .record
-        .get("proxy")
-        .and_then(Value::as_object)
+        .get("server_metadata")
         .cloned()
-        .unwrap_or_default();
-    let mut proxy = proxy;
+        .unwrap_or(Value::Null);
+    let _ = coolify_jobs::server_ops::install::gather_server_metadata(jobs, id).await;
+    let mut current = s.clone();
+    if let Some(fresh) = servers::find_by_id(&state.db, id).await? {
+        current = fresh;
+    }
+    let new_metadata = current
+        .record
+        .get("server_metadata")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if new_metadata != old_metadata {
+        audit_model(
+            state,
+            ctx,
+            meta,
+            "server",
+            "updated",
+            current.record.get("uuid").cloned().unwrap_or(Value::Null),
+            current
+                .record
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            &["server_metadata"],
+            json!({"server_metadata": {"old": old_metadata, "new": new_metadata}}),
+        )
+        .await;
+    }
+    // `CheckProxy::run($server, true)` before the proxy is selected: a running proxy saves its
+    // status, and the proxy is only started when the check says it should run.
+    let mut proxy_should_start = false;
+    {
+        let mut probe = Srv::from_row(jobs, current.clone());
+        if probe.is_proxy_should_run() && !probe.is_localhost() {
+            let old_proxy = current.record.get("proxy").cloned().unwrap_or(Value::Null);
+            match coolify_jobs::server_ops::proxy::check_proxy(&mut probe, true).await {
+                Ok(should_start) => {
+                    proxy_should_start = should_start;
+                    if let Some(fresh) = servers::find_by_id(&state.db, id).await? {
+                        current = fresh;
+                    }
+                    let saved_proxy = current.record.get("proxy").cloned().unwrap_or(Value::Null);
+                    if saved_proxy != old_proxy {
+                        audit_model(
+                            state,
+                            ctx,
+                            meta,
+                            "server",
+                            "updated",
+                            current.record.get("uuid").cloned().unwrap_or(Value::Null),
+                            current
+                                .record
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            &["proxy"],
+                            json!({"proxy": {"old": old_proxy, "new": saved_proxy}}),
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => tracing::warn!(server_id = id, error = %e, "proxy check failed"),
+            }
+        }
+    }
+    // `getProxyType` -> `selectProxy(TRAEFIK)` keeps the other proxy attributes.
+    let old_proxy = current.record.get("proxy").cloned().unwrap_or(Value::Null);
+    let mut proxy = old_proxy.as_object().cloned().unwrap_or_default();
     proxy.insert("redirect_enabled".into(), json!(true));
     proxy.insert("type".into(), json!("TRAEFIK"));
     proxy.insert("status".into(), json!("exited"));
     proxy.insert("last_saved_settings".into(), Value::Null);
     proxy.insert("last_applied_settings".into(), Value::Null);
+    let new_proxy = Value::Object(proxy);
     sqlx::query("UPDATE servers SET proxy = $1::jsonb, updated_at = $2 WHERE id = $3")
-        .bind(Value::Object(proxy).to_string())
+        .bind(new_proxy.to_string())
         .bind(state.now())
         .bind(id)
         .execute(state.db.pool())
         .await
         .map_err(|_| ApiError::Internal)?;
+    if new_proxy != old_proxy {
+        audit_model(
+            state,
+            ctx,
+            meta,
+            "server",
+            "updated",
+            current.record.get("uuid").cloned().unwrap_or(Value::Null),
+            current
+                .record
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            &["proxy"],
+            json!({"proxy": {"old": old_proxy, "new": new_proxy}}),
+        )
+        .await;
+    }
     // `validate-and-install` starts the proxy once the server is validated.
-    let j = jobs.clone();
-    tokio::spawn(async move {
-        let Ok(mut srv) = Srv::load(&j, id).await else {
-            return;
-        };
-        // The localhost path of `continueValidation` only saves the proxy type: its proxy already
-        // runs since the first start.
-        if !srv.is_proxy_should_run() || srv.is_localhost() {
-            return;
-        }
-        if let Err(e) =
-            coolify_jobs::server_ops::proxy::start_proxy(&mut srv, true, false, false).await
-        {
-            tracing::warn!(server_id = id, error = %e, "proxy start failed");
-        }
-    });
-    audit_model(
-        state,
-        ctx,
-        meta,
-        "server",
-        "updated",
-        s.record.get("uuid").cloned().unwrap_or(Value::Null),
-        s.record.get("name").and_then(Value::as_str).unwrap_or(""),
-        &["proxy"],
-        json!({}),
-    )
-    .await;
+    if proxy_should_start {
+        let j = jobs.clone();
+        tokio::spawn(async move {
+            let Ok(mut srv) = Srv::load(&j, id).await else {
+                return;
+            };
+            // The localhost path of `continueValidation` only saves the proxy type: its proxy already
+            // runs since the first start.
+            if !srv.is_proxy_should_run() || srv.is_localhost() {
+                return;
+            }
+            if let Err(e) =
+                coolify_jobs::server_ops::proxy::start_proxy(&mut srv, true, false, false).await
+            {
+                tracing::warn!(server_id = id, error = %e, "proxy start failed");
+            }
+        });
+    }
     projects_step(state, ctx.team_id, Some(id)).await
 }
 
@@ -515,12 +590,22 @@ async fn action(
                 state.now(),
             )
             .await?;
-            let id: i64 = sqlx::query_scalar("SELECT id FROM private_keys WHERE uuid = $1")
+            // Read only the stored audit fields, never the private key itself.
+            let (id, name, description, fingerprint) =
+                sqlx::query_as::<_, (i64, String, Option<String>, Option<String>)>(
+                    "SELECT id, name, description, fingerprint FROM private_keys \
+                     WHERE uuid = $1 AND team_id = $2",
+                )
                 .bind(&uuid)
+                .bind(team)
                 .fetch_one(state.db.pool())
                 .await
                 .map_err(|_| ApiError::Internal)?;
-            let name = text(&v, "privateKeyName").unwrap_or_default();
+            let changes = json!({
+                "name": {"old": null, "new": name},
+                "description": {"old": null, "new": description},
+                "fingerprint": {"old": null, "new": fingerprint},
+            });
             audit_model(
                 &state,
                 &ctx,
@@ -528,9 +613,9 @@ async fn action(
                 "private_key",
                 "created",
                 json!(uuid),
-                name,
+                &name,
                 &[],
-                json!({"name": {"old": null, "new": name}}),
+                changes,
             )
             .await;
             Ok(ok(json!({"state": "create-server", "created_private_key": id})).into_response())
@@ -652,6 +737,8 @@ async fn action(
                 .await?
                 .ok_or(ApiError::Internal)?;
             let server_name = s.record.get("name").and_then(Value::as_str).unwrap_or("");
+            let field = |k: &str| s.record.get(k).cloned().unwrap_or(Value::Null);
+            // `Server::create` attributes in fill order: name, ip, port, user, description.
             audit_model(
                 &state,
                 &ctx,
@@ -661,7 +748,13 @@ async fn action(
                 json!(uuid),
                 server_name,
                 &[],
-                json!({"name": {"old": null, "new": server_name}}),
+                json!({
+                    "name": {"old": null, "new": field("name")},
+                    "ip": {"old": null, "new": field("ip")},
+                    "port": {"old": null, "new": field("port")},
+                    "user": {"old": null, "new": field("user")},
+                    "description": {"old": null, "new": field("description")},
+                }),
             )
             .await;
             for shared in ["COOLIFY_SERVER_UUID", "COOLIFY_SERVER_NAME"] {
@@ -674,7 +767,11 @@ async fn action(
                     Value::Null,
                     shared,
                     &[],
-                    json!({"key": {"old": null, "new": shared}}),
+                    json!({
+                        "key": {"old": null, "new": shared},
+                        "type": {"old": null, "new": "server"},
+                        "is_literal": {"old": null, "new": true},
+                    }),
                 )
                 .await;
             }
@@ -721,9 +818,9 @@ async fn action(
                 return Ok(validation(e));
             }
             let id = int(&v, "serverId").unwrap_or(-1);
-            if owned_server(id).await?.is_none() {
+            let Some(before) = owned_server(id).await? else {
                 return Ok(unauthorized());
-            }
+            };
             sqlx::query(
                 "UPDATE servers SET port = $1, \"user\" = $2, updated_at = $3 WHERE id = $4",
             )
@@ -735,6 +832,30 @@ async fn action(
             .await
             .map_err(|_| ApiError::Internal)?;
             let s = owned_server(id).await?.ok_or(ApiError::Internal)?;
+            let mut changed_fields: Vec<&str> = Vec::new();
+            let mut changes = Map::new();
+            for field in ["port", "user"] {
+                let old = before.record.get(field).cloned().unwrap_or(Value::Null);
+                let new = s.record.get(field).cloned().unwrap_or(Value::Null);
+                if old != new {
+                    changed_fields.push(field);
+                    changes.insert(field.to_owned(), json!({"old": old, "new": new}));
+                }
+            }
+            if !changed_fields.is_empty() {
+                audit_model(
+                    &state,
+                    &ctx,
+                    &meta,
+                    "server",
+                    "updated",
+                    s.record.get("uuid").cloned().unwrap_or(Value::Null),
+                    s.record.get("name").and_then(Value::as_str).unwrap_or(""),
+                    &changed_fields,
+                    Value::Object(changes),
+                )
+                .await;
+            }
             validate_server(&state, &ctx, &meta, s).await
         }
         "selectExistingProject" => {
