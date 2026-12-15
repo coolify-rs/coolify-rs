@@ -14,6 +14,7 @@ use coolify_db::database_parts as parts;
 use coolify_db::records::Record;
 use coolify_db::resource_envs::{self as re, ManagedQuery, NewEnv, flag};
 use coolify_db::servers::ColumnValue as C;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::compose_parser::env as cenv;
 use coolify_jobs::compose_parser::{php, service_parser, validate};
 use coolify_jobs::databases::env::{Owner, escape_env_variables, resolve_references};
@@ -518,7 +519,8 @@ async fn list(
     };
     let alphabetical = res.setting_bool("is_env_sorting_enabled");
     let preview = show_preview(&res);
-    let can = ctx.is_team_admin();
+    let can = ctx.can_res(AccessLevel::Write, &res);
+    let can_view_sensitive = ctx.can_res(AccessLevel::ReadSensitive, &res);
     let compose_source = if res.is_compose() || res.compose_raw().is_some() {
         res.compose_raw().unwrap_or_default()
     } else {
@@ -602,8 +604,8 @@ async fn list(
                     "row_id": format!("hardcoded-{scope}-{}-{}-{index}", a.key, a.service_name),
                     "scope": scope,
                     "key": a.key,
-                    "value": if can { a.value.clone() } else { None },
-                    "is_value_hidden": !can,
+                    "value": if can_view_sensitive { a.value.clone() } else { None },
+                    "is_value_hidden": !can_view_sensitive,
                     "comment": a.comment,
                     "service_name": a.service_name,
                     "compose_type": if references.is_empty() { "literal" } else { "derived" },
@@ -638,6 +640,7 @@ async fn list(
         "service_options": service_options,
         "show_preview": preview,
         "can_manage": can,
+        "can_view_sensitive": can_view_sensitive,
         "is_application": res.is_application(),
         "build_pack": res.str("build_pack"),
         "is_env_sorting_enabled": alphabetical,
@@ -656,15 +659,20 @@ async fn available(
     Path((kind, uuid)): P,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    let team = re::shared_keys(&state.db, res.team_id, "team", None).await?;
+    let readable = |scope| crate::routes::shared_envs::scope_allows(&ctx, scope, AccessLevel::Read);
+    let team = if readable(coolify_db::shared_variables::Scope::Team) {
+        re::shared_keys(&state.db, res.team_id, "team", None).await?
+    } else {
+        Vec::new()
+    };
     let project = match res.project_id {
-        Some(id) => {
+        Some(id) if readable(coolify_db::shared_variables::Scope::Project(id)) => {
             re::shared_keys(&state.db, res.team_id, "project", Some(("project_id", id))).await?
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     let environment = match res.environment_id {
-        Some(id) => {
+        Some(id) if readable(coolify_db::shared_variables::Scope::Environment(id)) => {
             re::shared_keys(
                 &state.db,
                 res.team_id,
@@ -673,14 +681,15 @@ async fn available(
             )
             .await?
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     // The route of a database page has no application or service uuid: no server variables.
     let server = match (res.class, res.server_id) {
         (Class::Database, _) | (_, None) => Vec::new(),
-        (_, Some(id)) => {
+        (_, Some(id)) if readable(coolify_db::shared_variables::Scope::Server(id)) => {
             re::shared_keys(&state.db, res.team_id, "server", Some(("server_id", id))).await?
         }
+        _ => Vec::new(),
     };
     let vault_keys_url =
         coolify_db::secret_managers::link_with_token(&state.db, &res.morph, res.id)
@@ -1060,7 +1069,7 @@ async fn add(
     if !errors.is_empty() {
         return Ok(field_errors(errors));
     }
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     if re::by_key(&state.db, &res.morph, res.id, false, &key)
@@ -1183,7 +1192,7 @@ async fn dev_view(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     let alphabetical = res.setting_bool("is_env_sorting_enabled");
-    let hide = !ctx.is_team_admin();
+    let hide = !ctx.can_res(AccessLevel::ReadSensitive, &res);
     let assignments = if res.is_compose() {
         extract_hardcoded(res.compose_raw().unwrap_or_default())
     } else {
@@ -1191,7 +1200,7 @@ async fn dev_view(
     };
     let compose = res.is_compose().then_some(ComposeHint {
         assignments: &assignments,
-        can_view_compose: ctx.is_team_admin(),
+        can_view_compose: ctx.can_res(AccessLevel::Write, &res),
     });
     let prod = re::scoped(&state.db, &res.morph, res.id, false, alphabetical).await?;
     let variables = format_dev(&state, &prod, hide, compose.as_ref())?;
@@ -1469,7 +1478,7 @@ async fn bulk(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let contents = body
@@ -1541,7 +1550,7 @@ async fn settings(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let mut values: Vec<(&'static str, C)> = Vec::new();
@@ -1713,7 +1722,7 @@ async fn values(
     Path((kind, uuid, id)): PI,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::ReadSensitive, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = re::find(&state.db, &res.morph, res.id, id).await? else {
@@ -1794,7 +1803,7 @@ async fn copy_value(
             "Environment variable not found.",
         ));
     };
-    if flag(&r, "is_shown_once") || !ctx.is_team_admin() {
+    if flag(&r, "is_shown_once") || !ctx.can_res(AccessLevel::ReadSensitive, &res) {
         return Ok(ok(json!({"value": null})).into_response());
     }
     let value = plain(&state, &r)?;
@@ -1819,7 +1828,7 @@ async fn resolve_hardcoded(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::ReadSensitive, &res) {
         return Ok(ok(json!({"value": null})).into_response());
     }
     let value = body.get("value").and_then(Value::as_str).map(str::to_owned);
@@ -1842,7 +1851,7 @@ async fn lock(
     Path((kind, uuid, id)): PI,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = re::find(&state.db, &res.morph, res.id, id).await? else {
@@ -1885,7 +1894,7 @@ async fn update(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = re::find(&state.db, &res.morph, res.id, id).await? else {
@@ -1906,7 +1915,7 @@ async fn compose_default(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = re::find(&state.db, &res.morph, res.id, id).await? else {
@@ -2088,7 +2097,7 @@ async fn destroy(
     Path((kind, uuid, id)): PI,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = re::find(&state.db, &res.morph, res.id, id).await? else {

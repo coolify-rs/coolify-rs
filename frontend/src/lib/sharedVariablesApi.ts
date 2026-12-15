@@ -24,6 +24,7 @@ export interface ScopeData {
   project_uuid: string | null;
   environment_uuid: string | null;
   can_update: boolean;
+  can_view_sensitive?: boolean;
   variables: SharedVariable[];
   dev_view: string;
 }
@@ -65,7 +66,7 @@ const query = (s: ScopeRef) => {
 
 export const sharedVariablesUi = {
   overview: () => request<Overview>('GET', '/ui/shared-variables/overview'),
-  owners: () => request<Owners>('GET', '/ui/shared-variables/owners'),
+  owners: (kind?: string) => request<Owners>('GET', `/ui/shared-variables/owners${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`),
   scope: (s: ScopeRef) => request<ScopeData>('GET', `/ui/shared-variables/scope?${query(s)}`),
   add: (s: ScopeRef, body: { key: string; value: string; comment: string | null; is_multiline: boolean }) =>
     request<unknown>('POST', `/ui/shared-variables/scope/add?${query(s)}`, body),

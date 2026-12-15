@@ -246,7 +246,7 @@
                         </div>
                       </div>
                     {:else}
-                      <SharedVariableRow variable={v} {scopeLabel} canUpdate={data.can_update} connectLink={canvasLink(v)} order={position(v, i)} onchange={load} />
+                      <SharedVariableRow variable={v} {scopeLabel} canUpdate={data.can_update} canViewSensitive={data.can_view_sensitive ?? data.can_update} connectLink={canvasLink(v)} order={position(v, i)} onchange={load} />
                     {/if}
                   {/if}
                 {/each}

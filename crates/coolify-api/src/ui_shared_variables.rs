@@ -124,6 +124,18 @@ fn decrypt(state: &AppState, r: &Record) -> Result<Option<String>, ApiError> {
         .map_err(|_| ApiError::Internal)
 }
 
+/// The scope of a stored shared environment variable row.
+fn scope_of_record(r: &Record) -> Option<Scope> {
+    let id = |k: &str| r.get(k).and_then(Value::as_i64);
+    match text(r, "type") {
+        Some("team") => Some(Scope::Team),
+        Some("project") => id("project_id").map(Scope::Project),
+        Some("environment") => id("environment_id").map(Scope::Environment),
+        Some("server") => id("server_id").map(Scope::Server),
+        _ => None,
+    }
+}
+
 /// `can('viewSensitive', $item)` (4.7.7, `SharedEnvironmentVariablePolicy`): a project or
 /// environment variable follows the `read:sensitive` grant on its project or environment; a team
 /// or server variable needs an admin with team-wide `read:sensitive`.
@@ -215,7 +227,16 @@ async fn scope_data(
         "title": res.title,
         "project_uuid": res.project_uuid,
         "environment_uuid": res.environment_uuid,
-        "can_update": ctx.is_team_admin(),
+        "can_update": crate::routes::shared_envs::scope_allows(
+            &ctx,
+            res.scope,
+            coolify_domain::AccessLevel::Write,
+        ),
+        "can_view_sensitive": crate::routes::shared_envs::scope_allows(
+            &ctx,
+            res.scope,
+            coolify_domain::AccessLevel::ReadSensitive,
+        ),
         "variables": variables,
         "dev_view": dev_view(&state, &ctx, &rows)?,
     }))
@@ -332,7 +353,11 @@ async fn add(
     if !errors.is_empty() {
         return Ok(field_errors(errors));
     }
-    if !ctx.is_team_admin() {
+    if !crate::routes::shared_envs::scope_allows(
+        &ctx,
+        res.scope,
+        coolify_domain::AccessLevel::Write,
+    ) {
         return Ok(unauthorized());
     }
     if sv::key_exists(&state.db, ctx.team_id, res.scope, &key, None).await? {
@@ -379,7 +404,11 @@ async fn bulk(
     let Some(res) = resolve(&state, &ctx, &q).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Not found."));
     };
-    if !ctx.is_team_admin() {
+    if !crate::routes::shared_envs::scope_allows(
+        &ctx,
+        res.scope,
+        coolify_domain::AccessLevel::Write,
+    ) {
         return Ok(unauthorized());
     }
     let contents = body
@@ -521,7 +550,7 @@ async fn value(
     let Some(r) = find_any(&state, &ctx, id).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Not found."));
     };
-    if !ctx.is_team_admin() {
+    if !can_view_sensitive(&ctx, &r) {
         return Ok(unauthorized());
     }
     let value = if flag(&r, "is_shown_once") {
@@ -543,7 +572,9 @@ async fn update(
     let Some(current) = find_any(&state, &ctx, id).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Not found."));
     };
-    if !ctx.is_team_admin() {
+    if !scope_of_record(&current).is_some_and(|scope| {
+        crate::routes::shared_envs::scope_allows(&ctx, scope, coolify_domain::AccessLevel::Write)
+    }) {
         return Ok(unauthorized());
     }
     let key = body
@@ -634,7 +665,9 @@ async fn lock(
     let Some(current) = find_any(&state, &ctx, id).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Not found."));
     };
-    if !ctx.is_team_admin() {
+    if !scope_of_record(&current).is_some_and(|scope| {
+        crate::routes::shared_envs::scope_allows(&ctx, scope, coolify_domain::AccessLevel::Write)
+    }) {
         return Ok(unauthorized());
     }
     coolify_db::server_ops::update_shared_env(
@@ -672,7 +705,9 @@ async fn destroy(
     let Some(current) = find_any(&state, &ctx, id).await? else {
         return Ok(toast_error(StatusCode::NOT_FOUND, "Not found."));
     };
-    if !ctx.is_team_admin() {
+    if !scope_of_record(&current).is_some_and(|scope| {
+        crate::routes::shared_envs::scope_allows(&ctx, scope, coolify_domain::AccessLevel::Write)
+    }) {
         return Ok(unauthorized());
     }
     coolify_db::server_ops::delete_shared_env(&state.db, id).await?;
@@ -702,23 +737,81 @@ async fn destroy(
     Ok(ok(json!({"message": "Environment variable deleted successfully."})).into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct OwnersQuery {
+    kind: Option<String>,
+}
+
 /// The list pages: projects with their environments, and servers.
-async fn owners(State(state): State<AppState>, Extension(ctx): Extension<AuthCtx>) -> ApiResult {
-    let projects: Vec<String> = sqlx::query_scalar(
-        "SELECT json_build_object('uuid', p.uuid, 'name', p.name, 'description', p.description, \
+async fn owners(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Query(q): Query<OwnersQuery>,
+) -> ApiResult {
+    let raw_projects: Vec<String> = sqlx::query_scalar(
+        "SELECT json_build_object('id', p.id, 'uuid', p.uuid, 'name', p.name, 'description', p.description, \
            'variables', (SELECT count(*) FROM shared_environment_variables v WHERE v.project_id = p.id AND v.type = 'project'), \
-           'environments', COALESCE((SELECT json_agg(json_build_object('uuid', e.uuid, 'name', e.name, 'description', e.description)) FROM environments e WHERE e.project_id = p.id), '[]'::json))::text \
+           'environments', COALESCE((SELECT json_agg(json_build_object('id', e.id, 'uuid', e.uuid, 'name', e.name, 'description', e.description)) FROM environments e WHERE e.project_id = p.id), '[]'::json))::text \
          FROM projects p WHERE p.team_id = $1 ORDER BY lower(p.name)",
     )
     .bind(ctx.team_id)
     .fetch_all(state.db.pool())
     .await
     .map_err(|_| ApiError::Internal)?;
-    let projects: Vec<Value> = projects
+    let projects: Vec<Value> = raw_projects
         .iter()
-        .filter_map(|t| serde_json::from_str(t).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+        .filter_map(|mut p| {
+            let pid = p.get("id").and_then(Value::as_i64)?;
+            let project_readable = crate::routes::shared_envs::scope_allows(
+                &ctx,
+                Scope::Project(pid),
+                coolify_domain::AccessLevel::Read,
+            );
+            let envs: Vec<Value> = p
+                .get("environments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|mut e| {
+                    let eid = e.get("id").and_then(Value::as_i64)?;
+                    if !crate::routes::shared_envs::scope_allows(
+                        &ctx,
+                        Scope::Environment(eid),
+                        coolify_domain::AccessLevel::Read,
+                    ) {
+                        return None;
+                    }
+                    if let Value::Object(m) = &mut e {
+                        m.remove("id");
+                    }
+                    Some(e)
+                })
+                .collect();
+            if !project_readable && envs.is_empty() {
+                return None;
+            }
+            let include = match q.kind.as_deref() {
+                Some("shared-projects") => project_readable,
+                Some("shared-environments") => !envs.is_empty(),
+                _ => true,
+            };
+            if !include {
+                return None;
+            }
+            if let Value::Object(m) = &mut p {
+                m.remove("id");
+                m.insert("environments".into(), Value::Array(envs));
+            }
+            Some(p)
+        })
         .collect();
-    let rows = coolify_db::servers::list(&state.db, ctx.team_id).await?;
+    let rows = if ctx.allows_team_wide(coolify_domain::AccessLevel::Read) {
+        coolify_db::servers::list(&state.db, ctx.team_id).await?
+    } else {
+        Vec::new()
+    };
     let servers: Vec<Value> = rows
         .iter()
         .map(|s| {
@@ -764,7 +857,32 @@ async fn overview(State(state): State<AppState>, Extension(ctx): Extension<AuthC
     .map_err(|_| ApiError::Internal)?;
     let vars: Vec<Value> = vars
         .iter()
-        .filter_map(|t| serde_json::from_str(t).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(t).ok())
+        .filter(|v| {
+            let scope = match v.get("type").and_then(Value::as_str) {
+                Some("team") => Some(Scope::Team),
+                Some("project") => v
+                    .get("project_id")
+                    .and_then(Value::as_i64)
+                    .map(Scope::Project),
+                Some("environment") => v
+                    .get("environment_id")
+                    .and_then(Value::as_i64)
+                    .map(Scope::Environment),
+                Some("server") => v
+                    .get("server_id")
+                    .and_then(Value::as_i64)
+                    .map(Scope::Server),
+                _ => None,
+            };
+            scope.is_some_and(|scope| {
+                crate::routes::shared_envs::scope_allows(
+                    &ctx,
+                    scope,
+                    coolify_domain::AccessLevel::Read,
+                )
+            })
+        })
         .collect();
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64);

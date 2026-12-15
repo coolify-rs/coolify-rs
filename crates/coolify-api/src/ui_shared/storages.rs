@@ -10,6 +10,7 @@ use axum::{Extension, Json, Router};
 use coolify_db::database_parts::{self as parts, NewFileVolume};
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue as C};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::compose_parser::replaced_host_path::{VolumeOwner, replaced_compose_host_path};
 use coolify_jobs::databases::paths;
 use coolify_jobs::server::ServerInfo;
@@ -315,7 +316,8 @@ async fn show(
     Path((kind, uuid)): P,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    let can = ctx.is_team_admin();
+    let can = ctx.can_res(AccessLevel::Write, &res);
+    let can_delete = ctx.can_res(AccessLevel::Delete, &res);
     let dir = res.workdir();
     let mut volumes = Vec::new();
     for v in parts::persistent_storages(&state.db, &res.morph, res.id).await? {
@@ -385,6 +387,7 @@ async fn show(
         "backup_base": backup_base,
         "volume_backup_meta": volume_backup_meta,
         "can_update": can,
+        "can_delete": can_delete,
         "is_application": res.is_application(),
         "is_standalone": res.class == Class::Database,
         "is_stack": matches!(res.class, Class::ServiceApplication | Class::ServiceDatabase),
@@ -429,7 +432,7 @@ async fn add_volume(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let name = body_str(&body, "name");
@@ -502,7 +505,7 @@ async fn add_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let path = body_str(&body, "file_storage_path");
@@ -568,7 +571,7 @@ async fn add_host_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let source = body_str(&body, "host_file_storage_source");
@@ -626,7 +629,7 @@ async fn add_directory(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let source = body_str(&body, "file_storage_directory_source");
@@ -707,7 +710,7 @@ async fn update_volume(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let name = body_str(&body, "name");
@@ -784,7 +787,7 @@ async fn delete_volume(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Ok(unauthorized());
     }
     if !crate::ui::password_confirmed(
@@ -863,7 +866,7 @@ async fn save_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = file_of(&state, &res, id).await? else {
@@ -986,7 +989,7 @@ async fn instant_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = file_of(&state, &res, id).await? else {
@@ -1027,7 +1030,7 @@ async fn load_file(
     Path((kind, uuid, id)): PI,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = file_of(&state, &res, id).await? else {
@@ -1073,7 +1076,7 @@ async fn use_variable_path(
     Path((kind, uuid, id)): PI,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = file_of(&state, &res, id).await? else {
@@ -1127,7 +1130,7 @@ async fn convert_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(r) = file_of(&state, &res, id).await? else {
@@ -1209,7 +1212,7 @@ async fn delete_file(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Ok(unauthorized());
     }
     if !crate::ui::password_confirmed(

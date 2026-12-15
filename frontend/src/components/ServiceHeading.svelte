@@ -37,6 +37,8 @@
   const running = $derived(serviceStatus.includes('running'));
   const degraded = $derived(serviceStatus.includes('degraded'));
   const removable = $derived(!!selected && selected.container_present !== false && (selected.status ?? '').startsWith('exited'));
+  const canDeploy = $derived(data.can_deploy ?? data.can_update);
+  const canAct = $derived(removable ? data.can_update : canDeploy);
   const statusTitle = $derived(selected ? 'Resource status' : 'Service status');
   const containerName = $derived(selected ? 'Container' : 'Containers');
   const restartLimit = $derived.by(() => {
@@ -399,7 +401,7 @@
         </div>
       </div>
       <div class="shrink-0">
-        {#if data.can_update}
+        {#if canAct}
           {#if data.is_deployable}
             {@render actions('service-mobile-actions', true)}
           {:else}
@@ -415,8 +417,8 @@
           {#if working}{@render deployingIndicator('mr-1')}{/if}
           {#if data.is_deployable}
             <div class="resource-heading-menus shrink-0">{@render linksMenu('desktop', false)}</div>
-            {#if data.can_update}{@render actions('service-desktop-actions', false)}{/if}
-          {:else if data.can_update}
+            {#if canAct}{@render actions('service-desktop-actions', false)}{/if}
+          {:else if canDeploy}
             {@render missingVariables('service-desktop-actions', true)}
           {/if}
         </div>

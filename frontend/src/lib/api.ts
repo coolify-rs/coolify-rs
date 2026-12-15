@@ -102,6 +102,9 @@ export interface SessionInfo {
     two_factor_blocked: boolean;
     /** `EnsureTeamWideAccess`: false for a member limited to some projects. */
     covers_whole_team?: boolean;
+    /** Shared-variable sidebar visibility from project/environment access grants. */
+    can_read_project_variables?: boolean;
+    can_read_environment_variables?: boolean;
   } | null;
   csrf_token: string;
   version: string;

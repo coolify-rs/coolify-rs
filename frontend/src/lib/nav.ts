@@ -30,6 +30,8 @@ export interface NavContext {
   isInstanceAdmin: boolean;
   /** `$teamWide`: members limited to some projects only see project pages. */
   teamWide?: boolean;
+  canReadProjectVariables?: boolean;
+  canReadEnvironmentVariables?: boolean;
   isCloud?: boolean;
   /** coolify-rs plugins (ADR 0013): the Settings and Team entries, only when there is something to show. */
   pluginSettings?: boolean;
@@ -76,8 +78,8 @@ export const navSections: [string, NavItem[]][] = [
         children: [
           { label: 'Overview', icon: 'dashboard', href: '/shared-variables', active: ['shared-variables'], visible: (c) => c.teamWide !== false, ported: true },
           { label: 'Team', icon: 'teams', href: '/shared-variables/team', active: ['shared-variables/team*'], visible: (c) => c.teamWide !== false, ported: true },
-          { label: 'Projects', icon: 'projects', href: '/shared-variables/projects', active: ['shared-variables/projects', 'shared-variables/project/*'], ported: true },
-          { label: 'Environments', icon: 'layers', href: '/shared-variables/environments', active: ['shared-variables/environments*'], ported: true },
+          { label: 'Projects', icon: 'projects', href: '/shared-variables/projects', active: ['shared-variables/projects', 'shared-variables/project/*'], visible: (c) => c.canReadProjectVariables !== false, ported: true },
+          { label: 'Environments', icon: 'layers', href: '/shared-variables/environments', active: ['shared-variables/environments*'], visible: (c) => c.canReadEnvironmentVariables !== false, ported: true },
           { label: 'Servers', icon: 'servers', href: '/shared-variables/servers', active: ['shared-variables/servers', 'shared-variables/server/*'], visible: (c) => c.teamWide !== false, ported: true },
         ],
       },

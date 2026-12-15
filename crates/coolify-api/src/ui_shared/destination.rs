@@ -10,6 +10,7 @@ use axum::{Extension, Json, Router};
 use coolify_db::applications as apps;
 use coolify_db::resource_ops as ops;
 use coolify_db::servers;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::queue::{QueueOptions, Queued};
 use serde_json::{Value, json};
 
@@ -97,8 +98,8 @@ async fn show(
         }
     }
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
-        "can_deploy": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
+        "can_deploy": ctx.can_res(AccessLevel::Deploy, &res),
         "is_application": is_app,
         "build_pack": res.str("build_pack"),
         "status": res.str("status"),
@@ -231,7 +232,7 @@ async fn add(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let server = match usable_server(
@@ -296,7 +297,7 @@ async fn remove(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     if !crate::ui::password_confirmed(
@@ -336,7 +337,7 @@ async fn promote(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let server =
@@ -380,7 +381,7 @@ async fn stop(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Deploy, &res) {
         return Err(ApiError::Unauthorized);
     }
     let server = team_server(&state, &res, int(&body, "server_id")).await?;
@@ -408,7 +409,7 @@ async fn redeploy(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Deploy, &res) {
         return Err(ApiError::Unauthorized);
     }
     if !ops::additional_server_ids(&state.db, res.id)

@@ -10,6 +10,7 @@ use axum::{Extension, Json, Router};
 use coolify_compat::yaml::PhpValue;
 use coolify_db::applications::{self as apps, ApplicationRow};
 use coolify_db::servers::{self, ColumnValue};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::domains;
 use coolify_jobs::compose_parser::domains::get_fqdn_without_port;
 use coolify_jobs::compose_parser::service::{first_docker_compose_service_port, is_database_image};
@@ -450,7 +451,7 @@ async fn index(
     // `sortDomainRowsByDnsStatus`.
     rows.sort_by_key(|r| i32::from(r["dns_status"] != "failed"));
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_app(AccessLevel::Write, &a),
         "is_compose": compose_mode,
         "labels_are_writable": labels_writable(&a),
         "compose_services": compose_services(&a),
@@ -644,7 +645,7 @@ async fn add(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     if labels_writable(&a) {
@@ -720,7 +721,7 @@ async fn update(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     if labels_writable(&a) {
@@ -907,7 +908,7 @@ async fn remove(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     if labels_writable(&a) {
@@ -995,7 +996,7 @@ async fn generate(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     if labels_writable(&a) {
@@ -1067,7 +1068,7 @@ async fn regenerate(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     let Some(url) = generated_url(&state, &a, &coolify_domain::new_public_id()).await? else {
@@ -1090,7 +1091,7 @@ async fn settings(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     let (column, value, message) = if let Some(v) = body.get("force_https").and_then(Value::as_bool)

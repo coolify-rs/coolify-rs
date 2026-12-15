@@ -15,6 +15,14 @@ class SessionState {
     return this.info?.current_team?.covers_whole_team !== false;
   }
 
+  get canReadProjectVariables(): boolean {
+    return this.info?.current_team?.can_read_project_variables !== false;
+  }
+
+  get canReadEnvironmentVariables(): boolean {
+    return this.info?.current_team?.can_read_environment_variables !== false;
+  }
+
   get isOwner(): boolean {
     return this.info?.current_team?.role === 'owner';
   }

@@ -3,6 +3,7 @@
   // livewire/shared-variables/environment/index.blade.php and
   // livewire/shared-variables/server/index.blade.php with
   // components/shared-variables/view-controls.blade.php.
+  import { onMount } from 'svelte';
   import Reicon from '../components/Reicon.svelte';
   import Empty from '../components/Empty.svelte';
   import SectionHeading from '../components/SectionHeading.svelte';
@@ -22,7 +23,9 @@
   let data = $state<Owners | null>(null);
   let search = $state('');
   let viewMode = $state(read());
-  sharedVariablesUi.owners().then((d) => (data = d));
+  onMount(async () => {
+    data = await sharedVariablesUi.owners(kind);
+  });
 
   function read(): string {
     try {

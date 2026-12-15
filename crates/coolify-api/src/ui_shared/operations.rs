@@ -20,6 +20,7 @@ use coolify_db::records::Record;
 use coolify_db::resource_ops as ops;
 use coolify_db::servers::{self, ColumnValue};
 use coolify_db::services::{self as svc, ServiceRow, SubKind};
+use coolify_domain::grants::{AccessLevel, Target};
 use coolify_domain::new_public_id;
 use coolify_jobs::applications::domains;
 use coolify_jobs::server::ServerInfo;
@@ -98,12 +99,20 @@ async fn show(
         }));
     }
     let mut project_list = Vec::new();
-    for p in ops::team_projects(&state.db, res.team_id).await? {
-        let envs = ops::project_environments(&state.db, p.0).await?;
+    for (project_id, name) in ops::team_projects(&state.db, res.team_id).await? {
+        if !ctx.access.project_visible(project_id) {
+            continue;
+        }
+        let environments = ops::project_environments(&state.db, project_id)
+            .await?
+            .into_iter()
+            .filter(|(id, _)| ctx.access.environment_visible(*id))
+            .map(|(id, name)| json!({"id": id, "name": name, "project_id": project_id}))
+            .collect::<Vec<_>>();
         project_list.push(json!({
-            "id": p.0,
-            "name": p.1,
-            "environments": envs.iter().map(|e| json!({"id": e.0, "name": e.1, "project_id": p.0})).collect::<Vec<_>>(),
+            "id": project_id,
+            "name": name,
+            "environments": environments,
         }));
     }
     let destination_uuid = res
@@ -111,7 +120,7 @@ async fn show(
         .await?
         .ok_or(ApiError::NotPorted)?;
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "current_project_id": res.project_id,
         "current_environment_id": res.environment_id,
         "current_server_id": res.server_id,
@@ -163,7 +172,7 @@ async fn clone_to(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let environment_id = body
@@ -176,6 +185,9 @@ async fn clone_to(
     else {
         return Err(bad("Environment not found."));
     };
+    if !ctx.can_create_in(Some(environment_id)) {
+        return Err(ApiError::Unauthorized);
+    }
     let wanted = body
         .get("destination_uuid")
         .and_then(Value::as_str)
@@ -260,7 +272,7 @@ async fn move_to(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let environment_id = body
@@ -272,6 +284,9 @@ async fn move_to(
     else {
         return Err(bad("Environment not found."));
     };
+    if !ctx.can_create_in(Some(environment_id)) {
+        return Err(ApiError::Unauthorized);
+    }
     let segment = match res.class {
         Class::Application => "application",
         Class::Database => "database",
@@ -307,7 +322,7 @@ async fn delete_service(
     {
         return Err(bad("The provided password is incorrect."));
     }
-    if !ctx.is_team_admin() {
+    if !ctx.can_service(AccessLevel::Delete, &s) {
         return Err(ApiError::Unauthorized);
     }
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
@@ -716,7 +731,7 @@ async fn clone_me_page(
     let databases = dbs::list_for_environment(&state.db, e.id).await?;
     let services = svc::list_for_environment(&state.db, e.id).await?;
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can(AccessLevel::Write, &Target::project(p.id)),
         "project_name": p.name,
         "environment_name": e.name,
         "new_name": slug(&coolify_jobs::notifications::php::clone_resource_name(&p.name, &new_public_id())),
@@ -741,7 +756,10 @@ async fn clone_me(
     let e = projects::find_environment(&state.db, p.id, &env)
         .await?
         .ok_or(super::NOT_FOUND)?;
-    if !ctx.is_team_admin() {
+    let is_project = body.get("type").and_then(Value::as_str) == Some("project");
+    if !ctx.can(AccessLevel::Write, &Target::project(p.id))
+        || (is_project && !ctx.can_create_in(None))
+    {
         return Err(ApiError::Unauthorized);
     }
     let new_name = body
@@ -774,8 +792,7 @@ async fn clone_me(
     };
     // `$this->authorize('placeResource', $selectedDestination->server)`.
     crate::place_resource::authorize(&state, &ctx, &destination.2).await?;
-    let is_project = body.get("type").and_then(Value::as_str) == Some("project");
-    // `authorize(sourceAbility($source))` for each resource: admin abilities, checked above.
+    // `authorize(sourceAbility($source))` for each resource: checked above via environment Write.
     let clone_volume_data = body
         .get("clone_volume_data")
         .and_then(Value::as_bool)

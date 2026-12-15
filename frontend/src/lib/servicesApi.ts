@@ -58,6 +58,8 @@ export interface ServicePage {
   configuration_changed: boolean;
   activity: ServiceActivity | null;
   can_update: boolean;
+  can_deploy?: boolean;
+  can_delete?: boolean;
   can_access_terminal: boolean;
   is_password_hidden: boolean;
   fields: ServiceField[];

@@ -12,10 +12,11 @@ use coolify_jobs::compose_parser::domains::{UrlBase, get_fqdn_without_port};
 use serde_json::{Map, Value, json};
 
 use super::resources::port_requires_confirmation;
-use super::{find_service, jobs_of, require_admin, toast};
+use super::{find_service, jobs_of, require_service, toast};
 use crate::auth::AuthCtx;
 use crate::response::{ApiError, ApiResult, ok};
 use crate::state::AppState;
+use coolify_domain::grants::AccessLevel;
 
 const MULTIPLE_DOMAINS: &str = "Some services do not support multiple domains, which can lead to problems and is NOT RECOMMENDED.<br><br>Only use multiple domains if you know what you are doing.";
 const SSLIP: &str = "Your configuration is saved, but sslip domain with https is <span class='dark:text-red-500 text-red-500 font-bold'>NOT</span> recommended, because Let's Encrypt servers with this public domain are rate limited (SSL certificate validation will fail). <br><br>Use your own domain instead.";
@@ -234,7 +235,10 @@ pub async fn index(
     }
     // `sortBy(dns_status === 'failed' ? 0 : 1)`.
     rows.sort_by_key(|r| i32::from(r["dns_status"] != "failed"));
-    Ok(ok(json!({"apps": list, "rows": rows, "can_update": ctx.is_team_admin()})).into_response())
+    Ok(ok(
+        json!({"apps": list, "rows": rows, "can_update": ctx.can_service(AccessLevel::Write, &s)}),
+    )
+    .into_response())
 }
 
 async fn find_app(state: &AppState, s: &ServiceRow, id: i64) -> Result<SubRow, ApiError> {
@@ -389,7 +393,7 @@ pub async fn add(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let domain = composed(&body);
     if let Some(first) = app_domains::validate_domains(&domain).into_iter().next() {
@@ -460,7 +464,7 @@ pub async fn update(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let id = body
         .get("app_id")
@@ -616,7 +620,7 @@ pub async fn remove(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let id = body
         .get("app_id")
@@ -673,7 +677,7 @@ pub async fn settings(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let id = body
         .get("app_id")
@@ -714,7 +718,7 @@ pub async fn generate(
     axum::Json(body): axum::Json<Value>,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     // `$this->findServiceApp($this->newServiceApplicationId)`; regenerating keeps the row's own port.
     let app = match body.get("app_id").and_then(Value::as_i64) {
         Some(id) => Some(find_app(&state, &s, id).await?),
