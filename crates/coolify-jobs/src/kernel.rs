@@ -770,20 +770,7 @@ fn releases_url() -> String {
 
 /// The release address of this installation, not upstream's.
 fn own_update_address() -> Option<String> {
-    ["COOLIFY_RS_VERSIONS_URL", "VERSIONS_URL"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
-        .or_else(|| {
-            std::env::var("CDN_URL")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(|cdn| format!("{cdn}/coolify/versions.json"))
-        })
-}
-
-/// `config('constants.coolify.versions_url')`.
-fn versions_url() -> String {
-    own_update_address().unwrap_or_else(|| "https://cdn.coollabs.io/coolify/versions.json".into())
+    crate::updates::versions_url()
 }
 
 /// `Http::retry($tries, ...)->timeout($seconds)->get($url)`: a connection error, a 429 or a 5xx
@@ -921,7 +908,7 @@ pub fn save_changelog_entries(
 
 /// `refresh_versions_file($tries)`: the data that was stored, or `None` when the CDN failed.
 pub async fn refresh_versions_file(jobs: &Jobs, tries: u32) -> Option<Value> {
-    refresh_versions_from(jobs, &versions_url(), &data_dir(), tries).await
+    refresh_versions_from(jobs, &own_update_address()?, &data_dir(), tries).await
 }
 
 /// `refresh_versions_file` for one URL and directory.
@@ -938,9 +925,7 @@ pub async fn refresh_versions_from(
             return None;
         }
     };
-    let parsed = serde_json::from_str::<Value>(&body)
-        .ok()
-        .filter(|v| v.is_object() || v.is_array());
+    let parsed = crate::updates::parse_versions(&body);
     let (true, Some(mut versions)) = ((200..300).contains(&status), parsed) else {
         tracing::warn!(
             status,
@@ -949,23 +934,42 @@ pub async fn refresh_versions_from(
         return None;
     };
     let current = jobs.version();
+    let settings = crate::updates::UpdateChannel::load(&jobs.0.db).await;
+    let channel_file = crate::updates::is_channel_file(&versions);
+    let (_, selected) = crate::updates::channel_versions(&versions, &settings, &current);
+    let latest = crate::updates::version_of(&selected).unwrap_or_default();
     let path = dir.join("versions.json");
     let existing = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| {
-            v.pointer("/coolify/v4/version")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    let latest = versions
-        .pointer("/coolify/v4/version")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let best = best_version(&latest, existing.as_deref(), &current);
-    if let Some(slot) = versions.pointer_mut("/coolify/v4/version") {
-        *slot = Value::String(best);
+        .and_then(|t| crate::updates::parse_versions(&t));
+    let existing_latest = existing
+        .as_ref()
+        .and_then(|v| crate::updates::latest_in(v, &settings, &current));
+    if let Some(existing_version) = existing_latest.as_deref().filter(|v| !v.is_empty())
+        && !latest.is_empty()
+        && crate::updates::version_order(existing_version, &latest) == std::cmp::Ordering::Greater
+    {
+        tracing::warn!(
+            cdn_version = %latest,
+            cached_version = %existing_version,
+            current_version = %current,
+            "CDN served older Coolify version than cache"
+        );
+        return existing;
+    }
+    if !latest.is_empty()
+        && crate::updates::version_order(&latest, &current) == std::cmp::Ordering::Less
+    {
+        tracing::warn!(
+            cdn_version = %latest,
+            current_version = %current,
+            "Version downgrade prevented in CheckForUpdatesJob"
+        );
+    }
+    // A stable-only file keeps the stored version at least the running version, as before.
+    if !channel_file {
+        let best = best_version(&latest, existing_latest.as_deref(), &current);
+        set_legacy_version(&mut versions, &best);
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -975,10 +979,21 @@ pub async fn refresh_versions_from(
         tracing::warn!(error = %e, "Could not store versions.json");
     }
     // `update_helper_version($versions)`.
-    if let Some(helper) = versions
-        .pointer("/coolify/helper/version")
-        .and_then(Value::as_str)
-    {
+    let helper = if channel_file {
+        selected
+            .pointer("/helper/version")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                selected
+                    .pointer("/coolify/helper/version")
+                    .and_then(Value::as_str)
+            })
+    } else {
+        versions
+            .pointer("/coolify/helper/version")
+            .and_then(Value::as_str)
+    };
+    if let Some(helper) = helper {
         let stored = ops::instance_server_settings(&jobs.0.db)
             .await
             .ok()
@@ -993,16 +1008,36 @@ pub async fn refresh_versions_from(
     Some(versions)
 }
 
+/// Set the Coolify version of a stable-only file in the field it already uses.
+fn set_legacy_version(versions: &mut Value, value: &str) {
+    let path = if versions
+        .pointer("/coolify/version")
+        .is_some_and(Value::is_string)
+    {
+        "/coolify/version"
+    } else if versions
+        .pointer("/coolify/v4/version")
+        .is_some_and(Value::is_string)
+    {
+        "/coolify/v4/version"
+    } else {
+        return;
+    };
+    if let Some(slot) = versions.pointer_mut(path) {
+        *slot = Value::String(value.to_owned());
+    }
+}
+
 /// The downgrade rules of `refresh_versions_file`.
 pub fn best_version(latest: &str, existing: Option<&str>, current: &str) -> String {
     use std::cmp::Ordering::{Greater, Less};
     let mut best = latest.to_owned();
     if let Some(existing) = existing.filter(|e| !e.is_empty())
-        && version_compare(existing, &best) == Greater
+        && crate::updates::version_order(existing, &best) == Greater
     {
         best = existing.to_owned();
     }
-    if version_compare(&best, current) == Less {
+    if crate::updates::version_order(&best, current) == Less {
         best = current.to_owned();
     }
     best
@@ -1010,19 +1045,15 @@ pub fn best_version(latest: &str, existing: Option<&str>, current: &str) -> Stri
 
 /// `CheckForUpdatesJob::handle`: whether `new_version_available` is up to date.
 pub async fn check_for_updates(jobs: &Jobs, tries: u32) -> bool {
+    if own_update_address().is_none() {
+        return false;
+    }
     let Some(versions) = refresh_versions_file(jobs, tries).await else {
         return false;
     };
     check_traefik_versions(jobs).await;
-    // Upstream's version says nothing about this build, so it must not offer an upgrade.
-    if own_update_address().is_none() {
-        return true;
-    }
-    let latest = versions
-        .pointer("/coolify/v4/version")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let available = version_compare(latest, &jobs.version()) == std::cmp::Ordering::Greater;
+    let settings = crate::updates::UpdateChannel::load(&jobs.0.db).await;
+    let available = crate::updates::update_is_available(&versions, &settings, &jobs.version());
     match queries::set_new_version_available(&jobs.0.db, available).await {
         Ok(()) => true,
         Err(e) => {
