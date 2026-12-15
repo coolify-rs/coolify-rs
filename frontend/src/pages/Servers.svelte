@@ -1,13 +1,14 @@
 <script lang="ts">
-  // Port of upstream livewire/server/index.blade.php (patch
-  // status and Sentinel checks are not part of coolify-rs yet).
+  // Port of upstream livewire/server/index.blade.php.
   import Reicon from '../components/Reicon.svelte';
   import Empty from '../components/Empty.svelte';
+  import StatusBadge from '../components/StatusBadge.svelte';
   import ViewToggle from '../components/ViewToggle.svelte';
   import ServerMetricsChart from '../components/dashboard/ServerMetricsChart.svelte';
   import { serversUi, type ServersPageData } from '../lib/api';
   import { serverMetricsPoll } from '../lib/metricsApi.svelte';
-  import { link } from '../lib/router.svelte';
+  import { link, router } from '../lib/router.svelte';
+  import { ago } from '../lib/securityApi';
   import { listView } from '../lib/listview.svelte';
 
   let data = $state<ServersPageData | null>(null);
@@ -19,13 +20,26 @@
     metrics.start(d.servers.filter((s) => s.is_metrics_enabled).map((s) => s.uuid));
   });
 
+  const showPatches = $derived((data?.servers ?? []).some((s) => s.patch_status != null));
   const filtered = $derived.by(() => {
     const q = search.trim().toLowerCase();
     const all = data?.servers ?? [];
     if (!q) return all;
-    return all.filter((s) => [s.name, s.description, s.status].some((v) => String(v || '').toLowerCase().includes(q)));
+    return all.filter((s) =>
+      [s.name, s.description, s.status, ...(s.patch_badges ?? []).map((b) => b.label)].some((v) =>
+        String(v || '')
+          .toLowerCase()
+          .includes(q),
+      ),
+    );
   });
   const visible = (uuid: string) => filtered.some((s) => s.uuid === uuid);
+  const patchTooltip = (checkedAt: string | null | undefined) => (checkedAt ? `Patches checked ${ago(checkedAt)}` : undefined);
+  function openPatches(e: MouseEvent | KeyboardEvent, uuid: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    router.go(`/server/${encodeURIComponent(uuid)}/security/patches`);
+  }
   const glyph = 'resource-glyph flex size-8 shrink-0 items-center justify-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-500';
 </script>
 
@@ -106,6 +120,21 @@
                     </span>
                   {/if}
                 </div>
+                {#if (s.patch_badges ?? []).some((b) => b.type !== 'success')}
+                  <div
+                    class="relative z-10 mt-auto flex cursor-pointer flex-wrap gap-1.5 pt-3"
+                    role="link"
+                    tabindex="0"
+                    aria-label="Open patches"
+                    onclick={(e) => openPatches(e, s.uuid)}
+                    onkeydown={(e) => e.key === 'Enter' && openPatches(e, s.uuid)}
+                    data-tooltip={patchTooltip(s.patch_checked_at)}
+                  >
+                    {#each (s.patch_badges ?? []).filter((b) => b.type !== 'success') as badge (badge.label)}
+                      <StatusBadge label={badge.label} type={badge.type} />
+                    {/each}
+                  </div>
+                {/if}
               </a>
             {/if}
           {/each}
@@ -113,17 +142,24 @@
       {:else}
         <div class="overflow-x-auto rounded-xl border border-neutral-200 bg-white shadow-sm dark:border-white/[0.08] dark:bg-white/[0.05]">
           <div
-            class="grid min-w-[480px] grid-cols-[minmax(0,1fr)_9.5rem] border-b border-neutral-200 bg-neutral-50 px-4 py-2.5 text-[11px] font-medium text-neutral-500 md:min-w-[560px] md:grid-cols-[minmax(0,1fr)_6rem_9.5rem] dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-fg-faint"
+            class="grid min-w-[480px] grid-cols-[minmax(0,1fr)_9.5rem] border-b border-neutral-200 bg-neutral-50 px-4 py-2.5 text-[11px] font-medium text-neutral-500 md:min-w-[560px] md:grid-cols-[minmax(0,1fr)_6rem_9.5rem] dark:border-white/[0.08] dark:bg-white/[0.05] dark:text-fg-faint {showPatches
+              ? 'lg:min-w-[760px] lg:grid-cols-[minmax(0,1fr)_6rem_12rem_9.5rem]'
+              : ''}"
           >
             <div>Server</div>
             <div class="hidden md:block">Resources</div>
+            {#if showPatches}
+              <div class="hidden lg:block">Patches</div>
+            {/if}
             <div>Status</div>
           </div>
           {#each filtered as s (s.uuid)}
             <a
               href="/server/{s.uuid}"
               use:link
-              class="grid min-h-14 min-w-[480px] grid-cols-[minmax(0,1fr)_9.5rem] items-center border-b border-neutral-200 px-4 py-2.5 text-[12px] transition-colors last:border-b-0 hover:bg-neutral-50 hover:no-underline md:min-w-[560px] md:grid-cols-[minmax(0,1fr)_6rem_9.5rem] dark:border-white/[0.07] dark:hover:bg-white/[0.025]"
+              class="grid min-h-14 min-w-[480px] grid-cols-[minmax(0,1fr)_9.5rem] items-center border-b border-neutral-200 px-4 py-2.5 text-[12px] transition-colors last:border-b-0 hover:bg-neutral-50 hover:no-underline md:min-w-[560px] md:grid-cols-[minmax(0,1fr)_6rem_9.5rem] dark:border-white/[0.07] dark:hover:bg-white/[0.025] {showPatches
+                ? 'lg:min-w-[760px] lg:grid-cols-[minmax(0,1fr)_6rem_12rem_9.5rem]'
+                : ''}"
             >
               <div class="flex min-w-0 items-center gap-3">
                 <div class={glyph}><Reicon name="servers" class="size-4" /></div>
@@ -149,6 +185,21 @@
                   <span>{s.resources}</span>
                 </span>
               </div>
+              {#if showPatches}
+                <div
+                  class="hidden cursor-pointer flex-wrap gap-1 lg:flex"
+                  data-tooltip={patchTooltip(s.patch_checked_at)}
+                  role="link"
+                  tabindex="0"
+                  aria-label="Open patches"
+                  onclick={(e) => openPatches(e, s.uuid)}
+                  onkeydown={(e) => e.key === 'Enter' && openPatches(e, s.uuid)}
+                >
+                  {#each s.patch_badges ?? [] as badge (badge.label)}
+                    <StatusBadge label={badge.label} type={badge.type} />
+                  {/each}
+                </div>
+              {/if}
               <div class="flex items-center gap-1.5 text-[13px] text-neutral-700 dark:text-fg">
                 <span
                   class="hidden size-1.5 shrink-0 rounded-full md:inline-block {s.status_type === 'success'

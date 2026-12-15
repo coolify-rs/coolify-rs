@@ -77,11 +77,11 @@
   }
 
   /** `loadData`, then the `refreshChartData-metrics-*` listeners. */
-  async function loadData() {
+  async function loadData(isPoll = false) {
     if (!cpu || !memory) return;
     try {
-      const data = await fetchResourceMetrics(kind, uuid, interval);
-      if (!cpu || !memory) return;
+      const data = await fetchResourceMetrics(kind, uuid, interval, isPoll);
+      if (data.throttled || !cpu || !memory) return;
       cpu.updateOptions({ colors: [cpuColor], series: [{ name: 'CPU', data: data.cpu ?? [] }], xaxis: xaxis(), yaxis: yaxis(formatCpu), noData: { text: 'No CPU metrics available', style: { color: textColor } } });
       renderChartLegend(document.getElementById(`${chartId}-cpu-legend`), [{ name: 'CPU', color: cpuColor, data: data.cpu ?? [], formatter: formatCpu }]);
       memory.updateOptions({ colors: [ramColor], series: [{ name: 'Memory', data: data.memory ?? [] }], xaxis: xaxis(), yaxis: yaxis(formatMemory), noData: { text: 'No memory metrics available', style: { color: textColor } } });
@@ -97,7 +97,7 @@
     const now = Date.now();
     if (now - lastPoll < (pollSeconds - 1) * 1000) return;
     lastPoll = now;
-    void loadData();
+    void loadData(true);
   }
 
   function schedule() {

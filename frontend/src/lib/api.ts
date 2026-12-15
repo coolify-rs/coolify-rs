@@ -298,7 +298,19 @@ export interface ServerFacts {
   sentinel_status: 'waiting' | 'in_sync' | 'out_of_sync';
   sentinel_enabled: boolean;
   cloud: boolean;
+  hetzner_server_id?: number | string | null;
+  vultr_instance_id?: string | null;
+  digitalocean_droplet_id?: number | string | null;
+  hostinger_virtual_machine_id?: number | string | null;
+  hetzner_server_status?: string | null;
+  vultr_instance_status?: string | null;
+  digitalocean_droplet_status?: string | null;
+  hostinger_virtual_machine_status?: string | null;
+  has_cloud_provider_token?: boolean;
   resources: number;
+  patch_status?: { failed: boolean; updates: number; security: number; reboot_required: boolean } | null;
+  patch_badges?: { label: string; type: 'success' | 'warning' | 'error' }[];
+  patch_checked_at?: string | null;
 }
 
 export interface ServersPageData {
