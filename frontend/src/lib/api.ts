@@ -348,7 +348,12 @@ export const serversUi = {
   form: () => request<{ keys: { id: number; name: string }[]; name: string; scan_images?: string }>('GET', '/ui/servers/form'),
   create: (body: Record<string, unknown>) => request<{ uuid: string }>('POST', '/ui/servers', body),
   validation: (uuid: string) => request<ValidationState>('GET', `/ui/servers/${encodeURIComponent(uuid)}/validation`),
-  validate: (uuid: string) => request<{ started: boolean }>('POST', `/ui/servers/${encodeURIComponent(uuid)}/validation`),
+  validate: (uuid: string, confirm = false) =>
+    request<{ started: boolean }>(
+      'POST',
+      `/ui/servers/${encodeURIComponent(uuid)}/validation`,
+      confirm ? { confirm: true } : undefined,
+    ),
   remove: (uuid: string, password: string, actions: string[]) =>
     request<{ message: string }>('POST', `/ui/servers/${encodeURIComponent(uuid)}/delete`, { password, actions }),
 };

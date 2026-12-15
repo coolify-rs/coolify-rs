@@ -40,6 +40,7 @@
   let error = $state<ApiError | null>(null);
   let confirmBoth = $state(false);
   let validating = $state(false);
+  let ask = $state(false);
   let progress = $state<ValidationProgress | null>(null);
   let validationLogs = $state<string | null>(null);
   let poll: ReturnType<typeof setTimeout> | undefined;
@@ -173,14 +174,27 @@
   }
 
   /** `validateServer`, then the component's checkpoints until the job ends. */
-  async function validate() {
+  async function validate(confirmed = false) {
+    if (!confirmed && facts?.functional) {
+      clearTimeout(poll);
+      progress = null;
+      background = false;
+      ask = true;
+      validating = true;
+      return;
+    }
     clearTimeout(poll);
     progress = null;
     background = false;
+    ask = false;
     validating = true;
     try {
-      await serversUi.validate(uuid);
+      await serversUi.validate(uuid, confirmed);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        ask = true;
+        return;
+      }
       validating = false;
       if (e instanceof ApiError && e.status === 501) {
         notify.info('Not available in coolify-rs yet', 'Validating this server needs a feature coolify-rs does not have yet.');
@@ -431,7 +445,7 @@
                 class="button"
                 {...facts?.functional ? {} : { ishighlighted: '' }}
                 disabled={!canEdit}
-                onclick={validate}
+                onclick={() => validate()}
               >
                 <Reicon name={facts?.functional ? 'refresh' : 'alert-circle'} class="size-3.5" />
                 {facts?.functional ? 'Revalidate connection' : 'Validate connection'}
@@ -587,8 +601,8 @@
 {/if}
 
 {#if validating}
-  <ProcessDialog title="Validate and configure" closeWithX mobileFullscreen size="xl" onclose={() => (validating = false)}>
-    <ValidateServer {progress} canRetry={canEdit} onretry={validate} onclose={() => (validating = false)} />
+  <ProcessDialog title="Validate and configure" closeWithX mobileFullscreen size="xl" onclose={() => { validating = false; ask = false; }}>
+    <ValidateServer {progress} {ask} canRetry={canEdit} oncontinue={() => validate(true)} onretry={() => validate()} onclose={() => { validating = false; ask = false; }} />
   </ProcessDialog>
 {/if}
 

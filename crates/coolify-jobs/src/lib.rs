@@ -146,6 +146,15 @@ impl Jobs {
         Utc::now().naive_utc().trunc_subsecs(0)
     }
 
+    /// Is this server already being validated by this worker?
+    pub fn validation_running(&self, server_id: i64) -> bool {
+        self.0
+            .running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&server_id)
+    }
+
     /// Starts `ValidateServer` for a server unless one is already running.
     /// Returns false when a validation was already in progress.
     pub fn spawn_validation(

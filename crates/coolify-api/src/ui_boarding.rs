@@ -11,6 +11,7 @@ use coolify_compat::sshkey::{KeyKind, format_private_key, generate, inspect};
 use coolify_db::private_keys::{self, NewKey};
 use coolify_db::servers::{self, ServerRow};
 use coolify_jobs::server_ops::Srv;
+use coolify_jobs::server_ops::install::{DockerEngineState, docker_needs_install};
 use serde_json::{Map, Value, json};
 
 use crate::audit::Meta;
@@ -256,6 +257,10 @@ async fn validate_server(state: &AppState, ctx: &AuthCtx, meta: &Meta, s: Server
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let id = s.record.get("id").and_then(Value::as_i64).unwrap_or(0);
     let srv = Srv::from_row(jobs, s.clone());
+    // Never let the wizard's follow-up probe silently reinstall a functional host.
+    // The validation dialog collects confirmation before starting the background job.
+    let confirm_install =
+        || ok(json!({"state": "validate-server", "requires_confirmation": true})).into_response();
     let set = |col: &'static str, on: bool| {
         let db = state.db.pool().clone();
         let now = state.now();
@@ -277,13 +282,103 @@ async fn validate_server(state: &AppState, ctx: &AuthCtx, meta: &Meta, s: Server
         return Ok(ok(json!({"server_reachable": false, "error": e})).into_response());
     }
     set("is_reachable", true).await?;
-    let missing = coolify_jobs::server_ops::install::missing_prerequisites(&srv).await;
+    let mut missing = coolify_jobs::server_ops::install::missing_prerequisites(&srv).await;
+    let os_group = srv
+        .run_quiet(&["cat /etc/os-release".to_string()], "server.validate")
+        .await;
+    let os_group = coolify_jobs::checks::supported_os_from_os_release(os_group.as_deref());
     if !missing.is_empty() {
+        if srv.info.is_functional() {
+            return Ok(confirm_install());
+        }
+        for _ in 0..3 {
+            if let Some(os) = os_group
+                && let Ok(commands) = coolify_jobs::server_ops::install::prerequisite_commands(os)
+                && let Err(e) = srv.run(&commands, "server.install_prerequisites").await
+            {
+                tracing::warn!(server_id = id, error = %e, "installing prerequisites failed");
+            }
+            missing = coolify_jobs::server_ops::install::missing_prerequisites(&srv).await;
+            if missing.is_empty() {
+                break;
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(ok(json!({
+                "error": format!("Prerequisites ({}) could not be installed after 3 attempts. Please install them manually.", missing.join(", ")),
+            }))
+            .into_response());
+        }
+    }
+    let target = match srv.target().await {
+        Ok(t) => t,
+        Err(e) => {
+            set("is_usable", false).await?;
+            return Ok(ok(json!({"state": "validate-server", "error": e})).into_response());
+        }
+    };
+    let mut engine =
+        coolify_jobs::server_ops::install::probe_docker_engine(srv.jobs.remote(), &target).await;
+    let mut compose_present =
+        match coolify_jobs::server_ops::install::probe_docker_compose(srv.jobs.remote(), &target)
+            .await
+        {
+            Ok(compose) => compose,
+            Err(error) => {
+                engine = DockerEngineState::Unavailable(error);
+                false
+            }
+        };
+    if docker_needs_install(&engine, compose_present) && !srv.info.has_placeholder_ip() {
+        if srv.info.is_functional() {
+            return Ok(confirm_install());
+        }
+        for _ in 0..3 {
+            if let Some(os) = os_group
+                && let Err(e) = coolify_jobs::server_ops::install::install_docker(&srv, os).await
+            {
+                tracing::warn!(server_id = id, error = %e, "installing Docker failed");
+            }
+            engine =
+                coolify_jobs::server_ops::install::probe_docker_engine(srv.jobs.remote(), &target)
+                    .await;
+            match coolify_jobs::server_ops::install::probe_docker_compose(
+                srv.jobs.remote(),
+                &target,
+            )
+            .await
+            {
+                Ok(compose) => compose_present = compose,
+                Err(error) => {
+                    engine = DockerEngineState::Unavailable(error);
+                    compose_present = false;
+                }
+            }
+            if !docker_needs_install(&engine, compose_present) {
+                break;
+            }
+        }
+    }
+    if !matches!(engine, DockerEngineState::Ready) || !compose_present {
+        set("is_usable", false).await?;
+        let error = match &engine {
+            DockerEngineState::DaemonStopped(_) => {
+                coolify_jobs::checks::docker_daemon_stopped_message()
+            }
+            DockerEngineState::Unavailable(error) => {
+                coolify_jobs::checks::docker_check_failed_message(error)
+            }
+            DockerEngineState::NotInstalled | DockerEngineState::Ready => {
+                coolify_jobs::checks::docker_install_failed_message(coolify_jobs::Wording::Ui)
+            }
+        };
         return Ok(ok(json!({
-            "error": format!("Prerequisites ({}) could not be installed after 3 attempts. Please install them manually.", missing.join(", ")),
+            "state": "validate-server",
+            "error": error,
         }))
         .into_response());
     }
+    // A server left with a placeholder IP cannot install Docker; the version check below fails.
     let version = srv
         .run(
             &["docker version|head -2|grep -i version| awk '{print $2}'".to_owned()],
