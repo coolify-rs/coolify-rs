@@ -150,11 +150,35 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Lock a stable sibling, not the JSON inode replaced by rename. Keep the empty lock file:
+/// unlinking it would let another process lock a different inode for the same server/key.
+async fn lock_pending_removal(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path.with_extension("lock"))?;
+    // Only wait on contention. Never block a Tokio worker waiting for another process.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Writes the pending removal atomically in `dir`. A crash after this returns leaves a file that
 /// `resume_pending_removals` picks up; it never removes a key the server uses again. A valid
 /// entry for another server identity or key is never overwritten, and a later rotation of the
 /// same old key keeps the later of the two due times.
-fn record_pending_removal_in(
+async fn record_pending_removal_in(
     dir: &Path,
     pending: &PendingRemoval,
 ) -> Result<PendingRemoval, String> {
@@ -164,6 +188,9 @@ fn record_pending_removal_in(
     ensure_private_dir(dir)?;
     let name = spool_file_name(pending.server_id, pending.old_key_id);
     let path = dir.join(&name);
+    let _guard = lock_pending_removal(&path)
+        .await
+        .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
     let mut stored = pending.clone();
     if let Some(existing) = read_pending_removal(&path) {
         let same_server = same_identity(
@@ -237,8 +264,22 @@ fn pending_removals_in(dir: &Path) -> Vec<(PathBuf, PendingRemoval)> {
     out
 }
 
-fn clear_pending_removal(path: &Path) {
-    match fs::remove_file(path) {
+async fn clear_pending_removal_with(
+    path: &Path,
+    expected: &PendingRemoval,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) {
+    let _guard = match lock_pending_removal(path).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not lock pending key removal; keeping it");
+            return;
+        }
+    };
+    if !pending_removal_is_current(path, expected) {
+        return;
+    }
+    match remove(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -249,23 +290,21 @@ fn clear_pending_removal(path: &Path) {
 
 /// Removes the spool entry only when it still is the exact removal this task owns. An older
 /// timer or retry must not delete the entry a newer rotation recorded for the same server/key.
-fn clear_pending_removal_if_current(path: &Path, expected: &PendingRemoval) {
-    if pending_removal_is_current(path, expected) {
-        clear_pending_removal(path);
-    }
+async fn clear_pending_removal_if_current(path: &Path, expected: &PendingRemoval) {
+    clear_pending_removal_with(path, expected, |p| fs::remove_file(p)).await;
 }
 
 fn remaining_wait_seconds(due_at: i64, now: i64) -> u64 {
     u64::try_from(due_at.saturating_sub(now)).unwrap_or(0)
 }
 
-fn record_pending_removal(
+async fn record_pending_removal(
     jobs: &Jobs,
     pending: &PendingRemoval,
 ) -> Result<(PathBuf, PendingRemoval), String> {
     let dir = spool_dir_for(jobs.remote().data_dir());
     let path = dir.join(spool_file_name(pending.server_id, pending.old_key_id));
-    match record_pending_removal_in(&dir, pending) {
+    match record_pending_removal_in(&dir, pending).await {
         Ok(stored) => Ok((path, stored)),
         Err(e) => {
             tracing::warn!(
@@ -720,7 +759,7 @@ async fn rotate_server(srv: &Srv, old_key: &KeyRow, new_key: &KeyRow) -> (String
     // later, while a crash before the move leaves an entry that only sees the server still on
     // the old key (and keeps it). Without a durable marker, do not move the server: keep the
     // old key working and leave any existing valid marker untouched.
-    let (spool, pending) = match record_pending_removal(jobs, &pending) {
+    let (spool, pending) = match record_pending_removal(jobs, &pending).await {
         Ok(recorded) => recorded,
         Err(e) => {
             let _ = authorized_keys::undo_add(
@@ -745,7 +784,7 @@ async fn rotate_server(srv: &Srv, old_key: &KeyRow, new_key: &KeyRow) -> (String
     )
     .await
     {
-        clear_pending_removal_if_current(&spool, &pending);
+        clear_pending_removal_if_current(&spool, &pending).await;
         return result("failed", format!("Could not add the new key: {e}"));
     }
     let wait = remaining_wait_seconds(pending.due_at, chrono::Utc::now().timestamp());
@@ -807,7 +846,7 @@ async fn remove_pending_removal(jobs: &Jobs, pending: &PendingRemoval, spool: &P
         }
         match attempt_remove_rotated_key(jobs, pending).await {
             RemoveOutcome::Removed | RemoveOutcome::Kept => {
-                clear_pending_removal_if_current(spool, pending);
+                clear_pending_removal_if_current(spool, pending).await;
                 return;
             }
             RemoveOutcome::Deferred(e) => last_error = Some(e),
@@ -1113,8 +1152,8 @@ mod tests {
         assert_eq!(state("no-such-key"), None);
     }
 
-    #[test]
-    fn a_pending_removal_is_stored_privately_and_survives_a_restart() {
+    #[tokio::test]
+    async fn a_pending_removal_is_stored_privately_and_survives_a_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = spool_dir_for(tmp.path());
         let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
@@ -1130,7 +1169,7 @@ mod tests {
             due_at: 1_900_000_000,
         };
 
-        let stored_pending = record_pending_removal_in(&dir, &pending).unwrap();
+        let stored_pending = record_pending_removal_in(&dir, &pending).await.unwrap();
         assert_eq!(stored_pending, pending);
         let path = dir.join(spool_file_name(900, 12));
         assert!(path.exists());
@@ -1162,16 +1201,16 @@ mod tests {
         let mut again = pending.clone();
         again.marker_id = "marker-two".into();
         again.due_at = 1_900_000_500;
-        let stored_again = record_pending_removal_in(&dir, &again).unwrap();
+        let stored_again = record_pending_removal_in(&dir, &again).await.unwrap();
         assert_eq!(stored_again, again);
         assert_eq!(pending_removals_in(&dir), vec![(path.clone(), again)]);
-        clear_pending_removal(&path);
+        clear_pending_removal_if_current(&path, &stored_again).await;
         assert!(pending_removals_in(&dir).is_empty());
         assert!(!path.exists());
     }
 
-    #[test]
-    fn invalid_pending_removals_are_ignored_and_the_wait_is_never_shortened() {
+    #[tokio::test]
+    async fn invalid_pending_removals_are_ignored_and_the_wait_is_never_shortened() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = spool_dir_for(tmp.path());
         ensure_private_dir(&dir).unwrap();
@@ -1187,7 +1226,7 @@ mod tests {
         };
         assert!(!empty_body.is_valid());
         assert!(
-            record_pending_removal_in(&dir, &empty_body).is_err(),
+            record_pending_removal_in(&dir, &empty_body).await.is_err(),
             "an empty key body must never be written"
         );
         std::fs::write(
@@ -1237,8 +1276,8 @@ mod tests {
         assert!(!negative_team.is_valid());
     }
 
-    #[test]
-    fn an_old_timer_cannot_clear_or_shorten_a_newer_rotation_marker() {
+    #[tokio::test]
+    async fn an_old_timer_cannot_clear_or_shorten_a_newer_rotation_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = spool_dir_for(tmp.path());
         let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
@@ -1247,26 +1286,99 @@ mod tests {
 
         // A->B recorded an old-key-A removal at t=1000.
         let old = pending_with(&body, "rotation-a-to-b", 1000);
-        record_pending_removal_in(&dir, &old).unwrap();
+        record_pending_removal_in(&dir, &old).await.unwrap();
         // A->B->A->C records a newer removal for the same old key A (same file) at t=3000.
         let new = pending_with(&body, "rotation-a-to-c", 3000);
-        let stored_new = record_pending_removal_in(&dir, &new).unwrap();
+        let stored_new = record_pending_removal_in(&dir, &new).await.unwrap();
         assert_eq!(stored_new, new);
         assert!(pending_removal_is_current(&path, &new));
         assert!(!pending_removal_is_current(&path, &old));
 
         // The old timer wakes up: it must neither act nor delete the newer marker.
-        clear_pending_removal_if_current(&path, &old);
+        clear_pending_removal_if_current(&path, &old).await;
         assert!(path.exists());
         assert_eq!(pending_removals_in(&dir), vec![(path.clone(), new.clone())]);
 
         // The newer marker can clear itself.
-        clear_pending_removal_if_current(&path, &new);
+        clear_pending_removal_if_current(&path, &new).await;
         assert!(!path.exists());
     }
 
-    #[test]
-    fn a_later_rotation_does_not_shorten_the_grace_period_or_overwrite_another_identity() {
+    #[tokio::test]
+    async fn a_replacement_during_cleanup_survives_a_restart() {
+        use std::task::{Context, Waker};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "rotation-a-to-b", 1000);
+        let new = pending_with(&body, "rotation-a-to-c", 3000);
+        record_pending_removal_in(&dir, &old).await.unwrap();
+
+        let mut writer = std::pin::pin!(record_pending_removal_in(&dir, &new));
+        let mut first_poll = None;
+        clear_pending_removal_with(&path, &old, |p| {
+            // Run the writer exactly between the old timer's comparison and unlink.
+            let mut cx = Context::from_waker(Waker::noop());
+            first_poll = Some(writer.as_mut().poll(&mut cx));
+            fs::remove_file(p)
+        })
+        .await;
+        assert!(first_poll.unwrap().is_pending(), "writer bypassed cleanup");
+        assert_eq!(writer.await.unwrap(), new);
+        assert_eq!(pending_removals_in(&dir), vec![(path, new.clone())]);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_cleanup_rechecks_ownership_after_the_writer_releases_the_lock() {
+        use std::task::{Context, Waker};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "first", 1000);
+        let new = pending_with(&body, "next", 3000);
+        record_pending_removal_in(&dir, &old).await.unwrap();
+
+        // A separate writer holds the lock while the old marker is still visible.
+        let guard = lock_pending_removal(&path).await.unwrap();
+        let mut cleanup = std::pin::pin!(clear_pending_removal_if_current(&path, &old));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(cleanup.as_mut().poll(&mut cx).is_pending());
+        let tmp_path = dir.join("replacement.tmp");
+        write_private_file(&tmp_path, &serde_json::to_vec(&new).unwrap()).unwrap();
+        fs::rename(tmp_path, &path).unwrap();
+        drop(guard);
+
+        cleanup.await;
+        assert_eq!(read_pending_removal(&path), Some(new));
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_marker_lock_prevents_both_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "first", 1000);
+        let new = pending_with(&body, "next", 3000);
+        ensure_private_dir(&dir).unwrap();
+        write_private_file(&path, &serde_json::to_vec(&old).unwrap()).unwrap();
+        fs::create_dir(path.with_extension("lock")).unwrap();
+
+        clear_pending_removal_if_current(&path, &old).await;
+        assert!(pending_removal_is_current(&path, &old));
+        assert!(record_pending_removal_in(&dir, &new).await.is_err());
+        assert_eq!(pending_removals_in(&dir), vec![(path, old)]);
+    }
+
+    #[tokio::test]
+    async fn a_later_rotation_does_not_shorten_the_grace_period_or_overwrite_another_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = spool_dir_for(tmp.path());
         let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
@@ -1274,10 +1386,10 @@ mod tests {
         let path = dir.join(spool_file_name(900, 12));
 
         let first = pending_with(&body, "rotation-one", 5000);
-        record_pending_removal_in(&dir, &first).unwrap();
+        record_pending_removal_in(&dir, &first).await.unwrap();
         // Same server/key but the new computed due time is earlier: keep 5000.
         let earlier = pending_with(&body, "rotation-two", 3000);
-        let stored = record_pending_removal_in(&dir, &earlier).unwrap();
+        let stored = record_pending_removal_in(&dir, &earlier).await.unwrap();
         assert_eq!(stored.due_at, 5000);
         assert_eq!(stored.marker_id, "rotation-two");
         assert_eq!(pending_removals_in(&dir), vec![(path.clone(), stored)]);
@@ -1285,7 +1397,7 @@ mod tests {
         // A different server identity reusing the same numeric id must not overwrite it.
         let mut other = pending_with(&body, "other-identity", 9000);
         other.server_uuid = "another-server-uuid".into();
-        assert!(record_pending_removal_in(&dir, &other).is_err());
+        assert!(record_pending_removal_in(&dir, &other).await.is_err());
         let kept = read_pending_removal(&path).unwrap();
         assert_eq!(kept.server_uuid, "server-uuid-900");
         assert_eq!(kept.marker_id, "rotation-two");
@@ -1293,7 +1405,7 @@ mod tests {
         // A failed/invalid write leaves the valid marker intact.
         let mut invalid = pending_with(&body, "invalid", 10000);
         invalid.old_public_key_body.clear();
-        assert!(record_pending_removal_in(&dir, &invalid).is_err());
+        assert!(record_pending_removal_in(&dir, &invalid).await.is_err());
         assert_eq!(
             read_pending_removal(&path).map(|p| p.marker_id),
             Some("rotation-two".to_owned())
