@@ -585,3 +585,77 @@ async fn onboarding_does_not_reinstall_a_stopped_docker_daemon() {
     assert!(!calls.contains("Installing Docker Engine"), "{calls}");
     h.finish().await;
 }
+
+#[tokio::test]
+async fn transfer_finish_s3_step_reports_a_missing_storage_as_unchecked() {
+    let h = Harness::new().await;
+    sqlx::raw_sql(
+        "INSERT INTO private_keys (id, uuid, name, private_key, team_id) VALUES (1, 'k', 'k', 'x', 1); \
+         INSERT INTO servers (id, uuid, name, ip, team_id, private_key_id) \
+           VALUES (1, 'srv', 'web', '10.0.0.1', 1, 1); \
+         INSERT INTO server_settings (server_id, is_reachable, is_usable) VALUES (1, true, true);",
+    )
+    .execute(h.tdb.db.pool())
+    .await
+    .unwrap();
+    let metadata = json!({
+        "transfer": {"finish": {
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "items": [{
+                "key": "s3_storage:missing",
+                "type": "s3_storage",
+                "subject": "missing",
+                "label": "S3 storage Backups works from this instance",
+                "status": "pending",
+            }],
+        }},
+    });
+    sqlx::query("UPDATE servers SET server_metadata = $1::json WHERE id = 1")
+        .bind(metadata.to_string())
+        .execute(h.tdb.db.pool())
+        .await
+        .unwrap();
+    let alice = Ui::login(&h, "alice@example.test").await;
+    let r = alice
+        .send(
+            "POST",
+            "/ui/server-page/srv/transfer-finish/check",
+            Some(json!({"key": "s3_storage:missing"})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["status"], "unchecked", "{v}");
+    assert_eq!(
+        v["message"],
+        "The S3 storage does not exist on this instance anymore."
+    );
+
+    // A row can move teams while the transfer checklist is still open. Only a
+    // storage owned by the server's team may reach the connection check.
+    sqlx::query(
+        "INSERT INTO s3_storages (id, uuid, name, key, secret, team_id) \
+         VALUES (1, 'missing', 'Backups', '', '', 1)",
+    )
+    .execute(h.tdb.db.pool())
+    .await
+    .unwrap();
+    let path = "/ui/server-page/srv/transfer-finish/check";
+    let request = json!({"key": "s3_storage:missing"});
+    let own = alice.send("POST", path, Some(request.clone())).await;
+    assert_eq!(own.status, 200, "{}", own.body);
+    assert_eq!(own.json()["status"], "action");
+    assert_eq!(own.json()["error"], "Remote execution is not configured.");
+
+    sqlx::query("UPDATE s3_storages SET team_id = 2 WHERE id = 1")
+        .execute(h.tdb.db.pool())
+        .await
+        .unwrap();
+    let moved = alice.send("POST", path, Some(request)).await;
+    h.finish().await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    let moved = moved.json();
+    assert_eq!(moved["status"], v["status"]);
+    assert_eq!(moved["message"], v["message"]);
+    assert!(moved["error"].is_null());
+}
