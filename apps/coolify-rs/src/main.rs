@@ -668,8 +668,7 @@ async fn run() -> Result<()> {
                 }
                 // Several dev instances on one host must not fail each other's deployments.
                 if env("COOLIFY_RS_SKIP_STARTUP_CLEANUP").is_none() {
-                    jobs.fail_interrupted_deployments().await;
-                    jobs.fail_interrupted_scheduled_tasks().await;
+                    jobs.run_startup_tasks().await;
                 }
                 // `Kernel::schedule()`. Off in dev: the reference shares the database.
                 let scheduler_setting = env("COOLIFY_RS_SCHEDULER");

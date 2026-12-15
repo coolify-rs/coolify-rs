@@ -46,6 +46,27 @@ pub fn strip_tags_nullable(value: Option<&str>) -> Option<String> {
     value.map(|v| strip_tags(Some(v)))
 }
 
+/// `CleanupNames::sanitizeName()`: drop characters outside the allowed part of `NAME_PATTERN`
+/// (which excludes `/`, `^` and `$`), collapse whitespace runs, trim, and fall back to
+/// `sanitized-item` when nothing is left.
+pub fn sanitize_name(name: &str) -> String {
+    static DISALLOWED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[^\p{L}\p{M}\p{N}\s\-_.@&()#,:+]")
+            .unwrap_or_else(|_| unreachable!("static sanitize pattern"))
+    });
+    static SPACES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\s+").unwrap_or_else(|_| unreachable!("static space pattern"))
+    });
+    let stripped = DISALLOWED.replace_all(name, "");
+    let collapsed = SPACES.replace_all(&stripped, " ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        "sanitized-item".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +107,24 @@ mod tests {
         assert_eq!(strip_tags(None), "");
         assert_eq!(strip_tags(Some("a<b>c</b>d")), "acd");
         assert_eq!(strip_tags(Some("plain")), "plain");
+    }
+
+    #[test]
+    fn sanitize_name_matches_cleanup_names() {
+        assert_eq!(
+            sanitize_name("  Proj <script> / Två  ✓  "),
+            "Proj script Två"
+        );
+        assert_eq!(sanitize_name("feature/a;rm -rf*"), "featurearm -rf");
+        assert_eq!(sanitize_name("a[b]c"), "abc");
+        assert_eq!(sanitize_name("\tTab\nLine "), "Tab Line");
+        assert_eq!(sanitize_name(" !!! "), "sanitized-item");
+        for name in [
+            "Proj script Två",
+            "a-b_c.d@e&f(g)#h,i:j+k",
+            "sanitized-item",
+        ] {
+            assert_eq!(sanitize_name(name), name, "idempotent for {name}");
+        }
     }
 }
