@@ -5,7 +5,7 @@
 //! confirmation (`PasskeyLoginController`, `PasskeyConfirmationController`, `VerifyPasskey`).
 //! `SettingsOauth` and `OauthController` are in [`oauth`].
 
-mod oauth;
+pub(crate) mod oauth;
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

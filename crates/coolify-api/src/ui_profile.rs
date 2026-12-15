@@ -799,8 +799,15 @@ async fn delete_account(
     }
     let user = load(&state, session.user_id).await?;
     let actor = crate::audit::actor(&state, &ctx, &meta).await;
-    let deleted = tp::delete_account(&state.db, session.user_id, &user.email).await?;
-    for row in &deleted {
+    let deleted = tp::delete_account_with_audit(&state.db, session.user_id, &user.email).await?;
+    crate::audit::deleted_resources(
+        &state,
+        &actor,
+        crate::audit::source(&ctx),
+        &deleted.resources,
+    )
+    .await;
+    for row in &deleted.teams {
         let id = row.get("id").and_then(Value::as_i64).unwrap_or_default();
         crate::audit::team_mutation(&state, &actor, id, "deleted", Some(row), None).await;
     }
@@ -816,6 +823,9 @@ async fn delete_account(
         json!({"resource": "user"}),
     )
     .await;
+    // 4.7.5: `User::deleted` anonymizes the user's events. Run it after this deletion's events
+    // so they are anonymized too.
+    deleted.anonymize(&state.db).await?;
     state.sessions.remove_user(session.user_id);
     Ok(ok(json!({"message": "ok"})).into_response())
 }
