@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use coolify_compat::{password, webauthn};
 use coolify_db::auth_pages::{self as db, OauthRow};
 use coolify_db::users;
+use coolify_jobs::git_http::SendRetry as _;
 use coolify_jobs::notifications::Ctx;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -466,7 +467,7 @@ fn http() -> Result<reqwest::Client, Fail> {
 
 async fn json_of(res: reqwest::RequestBuilder) -> Result<Value, Fail> {
     let res = res
-        .send()
+        .send_retry()
         .await
         .map_err(|_| Fail::Other("GuzzleHttp\\Exception\\ConnectException"))?;
     if !res.status().is_success() {
@@ -872,10 +873,21 @@ pub(super) async fn redirect(
     let flow = random_text(40);
     let (guest, cookie) = session::guest_id(&state, req.headers());
     let url = if provider == "oidc" {
-        let client = http().map_err(|_| ApiError::Internal)?;
-        let found = discover(&client, r.base_url.as_deref().unwrap_or_default())
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let Ok(client) = http() else {
+            return Ok(crate::fallback::html_error_page(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+            ));
+        };
+        let Ok(found) = discover(&client, r.base_url.as_deref().unwrap_or_default()).await else {
+            tracing::error!("OIDC discovery failed during redirect.");
+            return Ok(crate::fallback::html_error_page(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                500,
+            ));
+        };
         let nonce = random_text(40);
         let expires = state.now().and_utc().timestamp() + 600;
         let spec = Spec {

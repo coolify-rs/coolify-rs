@@ -209,6 +209,9 @@
     'canvas-server-variables': 'server_variables',
   };
   const fullBleed = $derived(router.current.name.startsWith('canvas-'));
+  const pendingCanvasRedirect = $derived(
+    session.info ? canvasRedirect(router.current.name, router.current.params) : null,
+  );
   // `RemembersCanvasView`: a list page opens the canvas when the user left it there.
   $effect.pre(() => {
     if (!session.info) return;
@@ -218,8 +221,7 @@
       router.go('/', true);
       return;
     }
-    const to = canvasRedirect(router.current.name, router.current.params);
-    if (to) router.go(to, true);
+    if (pendingCanvasRedirect) router.go(pendingCanvasRedirect, true);
   });
   // `access.team-wide` (`EnsureTeamWideAccess`): team-level pages for a member limited to some projects.
   const teamWidePages = new Set([
@@ -235,6 +237,9 @@
   ]);
   const teamWideDenied = $derived(!!session.info && !session.coversWholeTeam && teamWidePages.has(router.current.name));
   // `can.access.terminal` on the terminal page of a resource or server.
+  const adminOnlyPages = new Set([
+    'team-audit', 'terminal', 'cloud-tokens', 'cloud-token', 'cloud-init-scripts', 'cloud-init-script', 'integration-tokens',
+  ]);
   const isTerminalSection = $derived(params.section === 'terminal' && /-section$|^server/.test(router.current.name));
 </script>
 
@@ -243,7 +248,7 @@
 {:else if router.current.name === 'auth-link'}
   <Invitation token={router.query('token') ?? ''} />
 {:else if router.current.name === 'oauth-denied'}
-  <ErrorPage code={403} />
+  <ErrorPage code={document.querySelector('meta[name="coolify-error-code"]')?.getAttribute('content') === '500' ? 500 : 403} />
 {:else if !session.info && router.current.name === 'register'}
   <Register />
 {:else if !session.info && router.current.name === 'forgot-password'}
@@ -285,8 +290,10 @@
   <ErrorPage code={403} />
 {:else if teamWideDenied}
   <ErrorPage code={403} description="Your access in this team is limited to some projects." />
-{:else if (router.current.name === 'team-danger' && !session.isOwner) || ((router.current.name === 'team-audit' || router.current.name === 'terminal' || isTerminalSection) && !session.isAdmin)}
+{:else if (router.current.name === 'team-danger' && !session.isOwner) || ((adminOnlyPages.has(router.current.name) || isTerminalSection) && !session.isAdmin)}
   <ErrorPage code={403} />
+{:else if pendingCanvasRedirect}
+  <main class="h-full bg-neutral-50 dark:bg-base"></main>
 {:else}
   <Shell {fullBleed}>
     {#if router.current.name === 'admin'}
