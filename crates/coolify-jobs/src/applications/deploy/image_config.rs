@@ -43,7 +43,7 @@ fn is_valid_docker_image_tag(value: Option<&str>) -> bool {
 /// `validateDockerRegistryImageConfiguration()`: the `DeploymentException` message, if any.
 /// `preview_tag` is the tag of the queued deployment (`$this->dockerImagePreviewTag`), before
 /// the preview's own tag fills it in.
-pub(super) fn validate_docker_registry_image_configuration(
+pub(crate) fn validate_docker_registry_image_configuration(
     name: Option<&str>,
     tag: Option<&str>,
     preview_tag: Option<&str>,

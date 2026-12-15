@@ -390,3 +390,247 @@ async fn team_update_needs_a_field() {
     assert_eq!(r.json()["is_build_server_fallback_enabled"], json!(false));
     h.finish().await;
 }
+
+/// `ApplicationPreviewsController::store` (Compose file): creating a preview runs the volume part
+/// of `applicationParser()` like upstream: its named volume gets a preview row and its bind mounts
+/// get `local_file_volumes` rows, before the preview is saved.
+#[tokio::test]
+async fn compose_preview_creation_persists_bind_mounts() {
+    let h = Harness::new().await;
+    let t = team(&h).await;
+    let app = application(&h, &t).await;
+    // Load the base branch's Compose file, as a previous Git sync would have done.
+    let raw = r#"services:
+  web:
+    image: nginx:1.27
+    volumes:
+      - ./conf/nginx.conf:/etc/nginx/nginx.conf
+      - type: bind
+        source: ./site
+        target: /usr/share/nginx/html
+        content: <h1>hi</h1>
+      - data:/var/lib/data
+      - /tmp:/tmp
+      - type: bind
+        source: ./optional
+        target: /opt/optional
+        bind:
+          create_host_path: false
+volumes:
+  data: {}
+"#;
+    let pool = h.tdb.db.pool();
+    let id: i64 = sqlx::query_scalar(
+        "UPDATE applications SET build_pack = 'dockercompose', docker_compose_raw = $1, \
+         docker_compose = 'base-render', git_repository = 'acme/compose', git_branch = 'main' \
+         WHERE uuid = $2 RETURNING id",
+    )
+    .bind(raw)
+    .bind(&app)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let path = format!("/api/v1/applications/{app}/previews");
+    let create = |pr: i64| {
+        h.call(
+            "POST",
+            &path,
+            Some("acme_owner_root"),
+            Some(json!({"pull_request_id": pr, "git_type": "github", "instant_deploy": false})),
+        )
+    };
+    let preview = create(16).await;
+    assert_eq!(preview.status, 201, "{}", preview.body);
+    assert_eq!(preview.json()["preview"]["pull_request_id"], 16);
+    let files = "SELECT fs_path, mount_path, content, is_directory FROM local_file_volumes \
+                 WHERE resource_type = 'App\\Models\\Application' AND resource_id = $1 ORDER BY mount_path";
+    type FileRow = (String, String, Option<String>, bool);
+    let read_files = || sqlx::query_as::<_, FileRow>(files).bind(id).fetch_all(pool);
+    let rows = read_files().await.unwrap();
+    let base = format!("/data/coolify/applications/{app}");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        (
+            format!("{base}/conf/nginx.conf"),
+            "/etc/nginx/nginx.conf".into(),
+            None,
+            true
+        )
+    );
+    let enc = h.state.encrypter.as_ref().unwrap();
+    let (fs, target, content, directory) = &rows[1];
+    assert_eq!(fs, &format!("{base}/site"));
+    assert_eq!(target, "/usr/share/nginx/html");
+    assert!(!directory);
+    assert_eq!(
+        enc.decrypt_string(content.as_deref().unwrap()).unwrap(),
+        "<h1>hi</h1>"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM local_persistent_volumes WHERE resource_type = 'App\\Models\\Application' \
+             AND resource_id = $1 AND name = $2 AND mount_path = '/var/lib/data'",
+        )
+        .bind(id)
+        .bind(format!("{app}_data-pr-16"))
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        1
+    );
+    // A second preview must not reset a user-edited file or re-encrypt its content.
+    let edited = enc.encrypt_string("custom config");
+    sqlx::query("UPDATE local_file_volumes SET content = $1, is_directory = false WHERE resource_id = $2 AND mount_path = '/etc/nginx/nginx.conf'")
+        .bind(&edited).bind(id).execute(pool).await.unwrap();
+    let next = create(17).await;
+    assert_eq!(next.status, 201, "{}", next.body);
+    let mut expected = rows;
+    expected[0].2 = Some(edited);
+    expected[0].3 = false;
+    assert_eq!(read_files().await.unwrap(), expected);
+    let rendered: String =
+        sqlx::query_scalar("SELECT docker_compose FROM applications WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(rendered, "base-render");
+    h.finish().await;
+}
+
+/// A preview has no resolved variable environment: Compose bind paths with variables are deferred
+/// to the deployment parser, existing file storages stay untouched, and malformed long-syntax
+/// binds are ignored. A static bind still gets its row.
+#[tokio::test]
+async fn compose_preview_defers_variable_and_invalid_bind_mounts() {
+    let h = Harness::new().await;
+    let t = team(&h).await;
+    let app = application(&h, &t).await;
+    let raw = r#"services:
+  web:
+    image: nginx:1.27
+    volumes:
+      - ${DATA:-./short}:/var/short
+      - ${OTHER:-./new}:/var/new-short
+      - type: bind
+        source: ${LONG:-./long}
+        target: /var/long
+        content: generated
+      - type: bind
+        source: ${MISSING:-./missing}
+        target: /var/new-long
+      - type: bind
+        source: ./static
+        target: /var/static
+      - type: bind
+        source: ./dynamic-target
+        target: /var/$SERVICE_NAME
+      - type: bind
+        target: /var/no-source
+      - type: bind
+        source: ""
+        target: /var/empty-source
+      - type: bind
+        source: 42
+        target: /var/numeric-source
+      - type: bind
+        source: ./no-target
+      - type: bind
+        source: ./empty-target
+        target: ""
+      - type: bind
+        source: ./numeric-target
+        target: 42
+"#;
+    let pool = h.tdb.db.pool();
+    let id: i64 = sqlx::query_scalar(
+        "UPDATE applications SET build_pack = 'dockercompose', docker_compose_raw = $1, \
+         docker_compose = 'base-render', git_repository = 'acme/compose', git_branch = 'main' \
+         WHERE uuid = $2 RETURNING id",
+    )
+    .bind(raw)
+    .bind(&app)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let enc = h.state.encrypter.as_ref().unwrap();
+    let short_cipher = enc.encrypt_string("keep-short");
+    let long_cipher = enc.encrypt_string("keep-long");
+    let seed = "INSERT INTO local_file_volumes (fs_path, variable_fs_path, mount_path, content, \
+                is_directory, resource_id, resource_type, uuid, created_at, updated_at) \
+                VALUES ($1, $2, $3, $4, false, $5, 'App\\Models\\Application', $6, now(), now())";
+    sqlx::query(seed)
+        .bind("/saved/short")
+        .bind("/var/short-variable")
+        .bind("/var/short")
+        .bind(&short_cipher)
+        .bind(id)
+        .bind("seed-short")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(seed)
+        .bind("/saved/long")
+        .bind("/var/long-variable")
+        .bind("/var/long")
+        .bind(&long_cipher)
+        .bind(id)
+        .bind("seed-long")
+        .execute(pool)
+        .await
+        .unwrap();
+    let preview = h
+        .call(
+            "POST",
+            &format!("/api/v1/applications/{app}/previews"),
+            Some("acme_owner_root"),
+            Some(json!({"pull_request_id": 16, "git_type": "github", "instant_deploy": false})),
+        )
+        .await;
+    assert_eq!(preview.status, 201, "{}", preview.body);
+    type Row = (String, Option<String>, String, Option<String>, bool);
+    let rows = sqlx::query_as::<_, Row>(
+        "SELECT fs_path, variable_fs_path, mount_path, content, is_directory FROM local_file_volumes \
+         WHERE resource_type = 'App\\Models\\Application' AND resource_id = $1 ORDER BY mount_path",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let base = format!("/data/coolify/applications/{app}");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "/saved/long".into(),
+                Some("/var/long-variable".into()),
+                "/var/long".into(),
+                Some(long_cipher),
+                false,
+            ),
+            (
+                "/saved/short".into(),
+                Some("/var/short-variable".into()),
+                "/var/short".into(),
+                Some(short_cipher),
+                false,
+            ),
+            (
+                format!("{base}/static"),
+                None,
+                "/var/static".into(),
+                None,
+                true,
+            ),
+        ]
+    );
+    let rendered: String =
+        sqlx::query_scalar("SELECT docker_compose FROM applications WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(rendered, "base-render");
+    h.finish().await;
+}
