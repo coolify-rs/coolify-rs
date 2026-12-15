@@ -333,6 +333,7 @@ fn generate_ca(common_name: &str, days: i64) -> Result<Generated, String> {
 fn generate_leaf(
     common_name: &str,
     server_ip: &str,
+    stored_names: &[String],
     ca_certificate: &str,
     ca_key: &str,
     days: i64,
@@ -343,8 +344,14 @@ fn generate_leaf(
         seq(&[oid(OID_EC_PUBLIC_KEY), oid(OID_P256)]),
         bit_string(point.as_bytes()),
     ]);
-    // array_unique(array_merge(["DNS:$commonName"], [..., "$type:$ip"]))
+    // `array_unique(array_merge(["DNS:$commonName"], $subjectAlternativeNames))` (upstream
+    // appends the server address to the stored names first).
     let mut names = vec![format!("DNS:{common_name}")];
+    for entry in stored_names {
+        if !names.contains(entry) {
+            names.push(entry.clone());
+        }
+    }
     if !server_ip.is_empty() {
         let kind = if server_ip.parse::<std::net::IpAddr>().is_ok() {
             "IP"
@@ -478,7 +485,20 @@ impl Jobs {
             .ok_or("No application encryption key has been specified.")?;
         let configuration_dir = format!("{CONFIGURATION_DIR}/{}", d.uuid);
         let mount = certificate_mount(d.kind);
-        let g = generate_leaf(&d.uuid, &server.ip, &ca.0, &ca.1, 365)?;
+        let existing = parts::resource_certificate(&self.0.db, d.kind.morph(), d.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let common_name = existing
+            .as_ref()
+            .map_or(d.uuid.as_str(), |c| c.common_name.as_str());
+        let stored_names = if existing.is_some() {
+            parts::resource_certificate_alt_names(&self.0.db, d.kind.morph(), d.id)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        let g = generate_leaf(common_name, &server.ip, &stored_names, &ca.0, &ca.1, 365)?;
         let now = Jobs::now();
         parts::store_certificate(
             &self.0.db,
@@ -492,7 +512,7 @@ impl Jobs {
                 mount_path: Some(mount),
                 valid_until: now + ChronoDuration::days(365),
                 is_ca_certificate: false,
-                common_name: &d.uuid,
+                common_name,
                 subject_alternative_names: &g.subject_alternative_names,
             },
             now,
@@ -605,8 +625,15 @@ mod tests {
     fn ca_and_leaf_certificates_parse_as_der() {
         let ca = generate_ca("Coolify CA Certificate", 3650).unwrap();
         assert!(ca.private_key.starts_with("-----BEGIN PRIVATE KEY-----"));
-        let leaf =
-            generate_leaf("abc", "192.0.2.1", &ca.certificate, &ca.private_key, 365).unwrap();
+        let leaf = generate_leaf(
+            "abc",
+            "192.0.2.1",
+            &[],
+            &ca.certificate,
+            &ca.private_key,
+            365,
+        )
+        .unwrap();
         assert_eq!(
             leaf.subject_alternative_names,
             vec!["DNS:abc".to_owned(), "IP:192.0.2.1".to_owned()]
@@ -614,5 +641,53 @@ mod tests {
         let der = pem_body(&leaf.certificate).unwrap();
         assert_eq!(der[0], 0x30);
         assert_eq!(subject_of(&der).unwrap(), subject("abc"),);
+    }
+
+    #[test]
+    fn regeneration_keeps_the_stored_common_name_and_names() {
+        let ca = generate_ca("Coolify CA Certificate", 3650).unwrap();
+        let stored = vec![
+            "DNS:db.example.test".to_owned(),
+            "DNS:replica.example.test".to_owned(),
+            "IP:192.0.2.1".to_owned(),
+        ];
+        let leaf = generate_leaf(
+            "db.example.test",
+            "192.0.2.1",
+            &stored,
+            &ca.certificate,
+            &ca.private_key,
+            365,
+        )
+        .unwrap();
+        assert_eq!(
+            leaf.subject_alternative_names,
+            vec![
+                "DNS:db.example.test".to_owned(),
+                "DNS:replica.example.test".to_owned(),
+                "IP:192.0.2.1".to_owned()
+            ]
+        );
+        let der = pem_body(&leaf.certificate).unwrap();
+        assert_eq!(subject_of(&der).unwrap(), subject("db.example.test"));
+        // A new server address is appended after the stored names.
+        let moved = generate_leaf(
+            "db.example.test",
+            "192.0.2.7",
+            &stored,
+            &ca.certificate,
+            &ca.private_key,
+            365,
+        )
+        .unwrap();
+        assert_eq!(
+            moved.subject_alternative_names,
+            vec![
+                "DNS:db.example.test".to_owned(),
+                "DNS:replica.example.test".to_owned(),
+                "IP:192.0.2.1".to_owned(),
+                "IP:192.0.2.7".to_owned()
+            ]
+        );
     }
 }
