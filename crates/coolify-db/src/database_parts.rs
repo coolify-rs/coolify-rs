@@ -1472,6 +1472,34 @@ pub async fn resource_certificate(
     .await?)
 }
 
+/// The stored `subject_alternative_names` of the first certificate of a resource, when regenerated.
+pub async fn resource_certificate_alt_names(
+    db: &Db,
+    morph: &str,
+    id: i64,
+) -> DbResult<Vec<String>> {
+    let names: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(subject_alternative_names::text, '[]') FROM ssl_certificates \
+         WHERE resource_type = $1 AND resource_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(morph)
+    .bind(id)
+    .fetch_optional(db.pool())
+    .await?;
+    let names = names
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    Ok(names
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 #[derive(Debug)]
 pub struct NewCertificate<'a> {
     pub certificate_encrypted: &'a str,
