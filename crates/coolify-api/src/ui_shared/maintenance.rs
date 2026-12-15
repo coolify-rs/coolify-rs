@@ -7,6 +7,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use coolify_db::resource_ops as ops;
 use coolify_db::servers;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::server::ServerInfo;
 use coolify_jobs::server_ops::proxy::sync_maintenance_pages;
 use serde_json::{Value, json};
@@ -94,7 +95,7 @@ async fn show(
 ) -> ApiResult {
     let res = found(&state, &ctx, &kind, &uuid).await?;
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "is_supported": is_supported(&state, &res).await?,
         "is_maintenance_enabled": res.bool("is_maintenance_enabled"),
         "maintenance_page": res.str("maintenance_page"),
@@ -110,7 +111,7 @@ async fn toggle(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = found(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let enabled = body
@@ -138,7 +139,7 @@ async fn submit(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = found(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let page = body
@@ -165,7 +166,7 @@ async fn reset(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let res = found(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     ops::set_maintenance(&state.db, res.table, res.id, None, Some(None), state.now()).await?;

@@ -266,7 +266,7 @@
           {:else if section === 'tags'}
             <Tags kind="service" uuid={service} />
           {:else if section === 'danger'}
-            <DatabaseDanger kind="service" record={{ uuid: service, name: data.service.name }} canDelete={data.can_update} back="/project/{uuid}/environment/{env}" />
+            <DatabaseDanger kind="service" record={{ uuid: service, name: data.service.name }} canDelete={data.can_delete ?? data.can_update} back="/project/{uuid}/environment/{env}" />
           {:else if section === 'logs'}
             <div class="runtime-logs-column min-w-0"><RuntimeLogs kind="service" uuid={service} /></div>
           {:else if section === 'terminal'}

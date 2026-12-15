@@ -10,10 +10,11 @@ use coolify_jobs::services::storage as job_storage;
 use coolify_jobs::services::ui_ops::{BINARY_PLACEHOLDER, MAX_CONTENT_SIZE, TOO_LARGE_PLACEHOLDER};
 use serde_json::{Value, json};
 
-use super::{find_service, jobs_of, require_admin, toast};
+use super::{find_service, jobs_of, require_service, toast};
 use crate::auth::AuthCtx;
 use crate::response::{ApiError, ApiResult, ok};
 use crate::state::AppState;
+use coolify_domain::grants::AccessLevel;
 
 const FILE_VOLUME_MORPH: &str = r"App\Models\LocalFileVolume";
 
@@ -69,7 +70,7 @@ async fn file_json(
         "can_delete_from_server": !flag("is_host_file") && !outside,
         // v4.7.9: the path that the Compose variable gives while the saved host path is kept.
         "variable_fs_path": row.get("variable_fs_path").and_then(Value::as_str).filter(|p| !p.trim().is_empty()),
-        "content": if ctx.is_team_admin() && !flag("is_directory") { json!(content) } else { Value::Null },
+        "content": if ctx.can_service(AccessLevel::Write, s) && !flag("is_directory") { json!(content) } else { Value::Null },
     }))
 }
 
@@ -170,7 +171,7 @@ pub async fn file_save(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let (row, _) = owned_file(&state, &s, id).await?;
     let flag = |k: &str| row.get(k).and_then(Value::as_bool).unwrap_or(false);
     if flag("is_host_file") {
@@ -236,7 +237,7 @@ pub async fn file_load(
     Path((uuid, id)): Path<(String, i64)>,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let (row, _) = owned_file(&state, &s, id).await?;
     if row
         .get("is_host_file")
@@ -266,7 +267,7 @@ pub async fn file_convert(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let (row, _) = owned_file(&state, &s, id).await?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let to_directory = body.get("to") == Some(&json!("directory"));
@@ -343,7 +344,7 @@ pub async fn file_use_variable_path(
     Path((uuid, id)): Path<(String, i64)>,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let (row, _) = owned_file(&state, &s, id).await?;
     let Some(variable_path) = row
         .get("variable_fs_path")
@@ -378,7 +379,7 @@ pub async fn file_delete(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Delete)?;
     let (row, _) = owned_file(&state, &s, id).await?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !crate::ui::password_confirmed(

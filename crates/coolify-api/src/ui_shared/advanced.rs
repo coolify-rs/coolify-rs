@@ -10,6 +10,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use coolify_db::applications as apps;
 use coolify_db::servers::{self, ColumnValue as C};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::compose_parser::php::slug;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -143,7 +144,7 @@ async fn show(
         .and_then(Value::as_str)
         .unwrap_or_default();
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "uuid": res.uuid,
         "git_based": res.git_based(),
         "build_pack": res.str("build_pack"),
@@ -201,7 +202,7 @@ async fn instant(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = app_of(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let mut values: Vec<(&'static str, C)> = Vec::new();
@@ -269,7 +270,7 @@ async fn save_field(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = app_of(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let form = body.get("form").and_then(Value::as_str).unwrap_or_default();
@@ -631,7 +632,7 @@ async fn rollback_show(
         }
     }
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "docker_images_to_keep": keep,
         "server_retention_disabled": retention_disabled,
         "images": images,
@@ -648,7 +649,7 @@ async fn rollback_save(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = app_of(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let raw = body.get("dockerImagesToKeep").map(|v| match v {

@@ -76,7 +76,7 @@ async fn find(state: &AppState, ctx: &AuthCtx, uuid: &str) -> Result<DatabaseRow
 /// `$this->authorize('update', $this->database)`.
 async fn find_admin(state: &AppState, ctx: &AuthCtx, uuid: &str) -> Result<DatabaseRow, ApiError> {
     let d = find(state, ctx, uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(coolify_domain::grants::AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
     }
     Ok(d)
@@ -884,7 +884,13 @@ async fn sqlite_connect(
             "The selected application is not available on this server.",
         ));
     };
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(coolify_domain::grants::AccessLevel::Write, &d) {
+        return Err(ApiError::Unauthorized);
+    }
+    let can_app = coolify_db::applications::find_in_team(&state.db, ctx.team_id, &app.uuid)
+        .await?
+        .is_some_and(|a| ctx.can_app(coolify_domain::grants::AccessLevel::Write, &a));
+    if !can_app {
         return Err(ApiError::Unauthorized);
     }
     if app.build_pack == "dockercompose" {
@@ -962,8 +968,16 @@ async fn sqlite_unlink(
     let c = pages::sqlite_connection(&state.db, d.id, volume)
         .await?
         .ok_or(ApiError::Message(StatusCode::NOT_FOUND, "Not found."))?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(coolify_domain::grants::AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
+    }
+    if let Some(app_uuid) = c.application_uuid.as_deref() {
+        let can_app = coolify_db::applications::find_in_team(&state.db, ctx.team_id, app_uuid)
+            .await?
+            .is_some_and(|a| ctx.can_app(coolify_domain::grants::AccessLevel::Write, &a));
+        if !can_app {
+            return Err(ApiError::Unauthorized);
+        }
     }
     pages::delete_volume(&state.db, c.id).await?;
     if c.application_uuid.is_some() {

@@ -35,6 +35,8 @@ export interface PreviewRow {
 
 export interface PreviewsPage {
   can_update: boolean;
+  can_deploy?: boolean;
+  can_delete?: boolean;
   git_based: boolean;
   is_github_app_source: boolean;
   is_compose: boolean;

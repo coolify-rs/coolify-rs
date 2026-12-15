@@ -36,7 +36,15 @@
     sentinel_metrics_history_days: number;
     sentinel_push_interval_seconds: number;
   };
-  type Series = { cpuSeries: Point[] | null; memorySeries: Point[] | null; diskSeries: Point[] | null; loadSeries: Point[] | null; networkRxSeries: Point[]; networkTxSeries: Point[] };
+  type Series = {
+    cpuSeries: Point[] | null;
+    memorySeries: Point[] | null;
+    diskSeries: Point[] | null;
+    loadSeries: Point[] | null;
+    networkRxSeries: Point[];
+    networkTxSeries: Point[];
+    throttled?: boolean;
+  };
   type Form = { refresh: string; history: string; push: string };
 
   const chartId = 'server';
@@ -119,10 +127,11 @@
   const legend = (key: string, items: Parameters<typeof renderChartLegend>[1]) => renderChartLegend(document.getElementById(`${chartId}-${key}-legend`), items);
 
   /** `loadData`, then the `refreshChartData-server-metrics` listener. */
-  async function loadData() {
+  async function loadData(isPoll = false) {
     if (!charts.cpu) return;
     try {
-      const d = await get<Series>(`${base}/data?interval=${encodeURIComponent(interval)}`);
+      const d = await get<Series>(`${base}/data?interval=${encodeURIComponent(interval)}${isPoll ? '&poll=1' : ''}`);
+      if (d.throttled) return;
       const axis = (formatter: (v: number) => string) => ({
         xaxis: { type: 'datetime', labels: { datetimeUTC: false, style: { colors: textColor } } },
         yaxis: { min: 0, max: (max: number) => (max > 0 ? max * 1.2 : 1), forceNiceScale: true, tickAmount: 4, labels: { style: { colors: textColor }, formatter } },
@@ -151,7 +160,7 @@
     const now = Date.now();
     if (now - lastPoll < (pollSeconds - 1) * 1000) return;
     lastPoll = now;
-    loadData();
+    loadData(true);
   }
   function schedule() {
     clearInterval(poll);

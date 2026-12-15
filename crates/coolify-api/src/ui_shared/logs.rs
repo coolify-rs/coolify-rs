@@ -8,6 +8,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Extension, Router};
 use coolify_db::servers;
+use coolify_domain::grants::AccessLevel;
 use coolify_remote::shell::quote;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -371,7 +372,7 @@ async fn targets(
         group,
     );
     Ok(ok(json!({
-        "can_view": ctx.is_team_admin(),
+        "can_view": ctx.can_res(AccessLevel::Write, &res),
         "server_name": row.record.get("name"),
         "functional": functional,
         "server_error": server_error,
@@ -397,7 +398,7 @@ async fn read(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     // Container logs can contain secrets.
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let id = res.server_id.ok_or(ApiError::Internal)?;

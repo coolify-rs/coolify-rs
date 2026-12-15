@@ -99,9 +99,11 @@ export function pressureLevel(percent: number | null, kind: string): 'ok' | 'war
 export const pressureText = { error: 'text-red-500 dark:text-red-400', warning: 'text-orange-500 dark:text-warning', ok: 'text-black dark:text-fg' };
 export const pressureBar = { error: 'bg-red-500 dark:bg-red-400', warning: 'bg-orange-500 dark:bg-warning', ok: 'bg-neutral-400 dark:bg-white/30' };
 
-export type ResourceSeries = { cpu: Point[] | null; memory: Point[] | null };
-export const fetchResourceMetrics = (kind: string, uuid: string, interval: string) =>
-  get<ResourceSeries>(`/resources/${encodeURIComponent(kind)}/${encodeURIComponent(uuid)}/metrics/data?interval=${encodeURIComponent(interval)}`);
+export type ResourceSeries = { cpu: Point[] | null; memory: Point[] | null; throttled?: boolean };
+export const fetchResourceMetrics = (kind: string, uuid: string, interval: string, poll = false) =>
+  get<ResourceSeries>(
+    `/resources/${encodeURIComponent(kind)}/${encodeURIComponent(uuid)}/metrics/data?interval=${encodeURIComponent(interval)}${poll ? '&poll=1' : ''}`,
+  );
 
 export type ResourceAnalyticsData = Omit<AnalyticsData, 'scopedServerUuid' | 'hasServers' | 'serverOptions' | 'appOptions' | 'serverUuid' | 'appUuid' | 'eligibleDisabledServers' | 'nudgeKey'> & {
   enabled: boolean;

@@ -507,7 +507,7 @@
                     </div>
                   {/if}
                   {#if row.kind === 'managed'}
-                    <EnvRow {kind} {uuid} {row} canUpdate={canManage} availableVars={available} openKey={focusKey} onchange={refresh} />
+                    <EnvRow {kind} {uuid} {row} canUpdate={canManage} canViewSensitive={data?.can_view_sensitive ?? canManage} availableVars={available} openKey={focusKey} onchange={refresh} />
                   {:else}
                     <EnvHardcodedRow {kind} {uuid} {row} onfocuskey={focusCompose} />
                   {/if}

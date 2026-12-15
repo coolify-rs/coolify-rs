@@ -488,10 +488,23 @@ async fn refresh_details(
     if !ctx.is_team_admin() {
         return toast_error("This action is unauthorized.");
     }
-    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
+    let provider_refreshed =
+        match crate::ui_server_link::refresh_linked_provider(&state, &s).await? {
+            Ok(refreshed) => refreshed,
+            Err(msg) => return toast_error(msg),
+        };
     if !ServerInfo::from_row(&s).is_functional() {
-        return toast_error("Validate the server connection before fetching details.");
+        return if provider_refreshed {
+            Ok(ok(json!({
+                "message": "Provider status refreshed. Validate the server connection to fetch server details.",
+                "info": true,
+            }))
+            .into_response())
+        } else {
+            toast_error("Validate the server connection before fetching details.")
+        };
     }
+    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     match install::gather_server_metadata(jobs, s.id).await {
         Ok(true) => Ok(ok(json!({"message": "Server details refreshed."})).into_response()),
         _ => toast_error(

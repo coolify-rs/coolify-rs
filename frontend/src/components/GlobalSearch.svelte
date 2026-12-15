@@ -8,6 +8,7 @@
   import Reicon from './Reicon.svelte';
   import { ApiError } from '../lib/api';
   import { creatableItems, exactMatchCommands, layoutUi, navigationItems, type CreatableItem, type SearchItem } from '../lib/layoutApi';
+  import { page } from '../lib/page.svelte';
   import { router } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
   import { notify } from '../lib/toast.svelte';
@@ -88,12 +89,47 @@
     return Object.entries(g);
   });
 
-  /** `window.currentPageSearchItems`: the sections of the open page. */
+  /** `window.currentPageSearchItems`: the current page's sidebar items, then its visible sections. */
   function currentPageItems(): PageItem[] {
     const out: PageItem[] = [];
+    const seen = new Set<string>();
+    const sidebarPaths = new Set<string>();
+    const toPath = (href: string) => {
+      try {
+        const url = new URL(href, window.location.href);
+        return url.pathname + url.hash;
+      } catch {
+        return href;
+      }
+    };
+    const pushNav = (label: string, breadcrumb: string, href: string) => {
+      if (!label || !href || seen.has(href)) return;
+      seen.add(href);
+      sidebarPaths.add(toPath(href));
+      out.push({ label, breadcrumb, search_text: `${label} ${breadcrumb}`, href });
+    };
+
+    const nav = page.navContext;
+    if (nav) {
+      for (const group of nav.groups) {
+        for (const item of group) {
+          if (item.disabled) continue;
+          pushNav(item.label, nav.label, item.href);
+          const baseHref = item.href.split('#')[0];
+          for (const child of item.children ?? []) {
+            pushNav(child.label, item.label, `${baseHref}#${child.id}`);
+          }
+          for (const sub of item.links ?? []) {
+            pushNav(sub.label, item.label, sub.href);
+          }
+        }
+      }
+    }
+
     const selector = ':scope > header :is(h1, h2, h3), :scope > .application-settings-section-header :is(h1, h2, h3)';
     document.querySelectorAll<HTMLElement>('.application-settings-section').forEach((section, index) => {
       if (section.closest('[role=dialog], .command-palette') || section.getClientRects().length === 0) return;
+      if (section.id && sidebarPaths.has(`${window.location.pathname}#${section.id}`)) return;
       const label = (section.dataset.settingsSectionTitle ?? section.querySelector(selector)?.textContent ?? '').replace(/\s+/g, ' ').trim();
       if (!label) return;
       out.push({ label, breadcrumb: 'Section', search_text: `${label} section`, href: `section-${index}`, element: section });
@@ -197,6 +233,26 @@
     if (item.element) {
       if (item.element.id) history.replaceState(null, '', `#${item.element.id}`);
       item.element.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    if (!item.href) return;
+    try {
+      const url = new URL(item.href, window.location.href);
+      if (url.pathname === window.location.pathname && url.hash.length > 1) {
+        const target = document.getElementById(decodeURIComponent(url.hash.slice(1)));
+        if (target) {
+          history.replaceState(null, '', url.hash);
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+      }
+      router.go(`${url.pathname}${url.search}${url.hash}`);
+      if (url.hash.length > 1) {
+        const id = decodeURIComponent(url.hash.slice(1));
+        setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 100);
+      }
+    } catch {
+      router.go(item.href);
     }
   }
 

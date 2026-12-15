@@ -21,6 +21,8 @@
       isOwner: session.isOwner,
       isInstanceAdmin: session.isInstanceAdmin,
       teamWide: session.coversWholeTeam,
+      canReadProjectVariables: session.canReadProjectVariables,
+      canReadEnvironmentVariables: session.canReadEnvironmentVariables,
       isCloud: session.info?.features.cloud,
       pluginSettings: pluginNav.settings,
       pluginTeam: pluginNav.team,

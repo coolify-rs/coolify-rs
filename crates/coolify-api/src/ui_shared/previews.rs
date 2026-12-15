@@ -13,6 +13,7 @@ use coolify_db::application_ops::{self as ops, NewPreview};
 use coolify_db::applications::{self as apps, ApplicationRow};
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::domains;
 use coolify_jobs::applications::ops::{
     compose_service_names, generated_preview_domain, normalized_domains, preview_fqdn,
@@ -106,16 +107,16 @@ async fn application(
         .ok_or(super::NOT_FOUND)
 }
 
-/// `$this->authorize('update' | 'deploy' | 'delete', $this->application)`: all three ask for an
-/// admin of the application's team.
-async fn admin_application(
+/// `$this->authorize('update' | 'deploy' | 'delete', $this->application)`.
+async fn authorize_application(
     state: &AppState,
     ctx: &AuthCtx,
     kind: &str,
     uuid: &str,
+    level: AccessLevel,
 ) -> Result<ApplicationRow, ApiError> {
     let a = application(state, ctx, kind, uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(level, &a) {
         return Err(ApiError::Unauthorized);
     }
     Ok(a)
@@ -431,7 +432,9 @@ async fn index(
     };
     let additional = ops::additional_networks(&state.db, a.id).await?.len();
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_app(AccessLevel::Write, &a),
+        "can_deploy": ctx.can_app(AccessLevel::Deploy, &a),
+        "can_delete": ctx.can_app(AccessLevel::Delete, &a),
         "git_based": git_based(&a),
         "is_github_app_source": a.str("source_type") == Some(GITHUB_APP),
         "is_compose": is_compose(&a),
@@ -456,7 +459,7 @@ async fn save_settings(
     Path((kind, uuid)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let enabled = body
         .get("enabled")
         .and_then(Value::as_bool)
@@ -532,7 +535,7 @@ async fn save_template(
     Path((kind, uuid)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let template = body_text(&body, "template");
     if template.trim().is_empty() {
         return Ok(toast("The preview url template field is required."));
@@ -546,7 +549,7 @@ async fn reset_template(
     Extension(ctx): Extension<AuthCtx>,
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     store_template(&state, &a, "{{pr_id}}.{{domain}}").await
 }
 
@@ -556,7 +559,7 @@ async fn load_prs(
     Extension(ctx): Extension<AuthCtx>,
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let source = match (a.str("source_type"), a.int("source_id")) {
         (Some(GITHUB_APP), Some(id)) => coolify_jobs::github::source_by_id(&state.db, id).await?,
         _ => None,
@@ -881,7 +884,7 @@ async fn add(
     Path((kind, uuid)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let Some(pr) = body_pull_request(&body) else {
         return Err(ApiError::Internal);
     };
@@ -944,7 +947,13 @@ async fn deploy(
     Path((kind, uuid)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let add_first = body.get("add").and_then(Value::as_bool).unwrap_or(false);
+    let level = if add_first {
+        AccessLevel::Write
+    } else {
+        AccessLevel::Deploy
+    };
+    let a = authorize_application(&state, &ctx, &kind, &uuid, level).await?;
     let Some(pr) = body_pull_request(&body) else {
         return Err(ApiError::Internal);
     };
@@ -953,7 +962,7 @@ async fn deploy(
     if let Some(message) = preview_input_error(html_url, tag) {
         return Ok(toast(message));
     }
-    if body.get("add").and_then(Value::as_bool).unwrap_or(false)
+    if add_first
         && let Err(failure) = add_preview(&state, &ctx, &meta, &a, pr, html_url, tag).await?
     {
         return Ok(failure);
@@ -971,7 +980,7 @@ async fn force_deploy_without_cache(
     Extension(ctx): Extension<AuthCtx>,
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Deploy).await?;
     let found = ops::preview(&state.db, a.id, pr).await?;
     let tag = if is_docker_image(&a) {
         found
@@ -991,7 +1000,7 @@ async fn add_docker_image_preview(
     Path((kind, uuid)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     // `validateOnly('manualPullRequestId')`: outside a `try`, so a message under the field.
     let raw = body_text(&body, "pull_request_id").trim();
     let pr = if raw.is_empty() {
@@ -1045,7 +1054,7 @@ async fn stop(
     meta: Meta,
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Deploy).await?;
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     if let Err(message) = jobs.stop_preview_deployment(&a, pr).await {
         return Ok(toast(message));
@@ -1083,7 +1092,7 @@ async fn destroy(
     meta: Meta,
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Delete).await?;
     let Some(preview) = ops::preview(&state.db, a.id, pr).await? else {
         return Ok(toast("Preview not found."));
     };
@@ -1117,7 +1126,7 @@ async fn save_tag(
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let preview = preview_of(&state, &a, pr).await?;
     let tag = body.get("tag").and_then(Value::as_str);
     // `validateOnly("previewDockerTags.{$preview->id}")` (v4.7.7) inside the `try`: a toast.
@@ -1310,7 +1319,7 @@ async fn domain_add(
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let preview = preview_of(&state, &a, pr).await?;
     let service = body
         .get("service")
@@ -1409,7 +1418,7 @@ async fn domain_generate(
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let preview = preview_of(&state, &a, pr).await?;
     if is_compose(&a) {
         let mut rows = rows_of(&a, &preview);
@@ -1454,7 +1463,7 @@ async fn domain_update(
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let preview = preview_of(&state, &a, pr).await?;
     let old_url = body_text(&body, "old_url");
     let service = body
@@ -1510,7 +1519,7 @@ async fn domain_remove(
     Path((kind, uuid, pr)): Path<(String, String, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let a = admin_application(&state, &ctx, &kind, &uuid).await?;
+    let a = authorize_application(&state, &ctx, &kind, &uuid, AccessLevel::Write).await?;
     let preview = preview_of(&state, &a, pr).await?;
     let key = body_text(&body, "key");
     let mut rows = rows_of(&a, &preview);

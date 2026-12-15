@@ -17,6 +17,7 @@ use coolify_db::compose::NewEnv;
 use coolify_db::records::Record;
 use coolify_db::servers::ColumnValue;
 use coolify_db::services::{self as svc, NewService, ServiceRow, SubKind, SubRow};
+use coolify_domain::grants::AccessLevel;
 use coolify_domain::naming::strip_tags;
 use coolify_jobs::compose_parser::domains::get_fqdn_without_port;
 use coolify_jobs::services::templates;
@@ -125,9 +126,13 @@ pub(crate) fn jobs_of(state: &AppState) -> Result<&coolify_jobs::Jobs, ApiError>
     state.jobs.as_ref().ok_or(ApiError::NotPorted)
 }
 
-/// `$this->authorize('update', $service)` and the other admin abilities of `ServicePolicy`.
-pub(crate) fn require_admin(ctx: &AuthCtx) -> Result<(), ApiError> {
-    if ctx.is_team_admin() {
+/// `$this->authorize($ability, $service)` (`ServicePolicy`).
+pub(crate) fn require_service(
+    ctx: &AuthCtx,
+    s: &ServiceRow,
+    level: AccessLevel,
+) -> Result<(), ApiError> {
+    if ctx.can_service(level, s) {
         Ok(())
     } else {
         Err(ApiError::Unauthorized)
@@ -422,13 +427,12 @@ async fn fields_for(
     rows: &[(Record, Option<String>)],
 ) -> Result<Vec<StackField>, ApiError> {
     let _ = state;
-    let _ = s;
     let image = |r: &SubRow| r.str("image").unwrap_or_default().to_owned();
     Ok(stack_fields(
         &apps.iter().map(image).collect::<Vec<_>>(),
         &databases.iter().map(image).collect::<Vec<_>>(),
         rows,
-        !ctx.is_team_admin(),
+        !ctx.can_service(AccessLevel::ReadSensitive, s),
     ))
 }
 
@@ -443,6 +447,10 @@ pub async fn page(
     let databases = subs_by_id(&state, SubKind::Database, s.id).await?;
     let rows = env_values(&state, s.id).await?;
     let fields = fields_for(&state, &ctx, &s, &apps, &databases, &rows).await?;
+    let can_update = ctx.can_service(AccessLevel::Write, &s);
+    let can_deploy = ctx.can_service(AccessLevel::Deploy, &s);
+    let can_delete = ctx.can_service(AccessLevel::Delete, &s);
+    let can_sensitive = ctx.can_service(AccessLevel::ReadSensitive, &s);
     let admin = ctx.is_team_admin();
     let status = crate::routes::services::status_of(&state, &s).await?;
     let functional = match s.server_id() {
@@ -451,14 +459,15 @@ pub async fn page(
             .is_some_and(|srv| server_functional(&srv)),
         None => false,
     };
-    let jobs = jobs_of(&state)?;
     // `isConfigurationChanged()`, with `!is_null($resource->config_hash)`.
     let saved = s.str("config_hash");
-    let changed = saved.is_some()
-        && jobs
+    let changed = match (saved, state.jobs.as_ref()) {
+        (Some(saved), Some(jobs)) => jobs
             .service_configuration_hash(&s)
             .await
-            .is_ok_and(|h| Some(h.as_str()) != saved);
+            .is_ok_and(|h| h != saved),
+        _ => false,
+    };
     let activity = svc::latest_activity_with_id(&state.db, &s.uuid)
         .await?
         .map(|(id, props, description)| {
@@ -478,8 +487,8 @@ pub async fn page(
             "compose_parsing_version": raw("compose_parsing_version"),
             "connect_to_docker_network": s.bool("connect_to_docker_network"),
             "is_container_label_escape_enabled": s.bool("is_container_label_escape_enabled"),
-            "docker_compose_raw": if admin { raw("docker_compose_raw") } else { Value::Null },
-            "docker_compose": if admin {
+            "docker_compose_raw": if can_sensitive { raw("docker_compose_raw") } else { Value::Null },
+            "docker_compose": if can_sensitive {
                 json!(redact_locked(s.str("docker_compose"), &rows))
             } else {
                 Value::Null
@@ -494,9 +503,11 @@ pub async fn page(
         "server_functional": functional,
         "configuration_changed": changed,
         "activity": activity,
-        "can_update": admin,
+        "can_update": can_update,
+        "can_deploy": can_deploy,
+        "can_delete": can_delete,
         "can_access_terminal": admin,
-        "is_password_hidden": !admin,
+        "is_password_hidden": !can_sensitive,
         "fields": fields.iter().map(StackField::to_json).collect::<Vec<_>>(),
         "applications": apps.iter().map(sub_json).collect::<Vec<_>>(),
         "databases": databases.iter().map(sub_json).collect::<Vec<_>>(),
@@ -659,7 +670,7 @@ pub async fn submit(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let mut body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     // The form sends an empty description; it passes the rules as empty and is stored as sent.
     let description = body
@@ -817,7 +828,7 @@ pub async fn save_network(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let connect = body
         .get("connect_to_docker_network")
@@ -842,9 +853,7 @@ pub async fn validate_compose(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     // `$this->authorize('update', $this->service)` (v4.7): the validation runs a command on the server.
-    if !ctx.is_team_admin() {
-        return Err(ApiError::Unauthorized);
-    }
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let compose = body
         .get("docker_compose_raw")
@@ -865,7 +874,7 @@ pub async fn save_label_escape(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let enabled = body
         .get("enabled")
@@ -892,7 +901,7 @@ pub async fn action(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Deploy)?;
     let jobs = jobs_of(&state)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let running = svc::has_running_start(&state.db, &s.uuid).await?;

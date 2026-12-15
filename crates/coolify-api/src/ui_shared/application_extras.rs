@@ -10,6 +10,7 @@ use base64::Engine as _;
 use coolify_db::applications as apps;
 use coolify_db::resource_ops as ops;
 use coolify_db::servers::{self, ColumnValue};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::queue::{QueueOptions, Queued, validate_commit};
 use coolify_jobs::server::ServerInfo;
 use coolify_jobs::server_ops::install::gather_server_metadata;
@@ -57,7 +58,7 @@ async fn rollback_image(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Deploy, &res) {
         return Err(ApiError::Unauthorized);
     }
     let commit = body
@@ -122,7 +123,7 @@ async fn refresh_gpus(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
@@ -183,7 +184,7 @@ async fn swarm_show(
         .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "swarm_replicas": res.int("swarm_replicas"),
         "swarm_placement_constraints": constraints,
         "is_swarm_only_worker_nodes": res.setting_bool("is_swarm_only_worker_nodes"),
@@ -199,7 +200,7 @@ async fn swarm_save(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     // `#[Validate('required')] public int $swarmReplicas`: Livewire casts the input to an int.

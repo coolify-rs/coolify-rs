@@ -15,10 +15,11 @@
     variable,
     scopeLabel,
     canUpdate,
+    canViewSensitive,
     connectLink,
     order,
     onchange,
-  }: { variable: SharedVariable; scopeLabel: string; canUpdate: boolean; connectLink: string; order: number; onchange: () => void } = $props();
+  }: { variable: SharedVariable; scopeLabel: string; canUpdate: boolean; canViewSensitive?: boolean; connectLink: string; order: number; onchange: () => void } = $props();
 
   let open = $state(false);
   let loaded = $state(false);
@@ -32,7 +33,7 @@
   let initial = $state('');
 
   const locked = $derived(variable.is_shown_once);
-  const hidden = $derived(!canUpdate);
+  const hidden = $derived(!(canViewSensitive ?? canUpdate));
   const canEditValue = $derived(canUpdate && !locked);
   const snapshot = () => JSON.stringify([key, comment, value, multiline]);
   const dirty = $derived(loaded && snapshot() !== initial);
