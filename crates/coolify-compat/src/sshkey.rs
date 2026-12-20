@@ -39,16 +39,18 @@ pub enum KeyKind {
 /// `generateSSHKey()`: Ed25519 in OpenSSH format, RSA in PKCS#1 PEM. RSA keys get 4096 bits
 /// (v4.7): GitHub rejects new RSA SSH keys smaller than 3072 bits.
 pub fn generate(kind: KeyKind) -> Option<String> {
-    let mut rng = rand::rngs::OsRng;
     match kind {
-        KeyKind::Ed25519 => PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
-            .ok()?
-            .to_openssh(ssh_key::LineEnding::LF)
-            .ok()
-            .map(|pem| pem.to_string()),
+        KeyKind::Ed25519 => PrivateKey::random(
+            &mut ssh_key::rand_core::UnwrapErr(ssh_key::getrandom::SysRng),
+            ssh_key::Algorithm::Ed25519,
+        )
+        .ok()?
+        .to_openssh(ssh_key::LineEnding::LF)
+        .ok()
+        .map(|pem| pem.to_string()),
         KeyKind::Rsa | KeyKind::Rsa4096 => {
             use rsa::pkcs1::EncodeRsaPrivateKey;
-            rsa::RsaPrivateKey::new(&mut rng, 4096)
+            rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 4096)
                 .ok()?
                 .to_pkcs1_pem(rsa::pkcs8::LineEnding::LF)
                 .ok()
@@ -114,7 +116,7 @@ pub fn validation_error(private_key: &str, strict: bool) -> Option<&'static str>
 }
 
 fn rsa_bits(key: &RsaPublicKey) -> usize {
-    let bytes = key.n.as_positive_bytes().unwrap_or_default();
+    let bytes = key.n().as_bytes();
     match bytes.first() {
         Some(first) => bytes.len() * 8 - first.leading_zeros() as usize,
         None => 0,
@@ -174,9 +176,9 @@ pub fn inspect(private_key: &str) -> Option<KeyInfo> {
 
 fn rsa_key_data(key: &rsa::RsaPrivateKey) -> Option<KeyData> {
     key.validate().ok()?;
-    let e = Mpint::from_positive_bytes(&key.e().to_bytes_be()).ok()?;
-    let n = Mpint::from_positive_bytes(&key.n().to_bytes_be()).ok()?;
-    Some(KeyData::Rsa(RsaPublicKey { e, n }))
+    let e = Mpint::from_bytes(&key.e().to_bytes_be()).ok()?;
+    let n = Mpint::from_bytes(&key.n().to_bytes_be()).ok()?;
+    Some(KeyData::Rsa(RsaPublicKey::new(e, n).ok()?))
 }
 
 #[cfg(test)]
