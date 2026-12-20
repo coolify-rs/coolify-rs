@@ -19,30 +19,9 @@ pub(crate) fn hrtime() -> i64 {
     Utc::now().timestamp_nanos_opt().unwrap_or_default()
 }
 
-/// `Str::slug($title)` for the label values (ASCII transliteration is not ported:
-/// non-ASCII letters are kept, lowercased).
+/// `Str::slug($title)` for the label values.
 pub fn slug(title: &str) -> String {
-    let mut s = title.replace('_', "-");
-    s = s.replace('@', "-at-");
-    let lowered = s.to_lowercase();
-    let kept: String = lowered
-        .chars()
-        .filter(|c| *c == '-' || c.is_alphanumeric() || c.is_whitespace())
-        .collect();
-    let mut out = String::new();
-    let mut sep = false;
-    for c in kept.chars() {
-        if c == '-' || c.is_whitespace() {
-            sep = true;
-        } else {
-            if sep && !out.is_empty() {
-                out.push('-');
-            }
-            sep = false;
-            out.push(c);
-        }
-    }
-    out
+    crate::slug::slug(title)
 }
 
 /// `coolifyHelperImage():getHelperVersion()` (`config/constants.php`).

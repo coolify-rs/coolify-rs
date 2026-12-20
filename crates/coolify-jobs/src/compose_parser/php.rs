@@ -312,7 +312,7 @@ pub fn upper(s: &str) -> String {
     s.to_uppercase()
 }
 
-/// `Str::slug($title)` (ASCII transliteration is not ported: other letters are kept, lowercased).
+/// `Str::slug($title)` (ASCII transliteration is ported by `coolify_jobs::slug`).
 pub fn slug(title: &str) -> String {
     crate::databases::slug(title)
 }

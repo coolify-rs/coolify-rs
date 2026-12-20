@@ -847,7 +847,7 @@ async fn regenerating_certificates_replaces_the_database_certificate() {
     .unwrap();
     sqlx::query(
         "INSERT INTO ssl_certificates (ssl_certificate, ssl_private_key, server_id, valid_until, is_ca_certificate, common_name, subject_alternative_names, resource_type, resource_id) \
-         VALUES ('old', 'old', 1, now() + interval '3 days', false, 'pg-uuid', '[]', 'App\\Models\\StandalonePostgresql', 1)",
+         VALUES ('old', 'old', 1, now() + interval '3 days', false, 'db.example.test', '[\"DNS:db.example.test\",\"DNS:replica.example.test\"]', 'App\\Models\\StandalonePostgresql', 1)",
     )
     .execute(db.pool())
     .await
@@ -855,14 +855,24 @@ async fn regenerating_certificates_replaces_the_database_certificate() {
     jobs.regenerate_ssl_certificates(Some(1), None, false)
         .await
         .unwrap();
-    let (stored, days): (String, f64) = sqlx::query_as(
-        "SELECT ssl_certificate, extract(epoch FROM valid_until - now())::float8 / 86400 FROM ssl_certificates \
-         WHERE is_ca_certificate = false AND resource_id = 1",
+    let (stored, days, common_name, names): (String, f64, String, String) = sqlx::query_as(
+        "SELECT ssl_certificate, extract(epoch FROM valid_until - now())::float8 / 86400, common_name, subject_alternative_names::text \
+         FROM ssl_certificates WHERE is_ca_certificate = false AND resource_id = 1",
     )
     .fetch_one(db.pool())
     .await
     .unwrap();
     assert_ne!(stored, "old");
+    assert_eq!(common_name, "db.example.test");
+    let names: serde_json::Value = serde_json::from_str(&names).unwrap();
+    assert_eq!(
+        names,
+        serde_json::json!([
+            "DNS:db.example.test",
+            "DNS:replica.example.test",
+            "IP:10.0.0.1"
+        ])
+    );
     assert!(
         enc.decrypt_string(&stored)
             .unwrap()
