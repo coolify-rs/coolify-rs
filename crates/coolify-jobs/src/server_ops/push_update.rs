@@ -23,6 +23,12 @@ const RECOVERY_MARGIN: f64 = 5.0;
 /// A container of the push as `docker container inspect` shows it. `None` for one Coolify does not
 /// manage, or a one-off: `handle()` skips those. A database's uuid is its compose service.
 pub fn inspect_shape(container: &Value) -> Option<Value> {
+    inspect_shape_for(container, false)
+}
+
+/// The push shape for a Swarm server also carries `Spec.Labels` and `Spec.Name`, which the
+/// application status code reads on a Swarm instead of `Config.Labels`.
+pub fn inspect_shape_for(container: &Value, swarm: bool) -> Option<Value> {
     let mut labels = container
         .get("labels")
         .and_then(Value::as_object)
@@ -51,12 +57,16 @@ pub fn inspect_shape(container: &Value) -> Option<Value> {
     if let Some(health) = container.get("health_status").and_then(Value::as_str) {
         state["Health"] = json!({"Status": health});
     }
-    Some(json!({
+    let mut shape = json!({
         "Name": format!("/{name}"),
         "RestartCount": container.get("restart_count").and_then(Value::as_i64).unwrap_or(0),
         "State": state,
-        "Config": {"Labels": labels},
-    }))
+        "Config": {"Labels": labels.clone()},
+    });
+    if swarm {
+        shape["Spec"] = json!({"Name": name, "Labels": labels});
+    }
+    Some(shape)
 }
 
 /// `isRunning()`.
@@ -225,7 +235,11 @@ pub async fn push_server_update(jobs: &Jobs, server_id: i64, data: Value) -> Res
     if containers.is_empty() && !complete {
         return Ok(());
     }
-    let inspected: Vec<Value> = containers.iter().filter_map(inspect_shape).collect();
+    let swarm = srv.info.is_swarm();
+    let inspected: Vec<Value> = containers
+        .iter()
+        .filter_map(|c| inspect_shape_for(c, swarm))
+        .collect();
     let snapshot = Snapshot {
         complete,
         query_may_have_failed: false,
@@ -234,8 +248,23 @@ pub async fn push_server_update(jobs: &Jobs, server_id: i64, data: Value) -> Res
     let applications = apps::list_for_server(&db, server_id)
         .await
         .map_err(|e| e.to_string())?;
-    jobs.apply_application_containers(&applications, &inspected, snapshot, false)
-        .await;
+    // An application with additional servers goes through `ComplexStatusCheck`, as in polling.
+    let mut simple = Vec::with_capacity(applications.len());
+    let mut complex = Vec::new();
+    for a in applications {
+        let additional = coolify_db::application_ops::additional_networks(&db, a.id)
+            .await
+            .unwrap_or_default();
+        if additional.is_empty() {
+            simple.push(a);
+        } else {
+            complex.push((a, additional));
+        }
+    }
+    if !simple.is_empty() {
+        jobs.apply_application_containers(&simple, &inspected, snapshot, swarm)
+            .await;
+    }
     let databases = dbs::list_for_server(&db, server_id)
         .await
         .map_err(|e| e.to_string())?
@@ -253,6 +282,9 @@ pub async fn push_server_update(jobs: &Jobs, server_id: i64, data: Value) -> Res
         .await
         .map_err(|e| e.to_string())?;
     jobs.apply_service_containers(&services, &inspected).await;
+    for (application, additional) in complex {
+        jobs.complex_status_check(&application, &additional).await;
+    }
     // `NotifyResourceStoppedJob::upResourceIds()` before the statuses change and
     // `dispatchForStopped()` after: each `apply_*_containers` above does both for its resources.
     // `checkLogDrainContainer()`
@@ -337,5 +369,16 @@ mod tests {
                 .get("coolify.databaseUuid")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_swarm_container_keeps_its_service_labels_under_spec() {
+        let c = json!({"name": "web", "state": "running",
+            "labels": {"coolify.managed": "true", "coolify.applicationUuid": "app",
+                "coolify.serviceName": "web"}});
+        let swarm = inspect_shape_for(&c, true).unwrap();
+        assert_eq!(swarm["Spec"]["Labels"]["coolify.serviceName"], "web");
+        assert_eq!(swarm["Spec"]["Name"], "web");
+        assert!(inspect_shape_for(&c, false).unwrap().get("Spec").is_none());
     }
 }

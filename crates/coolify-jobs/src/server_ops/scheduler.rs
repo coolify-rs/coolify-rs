@@ -98,6 +98,16 @@ fn has_cloud_resource(row: &ServerRow) -> bool {
 /// `ServerManagerJob::SERVER_BATCH_SIZE`: servers loaded and processed at a time.
 const SERVER_BATCH_SIZE: usize = 500;
 
+/// The `ServerManagerJob` conditions before it dispatches `ServerCheckJob`/`GetContainersStatus`:
+/// placeholder IPs, build servers and Swarm workers have no containers to sync, and a live
+/// Sentinel already pushes them. The scheduler itself is the other gate.
+pub fn polls_server_containers(info: &crate::server::ServerInfo, sentinel_live: bool) -> bool {
+    !info.has_placeholder_ip()
+        && !info.is_build_server()
+        && info.setting_bool("is_swarm_worker") != Some(true)
+        && !sentinel_live
+}
+
 /// `ServerManagerJob::handle`, one run. The servers are loaded in batches by id, with their
 /// settings but without `patch_check_result`.
 pub async fn server_manager_tick(jobs: &Jobs, at: DateTime<Utc>) -> Result<(), String> {
@@ -266,6 +276,23 @@ fn server_manager_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ServerInfo;
+    use serde_json::Map;
+
+    fn server_info(ip: &str, settings: Map<String, Value>) -> ServerInfo {
+        ServerInfo {
+            id: 1,
+            team_id: 1,
+            uuid: "srv".into(),
+            ip: ip.into(),
+            user: "root".into(),
+            port: 22,
+            private_key_id: None,
+            settings,
+            transferred: false,
+            unreachable_count: 0,
+        }
+    }
 
     #[test]
     fn crc() {
@@ -278,5 +305,40 @@ mod tests {
         assert_eq!(backoff_interval(5), 3);
         assert_eq!(backoff_interval(11), 6);
         assert_eq!(backoff_interval(12), 12);
+    }
+
+    #[test]
+    fn status_polling_skips_build_swarm_worker_placeholder_and_live_sentinel() {
+        let mut settings = Map::new();
+        assert!(polls_server_containers(
+            &server_info("10.0.0.1", settings.clone()),
+            false
+        ));
+        assert!(!polls_server_containers(
+            &server_info("10.0.0.1", settings.clone()),
+            true
+        ));
+        assert!(!polls_server_containers(
+            &server_info("1.2.3.4", settings.clone()),
+            false
+        ));
+
+        settings.insert("server_role".into(), Value::String("build".into()));
+        assert!(!polls_server_containers(
+            &server_info("10.0.0.1", settings.clone()),
+            false
+        ));
+        let _ = settings.remove("server_role");
+        settings.insert("is_swarm_worker".into(), Value::Bool(true));
+        assert!(!polls_server_containers(
+            &server_info("10.0.0.1", settings.clone()),
+            false
+        ));
+        let _ = settings.remove("is_swarm_worker");
+        settings.insert("is_swarm_manager".into(), Value::Bool(true));
+        assert!(polls_server_containers(
+            &server_info("10.0.0.1", settings),
+            false
+        ));
     }
 }

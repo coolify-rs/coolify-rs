@@ -482,7 +482,7 @@ fn parse(s: Option<&str>) -> Option<DateTime<FixedOffset>> {
     s.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
 }
 
-/// `runCheck`: status, message, error. GitHub, Cloudflare and S3 calls are not ported, so those
+/// `runCheck`: status, message, error. GitHub App and Cloudflare calls are not ported, so those
 /// steps stay `action` with the reason in the error.
 async fn run_check(
     state: &AppState,
@@ -601,11 +601,62 @@ async fn run_check(
             }
         }
         "domain" => check_domain(state, server_id, &subject).await,
-        "s3_storage" => done(
-            "action",
-            "This instance cannot use the S3 storage.".into(),
-            None,
-        ),
+        "s3_storage" => {
+            // Checklist metadata may outlive the storage's membership in this team.
+            let storage = sqlx::query_scalar::<_, String>(
+                "SELECT row_to_json(s)::text FROM s3_storages s \
+                 JOIN servers srv ON srv.team_id = s.team_id \
+                 WHERE srv.id = $1 AND s.uuid = $2 LIMIT 1",
+            )
+            .bind(server_id)
+            .bind(&subject)
+            .fetch_optional(state.db.pool())
+            .await;
+            let failure = |error| {
+                done(
+                    "action",
+                    "This instance cannot use the S3 storage.".into(),
+                    Some(error),
+                )
+            };
+            let raw = match storage {
+                Ok(Some(raw)) => raw,
+                Ok(None) => {
+                    return done(
+                        "unchecked",
+                        "The S3 storage does not exist on this instance anymore.".into(),
+                        None,
+                    );
+                }
+                Err(e) => return failure(db_error(e)),
+            };
+            let Ok(row) = serde_json::from_str::<coolify_db::records::Record>(&raw) else {
+                return failure("The S3 storage cannot be read.".into());
+            };
+            let Some(jobs) = state.jobs.as_ref() else {
+                return failure("Remote execution is not configured.".into());
+            };
+            if let Err(e) = jobs.test_s3_connection(&row).await {
+                return failure(e);
+            }
+            let usable = sqlx::query_scalar::<_, bool>(
+                "SELECT s.is_usable FROM s3_storages s JOIN servers srv ON srv.team_id = s.team_id \
+                 WHERE srv.id = $1 AND s.id = $2",
+            )
+            .bind(server_id)
+            .bind(coolify_db::database_parts::id_of(&row))
+            .fetch_optional(state.db.pool())
+            .await;
+            match usable {
+                Ok(Some(true)) => done("ok", "This instance can use the S3 storage.".into(), None),
+                Ok(_) => done(
+                    "action",
+                    "This instance cannot use the S3 storage.".into(),
+                    None,
+                ),
+                Err(e) => failure(db_error(e)),
+            }
+        }
         "git_source" => {
             let rows = query_rows(state, "SELECT a.source_type, COALESCE(gh.name, gl.name) AS name, COALESCE(gh.is_system_wide, gl.is_system_wide) AS system_wide FROM applications a LEFT JOIN github_apps gh ON a.source_type = 'App\\Models\\GithubApp' AND gh.id = a.source_id LEFT JOIN gitlab_apps gl ON a.source_type = 'App\\Models\\GitlabApp' AND gl.id = a.source_id WHERE a.uuid = (SELECT uuid FROM applications WHERE id = $1)", item_app_id(state, &subject).await).await.unwrap_or_default();
             match rows.first().filter(|r| !r["name"].is_null()) {
