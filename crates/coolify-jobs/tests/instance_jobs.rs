@@ -789,6 +789,79 @@ async fn cdn_jobs_use_a_local_fake() {
 }
 
 #[tokio::test]
+async fn update_checks_use_the_version_file_of_the_channel() {
+    let endpoint = Endpoint::default();
+    let port = endpoint.start().await;
+    endpoint.reply(
+        "/channels.json",
+        r#"{
+            "preview": {"coolify": {"version": "4.1.0-beta.1"}, "helper": {"version": "9.0.1"}},
+            "nightly": {"coolify": {"version": "4.1.0-beta.2"}, "helper": {"version": "9.0.2"}}
+        }"#,
+    );
+    endpoint.reply(
+        "/stable-only.json",
+        r#"{"coolify": {"v4": {"version": "9.9.9"}, "helper": {"version": "9.0.0"}}}"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let t = TestDb::new(SEED).await;
+    let remote =
+        coolify_remote::Remote::new(coolify_remote::RemoteConfig::new(dir.path())).unwrap();
+    let jobs = Jobs::new(t.db.clone(), remote, None);
+    jobs.set_version("4.0.0".to_owned());
+    sqlx::query("UPDATE instance_settings SET update_channel = 'preview' WHERE id = 0")
+        .execute(t.db.pool())
+        .await
+        .unwrap();
+    let helper_version = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT COALESCE(helper_version, '') FROM instance_settings WHERE id = 0",
+        )
+        .fetch_one(t.db.pool())
+        .await
+        .unwrap()
+    };
+
+    // A channel file without a stable block selects the followed channel and its helper.
+    let versions =
+        kernel::refresh_versions_from(&jobs, &format!("{base}/channels.json"), dir.path(), 1)
+            .await
+            .unwrap();
+    assert_eq!(versions["preview"]["coolify"]["version"], "4.1.0-beta.1");
+    assert_eq!(helper_version().await, "9.0.1");
+
+    // A channel file served older than the cached one keeps the cached file.
+    let cached = json!({
+        "preview": {"coolify": {"version": "4.1.0-beta.9"}},
+        "stable": {"coolify": {"version": "4.0.0"}},
+    });
+    std::fs::write(
+        dir.path().join("versions.json"),
+        serde_json::to_string(&cached).unwrap(),
+    )
+    .unwrap();
+    let kept =
+        kernel::refresh_versions_from(&jobs, &format!("{base}/channels.json"), dir.path(), 1)
+            .await
+            .unwrap();
+    assert_eq!(kept["preview"]["coolify"]["version"], "4.1.0-beta.9");
+    let on_disk: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("versions.json")).unwrap())
+            .unwrap();
+    assert_eq!(on_disk["preview"]["coolify"]["version"], "4.1.0-beta.9");
+
+    // The stable-only legacy format still works.
+    let legacy =
+        kernel::refresh_versions_from(&jobs, &format!("{base}/stable-only.json"), dir.path(), 1)
+            .await
+            .unwrap();
+    assert_eq!(legacy["coolify"]["v4"]["version"], "9.9.9");
+    assert_eq!(helper_version().await, "9.0.1");
+    assert!(endpoint.bodies().iter().all(|(p, _)| p.starts_with('/')));
+}
+
+#[tokio::test]
 async fn a_task_notifies_for_applications_and_services() {
     let (t, jobs, endpoint, _dir) = setup().await;
     let db = &t.db;
