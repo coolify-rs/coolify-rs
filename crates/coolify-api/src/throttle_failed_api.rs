@@ -195,6 +195,13 @@ fn blocked_response(retry_after: u64) -> Response {
 
 /// The middleware. It wraps every route, as upstream's global middleware does.
 pub async fn middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if req
+        .extensions()
+        .get::<crate::mcp::rest_bridge::McpRestBridge>()
+        .is_some()
+    {
+        return next.run(req).await;
+    }
     let limit = state.failed_api_requests.limit;
     let path = req.uri().path().to_owned();
     if limit <= 0 || !is_throttled_path(&path) {
