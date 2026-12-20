@@ -1010,3 +1010,71 @@ async fn pull_request_compose_file_parse_keeps_application_rows() {
     }
     tdb.drop_db().await;
 }
+
+/// A queued deployment cannot start with a registry image name or tag that the shell would
+/// reject. `validateDockerRegistryImageConfiguration()` therefore runs before the queue row is
+/// inserted, so the API answers an error instead of "Deployment queued."
+#[tokio::test]
+async fn queue_refuses_invalid_registry_image_before_enqueueing() {
+    use coolify_jobs::applications::queue::QueueOptions;
+    let enc = Encrypter::new(APP_KEY).unwrap();
+    let (tdb, jobs, app_id, _) = seed_reference(&enc).await;
+    let cases = [
+        (
+            Some("Acme/App"),
+            Some("latest"),
+            None,
+            "Docker registry image name contains invalid characters.",
+        ),
+        (
+            Some("acme/app"),
+            Some("latest $(id)"),
+            None,
+            "Docker registry image tag contains invalid characters.",
+        ),
+        (
+            Some("acme/app"),
+            Some("latest"),
+            Some(".pr"),
+            "Docker registry preview image tag contains invalid characters.",
+        ),
+    ];
+    for (i, (name, tag, preview_tag, expected)) in cases.into_iter().enumerate() {
+        sqlx::query(
+            "UPDATE applications SET docker_registry_image_name = $1, docker_registry_image_tag = $2 WHERE id = $3",
+        )
+        .bind(name)
+        .bind(tag)
+        .bind(app_id)
+        .execute(tdb.db.pool())
+        .await
+        .unwrap();
+        let a = coolify_db::applications::find_by_id(&tdb.db, app_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let uuid = format!("invalid-image-{i}");
+        let err = jobs
+            .queue_application_deployment(
+                &a,
+                &uuid,
+                QueueOptions {
+                    docker_registry_image_tag: preview_tag.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, expected);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM application_deployment_queues WHERE application_id = $1 AND deployment_uuid = $2",
+        )
+        .bind(app_id.to_string())
+        .bind(&uuid)
+        .fetch_one(tdb.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "case {i} must not insert a queue row");
+    }
+    tdb.drop_db().await;
+}

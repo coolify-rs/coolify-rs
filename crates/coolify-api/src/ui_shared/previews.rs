@@ -704,6 +704,12 @@ async fn generate_compose(
     preview: &Record,
     keep: bool,
 ) -> Result<(), ApiError> {
+    crate::routes::application_previews::persist_compose_preview_volumes(
+        state,
+        a,
+        pull_request_of(preview),
+    )
+    .await?;
     let names = compose_service_names(a.str("docker_compose_raw").unwrap_or_default());
     let own = overrides_of(preview);
     let generated = preview_fqdn_compose_keeping(

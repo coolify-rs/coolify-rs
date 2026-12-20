@@ -9,7 +9,7 @@ mod commands;
 pub(super) mod compose_pack;
 pub(crate) mod git;
 pub(super) mod host_keys;
-mod image_config;
+pub(crate) mod image_config;
 mod image_scan;
 mod preview;
 mod secrets;
