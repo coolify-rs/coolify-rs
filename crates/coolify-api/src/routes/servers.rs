@@ -251,6 +251,21 @@ pub async fn show(
     Ok(ok(Value::Object(serialize_record(r))).into_response())
 }
 
+/// `Server::toArray()` with settings for MCP `get_server` (caller scrubs sensitive keys).
+pub(crate) fn present_for_mcp(state: &AppState, ctx: &AuthCtx, s: &ServerRow) -> ApiResult<Value> {
+    let mut r = s.record.clone();
+    r.insert("proxy".into(), proxy_attribute(r.get("proxy")));
+    r.insert("is_coolify_host".into(), Value::Bool(s.id == 0));
+    let settings = s.settings.clone().unwrap_or_default();
+    r.insert("settings".into(), present_settings(state, ctx, &settings)?);
+    apply_server_accessors(&mut r);
+    for hidden in ["id", "proxy_error_page"] {
+        r.shift_remove(hidden);
+    }
+    strip_proxy_secrets(ctx, &mut r);
+    Ok(Value::Object(serialize_record(r)))
+}
+
 /// `SERVER_NAME_CONTROL_CHARACTERS_PATTERN`.
 static CONTROL_CHARS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\x00-\x1F\x7F]").unwrap_or_else(|_| unreachable!()));
@@ -1628,6 +1643,7 @@ pub async fn reset_host_key(
 pub async fn validate_server(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
+    meta: crate::audit::Meta,
     Path(uuid): Path<String>,
     headers: HeaderMap,
     uri: Uri,
@@ -1680,6 +1696,20 @@ pub async fn validate_server(
         install,
         "server validation started"
     );
+    crate::audit::log(
+        &state,
+        &ctx,
+        &meta,
+        "api.server.validated",
+        json!({
+            "team_id": ctx.team_id,
+            "server_uuid": s.uuid,
+            "server_name": s.record.get("name"),
+            "install": install,
+        }),
+        "info",
+    )
+    .await;
     let message = if install {
         "Validation and installation started."
     } else {

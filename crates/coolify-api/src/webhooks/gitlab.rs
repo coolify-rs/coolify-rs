@@ -141,7 +141,7 @@ pub async fn normal(
     match normal_inner(&state, &headers, &uri, &body).await {
         Ok(r) => r,
         Err(Failure::Invalid(e)) => json_response(&json!({"status": "failed", "message": e.0})),
-        Err(Failure::Other(e)) => server_error(&e),
+        Err(Failure::Other(e)) => server_error(&headers, &e),
     }
 }
 
@@ -314,7 +314,7 @@ pub async fn manual(
     match manual_inner(&state, peer.as_ref().map(|e| &e.0), &headers, &uri, &body).await {
         Ok(r) => r,
         Err(Failure::Invalid(e)) => json_response(&json!([{"status": "failed", "message": e.0}])),
-        Err(Failure::Other(e)) => server_error(&e),
+        Err(Failure::Other(e)) => server_error(&headers, &e),
     }
 }
 

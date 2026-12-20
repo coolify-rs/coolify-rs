@@ -3928,7 +3928,10 @@ pub fn router(state: AppState) -> Router {
         }
         let mr = with_abilities(mr);
         let mr = match s.group {
-            Group::Public => mr,
+            Group::Public => mr.route_layer(from_fn_with_state(
+                state.clone(),
+                crate::throttle_api::public_middleware,
+            )),
             Group::Main => {
                 mr.route_layer(from_fn_with_state(state.clone(), crate::auth::main_guard))
             }
@@ -3942,11 +3945,49 @@ pub fn router(state: AppState) -> Router {
         }
     }
 
+    // Static `.../envs/bulk` (`PATCH`) matches ahead of `{env_uuid}` (`DELETE`) in axum; route
+    // `DELETE .../envs/bulk` to the `{env_uuid}` handler with `env_uuid = "bulk"`, matching
+    // upstream (which treats `bulk` as an env uuid and returns 404 when none matches).
+    for (bulk_uri, param_uri, mr) in [
+        (
+            "api/v1/applications/{uuid}/envs/bulk",
+            "api/v1/applications/{uuid}/envs/{env_uuid}",
+            del(application_delete_bulk),
+        ),
+        (
+            "api/v1/databases/{uuid}/envs/bulk",
+            "api/v1/databases/{uuid}/envs/{env_uuid}",
+            del(database_delete_bulk),
+        ),
+        (
+            "api/v1/services/{uuid}/envs/bulk",
+            "api/v1/services/{uuid}/envs/{env_uuid}",
+            del(service_delete_bulk),
+        ),
+    ] {
+        let abilities = spec("DELETE", param_uri).abilities;
+        let with_abilities = |mr: MethodRouter<AppState>| {
+            if abilities.is_empty() {
+                mr
+            } else {
+                mr.route_layer(from_fn(move |req, next| {
+                    crate::auth::require_abilities(abilities, req, next)
+                }))
+            }
+        };
+        let bridged = with_abilities(mr.clone())
+            .route_layer(from_fn_with_state(state.clone(), crate::session::ui_guard));
+        add(format!("{UI_PREFIX}{bulk_uri}"), bridged);
+        let api = with_abilities(mr)
+            .route_layer(from_fn_with_state(state.clone(), crate::auth::main_guard));
+        add(bulk_uri.to_string(), api);
+    }
+
     let mut router = Router::new();
     for (uri, mr) in by_path {
         router = router.route(&format!("/{uri}"), mr.fallback(crate::fallback::fallback));
     }
-    router
+    let router = router
         .merge(plugins::routes(state.clone()))
         .merge(plugin_registry::routes(state.clone()))
         .merge(crate::session::routes())
@@ -3980,7 +4021,17 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::ui_terminal::routes(state.clone()))
         .merge(crate::ui_plugins::routes(state.clone()))
         .merge(image_scan::routes(state.clone()))
-        .fallback(crate::fallback::fallback)
+        .fallback(crate::fallback::fallback);
+
+    // Snapshot the assembled service before mounting MCP: bridge calls share the
+    // same guards and state, without a Router -> AppState -> Router cycle.
+    let rest = with_global_layers(router, state.clone());
+    let mcp = crate::mcp::routes(rest.clone());
+    rest.merge(with_global_layers(mcp, state))
+}
+
+fn with_global_layers(router: Router<AppState>, state: AppState) -> Router {
+    router
         .layer(from_fn_with_state(
             state.clone(),
             crate::session::secure_cookies_over_https,
@@ -4023,4 +4074,28 @@ where
     T: 'static,
 {
     on(axum::routing::MethodFilter::POST, h)
+}
+
+async fn application_delete_bulk(
+    state: axum::extract::State<AppState>,
+    ctx: axum::Extension<crate::auth::AuthCtx>,
+    axum::extract::Path(uuid): axum::extract::Path<String>,
+) -> crate::response::ApiResult {
+    env_vars::application_delete(state, ctx, axum::extract::Path((uuid, "bulk".to_owned()))).await
+}
+
+async fn database_delete_bulk(
+    state: axum::extract::State<AppState>,
+    ctx: axum::Extension<crate::auth::AuthCtx>,
+    axum::extract::Path(uuid): axum::extract::Path<String>,
+) -> crate::response::ApiResult {
+    database_envs::delete(state, ctx, axum::extract::Path((uuid, "bulk".to_owned()))).await
+}
+
+async fn service_delete_bulk(
+    state: axum::extract::State<AppState>,
+    ctx: axum::Extension<crate::auth::AuthCtx>,
+    axum::extract::Path(uuid): axum::extract::Path<String>,
+) -> crate::response::ApiResult {
+    services::delete_env(state, ctx, axum::extract::Path((uuid, "bulk".to_owned()))).await
 }

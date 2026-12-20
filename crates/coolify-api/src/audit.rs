@@ -6,7 +6,8 @@ use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::header;
 use axum::http::request::Parts;
 use coolify_db::audit::{self, Actor};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -130,6 +131,59 @@ pub(crate) fn changes_are_empty(changes: &Value) -> bool {
     }
 }
 
+/// Inputs to `shouldRecordAuditEvent()`'s deduplication fingerprint.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FailureFingerprint<'a> {
+    pub event: &'a str,
+    pub ip: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub server_uuid: Option<&'a str>,
+    pub attempted_email: Option<&'a str>,
+    pub token_id: Option<i64>,
+    pub required_abilities: Option<&'a [&'a str]>,
+}
+
+/// The SHA-256 fingerprint of `shouldRecordAuditEvent()`, scoped to `database`:
+/// event, client IP (omitted when `token_id` is present), reason, server UUID, trimmed/lowercased
+/// attempted email, token id, and required abilities.
+pub(crate) fn failure_dedup_key(database: &str, fp: &FailureFingerprint<'_>) -> String {
+    // The token identifies the client, so a token used from many addresses gets one row.
+    let ip = if fp.token_id.is_none() { fp.ip } else { None };
+    let email = fp
+        .attempted_email
+        .map(|e| e.trim().to_lowercase())
+        .unwrap_or_default();
+    let payload = json!([
+        fp.event,
+        ip,
+        fp.reason,
+        fp.server_uuid,
+        email,
+        fp.token_id,
+        fp.required_abilities,
+    ]);
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("audit-failure-dedup:{database}:{hex}")
+}
+
+/// `shouldRecordAuditEvent()` in-memory deduplication: returns `true` only for the first failure
+/// matching `fp` within `window`.
+pub(crate) fn first_failure_in_window(
+    state: &AppState,
+    fp: &FailureFingerprint<'_>,
+    window: std::time::Duration,
+) -> bool {
+    // Token ids and failure windows are per database (upstream's cache is per instance).
+    let options = state.db.pool().connect_options();
+    let key = failure_dedup_key(options.get_database().unwrap_or_default(), fp);
+    crate::rules::throttle(&key, 1, window).is_none()
+}
+
 /// `auditFailureDeduplicationWindow()` for a refused API request (4.7.5): `api.auth.ability_denied`
 /// and `api.auth.scope_denied` are recorded once per token (and required abilities, and reason)
 /// every 300 seconds, like `api.auth.unauthenticated` is per source address. True when this
@@ -141,32 +195,16 @@ pub(crate) fn first_denial_in_window(
     reason: Option<&str>,
     required_abilities: &[&str],
 ) -> bool {
-    // The token identifies the client, so a token used from many addresses gets one row. Token
-    // ids are per database, so the database is part of the key (upstream's cache is per instance).
-    let options = state.db.pool().connect_options();
-    let key = denial_key(
-        options.get_database().unwrap_or_default(),
-        event,
-        token_id,
-        reason,
-        required_abilities,
-    );
-    crate::rules::throttle(&key, 1, std::time::Duration::from_secs(300)).is_none()
-}
-
-/// The fingerprint of `shouldRecordAuditEvent()` for a refused API request: the event, the token,
-/// the reason and the required abilities. The path is not part of it.
-pub(crate) fn denial_key(
-    database: &str,
-    event: &str,
-    token_id: i64,
-    reason: Option<&str>,
-    required_abilities: &[&str],
-) -> String {
-    format!(
-        "audit-failure-dedup:{database}:{event}:{token_id}:{}:{}",
-        reason.unwrap_or_default(),
-        required_abilities.join(",")
+    first_failure_in_window(
+        state,
+        &FailureFingerprint {
+            event,
+            token_id: Some(token_id),
+            reason,
+            required_abilities: (!required_abilities.is_empty()).then_some(required_abilities),
+            ..FailureFingerprint::default()
+        },
+        std::time::Duration::from_secs(300),
     )
 }
 
@@ -356,26 +394,136 @@ mod tests {
     /// the fingerprint of a refused API request.
     #[test]
     fn denial_fingerprints() {
-        let a = denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["write"]);
-        assert_eq!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["write"])
-        );
+        let base = FailureFingerprint {
+            event: "api.auth.ability_denied",
+            token_id: Some(7),
+            reason: Some("r"),
+            required_abilities: Some(&["write"]),
+            ..FailureFingerprint::default()
+        };
+        let key = failure_dedup_key("db", &base);
+        assert_eq!(key, failure_dedup_key("db", &base));
+        assert_ne!(key, failure_dedup_key("other", &base));
+        for changed in [
+            FailureFingerprint {
+                token_id: Some(8),
+                ..base
+            },
+            FailureFingerprint {
+                required_abilities: Some(&["deploy"]),
+                ..base
+            },
+            FailureFingerprint {
+                event: "api.auth.scope_denied",
+                ..base
+            },
+            FailureFingerprint {
+                reason: Some("other"),
+                ..base
+            },
+        ] {
+            assert_ne!(key, failure_dedup_key("db", &changed));
+        }
+    }
+
+    /// `shouldRecordAuditEvent()`: event, IP (only when token_id is absent), reason, server_uuid,
+    /// normalized attempted_email, token_id, required_abilities, and database scope all participate.
+    #[test]
+    fn failure_fingerprint_matches_upstream_tuple() {
+        let base = FailureFingerprint {
+            event: "api.auth.unauthenticated",
+            ip: Some("203.0.113.10"),
+            reason: Some("Unauthenticated."),
+            server_uuid: None,
+            attempted_email: None,
+            token_id: None,
+            required_abilities: None,
+        };
+        let k = failure_dedup_key("db1", &base);
+        assert_eq!(k, failure_dedup_key("db1", &base));
+        // Different DB -> different key (test isolation).
+        assert_ne!(k, failure_dedup_key("db2", &base));
+        // Different IP -> different key when token_id is absent.
         assert_ne!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 8, Some("r"), &["write"])
+            k,
+            failure_dedup_key(
+                "db1",
+                &FailureFingerprint {
+                    ip: Some("203.0.113.11"),
+                    ..base
+                }
+            )
         );
+        // Different reason -> different key.
         assert_ne!(
-            a,
-            denial_key("db", "api.auth.ability_denied", 7, Some("r"), &["deploy"])
+            k,
+            failure_dedup_key(
+                "db1",
+                &FailureFingerprint {
+                    reason: Some("Expired token."),
+                    ..base
+                }
+            )
         );
+        // Different server_uuid -> different key.
         assert_ne!(
-            a,
-            denial_key("db", "api.auth.scope_denied", 7, Some("r"), &["write"])
+            k,
+            failure_dedup_key(
+                "db1",
+                &FailureFingerprint {
+                    server_uuid: Some("srv-1"),
+                    ..base
+                }
+            )
         );
-        assert_ne!(
-            a,
-            denial_key("other", "api.auth.ability_denied", 7, Some("r"), &["write"])
+        // Email is trimmed and lowercased.
+        let email_a = failure_dedup_key(
+            "db1",
+            &FailureFingerprint {
+                event: "auth.user.login_failed",
+                attempted_email: Some("  Alice@Example.TEST "),
+                ..base
+            },
         );
+        let email_b = failure_dedup_key(
+            "db1",
+            &FailureFingerprint {
+                event: "auth.user.login_failed",
+                attempted_email: Some("alice@example.test"),
+                ..base
+            },
+        );
+        let email_c = failure_dedup_key(
+            "db1",
+            &FailureFingerprint {
+                event: "auth.user.login_failed",
+                attempted_email: Some("bob@example.test"),
+                ..base
+            },
+        );
+        assert_eq!(email_a, email_b);
+        assert_ne!(email_a, email_c);
+        // When token_id is present, client IP is ignored (one row per token across IPs).
+        let tok_ip1 = failure_dedup_key(
+            "db1",
+            &FailureFingerprint {
+                event: "api.auth.ability_denied",
+                ip: Some("198.51.100.1"),
+                token_id: Some(42),
+                required_abilities: Some(&["write"]),
+                ..base
+            },
+        );
+        let tok_ip2 = failure_dedup_key(
+            "db1",
+            &FailureFingerprint {
+                event: "api.auth.ability_denied",
+                ip: Some("198.51.100.2"),
+                token_id: Some(42),
+                required_abilities: Some(&["write"]),
+                ..base
+            },
+        );
+        assert_eq!(tok_ip1, tok_ip2);
     }
 }
