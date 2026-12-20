@@ -1,6 +1,8 @@
 //! `Project\Service\Domains`: the domains of the compose applications of a service.
 //! DNS checks and the Cloudflare automation are not ported (they contact external services).
 
+use std::collections::HashSet;
+
 use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -202,8 +204,68 @@ fn row_json(s: &ServiceRow, app: &SubRow, url: &str) -> Value {
             .and_then(|_| stored.and_then(|e| e.get("message")).and_then(Value::as_str))
             .unwrap_or("Not checked yet."),
         "is_noindexed": noindex_list(app).contains(&normalize_noindex(url)),
+        "is_suggested": false,
+        "suggested_for": null,
+        "suggestion_label": null,
+        "suggestion_role": null,
+        "needs_force_add": false,
         "editing_parts": parts,
     })
+}
+
+/// `suggestedDomainMeta`: `buildSuggestedWwwRows` uses the role but leaves the label null.
+fn suggestion_role(is_www: bool, redirect: &str) -> &'static str {
+    match (redirect, is_www) {
+        ("www", true) | ("non-www", false) => "canonical",
+        ("www", false) | ("non-www", true) => "redirect_source",
+        _ => "pair",
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    app_domains::UrlParts::parse(url)
+        .map(|p| p.host.to_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+/// `buildSuggestedWwwRows`: the missing www/non-www counterparts of this application's domains,
+/// as unsaved rows the page can offer to add.
+fn suggested_rows(s: &ServiceRow, app: &SubRow, configured: &[Value]) -> Vec<Value> {
+    let mut known: HashSet<String> = configured
+        .iter()
+        .filter_map(|row| row.get("url").and_then(Value::as_str).and_then(url_host))
+        .collect();
+    let redirect = app
+        .str("redirect")
+        .filter(|r| ["www", "non-www", "both"].contains(r))
+        .unwrap_or("both");
+    let mut out = Vec::new();
+    for row in configured {
+        let Some(url) = row.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(counterpart) = www_counterpart(url, false) else {
+            continue;
+        };
+        let Some(host) = url_host(&counterpart) else {
+            continue;
+        };
+        if !known.insert(host.clone()) {
+            continue;
+        }
+        let is_www = host.starts_with("www.");
+        let role = suggestion_role(is_www, redirect);
+        let mut base = row_json(s, app, &counterpart);
+        if let Value::Object(m) = &mut base {
+            m.insert("is_suggested".into(), json!(true));
+            m.insert("suggested_for".into(), json!(url));
+            m.insert("suggestion_role".into(), json!(role));
+            m.insert("needs_force_add".into(), json!(false));
+            m.insert("dns_message".into(), json!("Not configured yet."));
+        }
+        out.push(base);
+    }
+    out
 }
 
 /// `Domains::loadDomainState`.
@@ -217,9 +279,13 @@ pub async fn index(
     let mut rows: Vec<Value> = Vec::new();
     let mut list = Vec::new();
     for app in &apps {
+        let mut configured = Vec::new();
         for url in split(app.str("fqdn")) {
-            rows.push(row_json(&s, app, &url));
+            let row = row_json(&s, app, &url);
+            rows.push(row.clone());
+            configured.push(row);
         }
+        rows.extend(suggested_rows(&s, app, &configured));
         let redirect = app.str("redirect").unwrap_or("both");
         list.push(json!({
             "id": app.id,
