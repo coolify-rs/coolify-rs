@@ -178,7 +178,7 @@ fn php_number(v: &Value) -> Option<f64> {
 
 /// Laravel `getSize` without a numeric rule: element count for arrays,
 /// otherwise `mb_strlen` of the PHP string form.
-fn php_size(v: &Value) -> usize {
+pub(crate) fn php_size(v: &Value) -> usize {
     match v {
         Value::Array(a) => a.len(),
         Value::Object(o) => o.len(),
@@ -661,5 +661,59 @@ mod tests {
         let f = [name(false)];
         assert!(validate(&input(json!({"name": null})), &f, NAME_MESSAGES, &["name"]).is_ok());
         assert!(validate(&input(json!({})), &f, NAME_MESSAGES, &["name"]).is_ok());
+    }
+
+    #[test]
+    fn non_string_values_also_report_min_max_and_regex() {
+        let fields = [name(true), description()];
+        let allowed = ["name", "description"];
+        // Short number: fails string + min (12 matches NAME_PATTERN).
+        assert_eq!(
+            errors(validate(
+                &input(json!({"name": 12})),
+                &fields,
+                COMBINED_MESSAGES,
+                &allowed
+            )),
+            json!({
+                "name": [
+                    "The name field must be a string.",
+                    "The name must be at least 3 characters."
+                ]
+            })
+        );
+        // Boolean true: php string "1" fails string + min + regex.
+        assert_eq!(
+            errors(validate(
+                &input(json!({"name": true})),
+                &fields,
+                COMBINED_MESSAGES,
+                &allowed
+            )),
+            json!({
+                "name": [
+                    "The name field must be a string.",
+                    "The name must be at least 3 characters.",
+                    "The name may only contain letters (including Unicode), numbers, spaces, and these characters: - _ . / @ & ( ) # , : +"
+                ]
+            })
+        );
+        // Oversized array (>255 items): fails string + max + regex.
+        let big = Value::Array(vec![json!(1); 256]);
+        assert_eq!(
+            errors(validate(
+                &input(json!({"name": big})),
+                &fields,
+                COMBINED_MESSAGES,
+                &allowed
+            )),
+            json!({
+                "name": [
+                    "The name field must be a string.",
+                    "The name may not be greater than 255 characters.",
+                    "The name may only contain letters (including Unicode), numbers, spaces, and these characters: - _ . / @ & ( ) # , : +"
+                ]
+            })
+        );
     }
 }

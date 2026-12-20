@@ -1126,15 +1126,29 @@ async fn project_icon(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
     Path(uuid): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    let project = db::project_by_uuid(&state.db, ctx.team_id, &uuid)
-        .await?
-        .ok_or(ApiError::Message(StatusCode::NOT_FOUND, "Not Found"))?;
+    let not_found = || {
+        if crate::response::wants_json(&headers) {
+            ApiError::Message(StatusCode::NOT_FOUND, "Not Found").into_response()
+        } else {
+            crate::response::html_error_page(StatusCode::NOT_FOUND)
+        }
+    };
+    let Some(project) = db::project_by_uuid(&state.db, ctx.team_id, &uuid).await? else {
+        return Ok(not_found());
+    };
     let local = matches!(
         project.get("icon_storage_type").and_then(Value::as_str),
         None | Some("local")
     );
-    crate::ui_teams::image_response(project.get("icon_path").and_then(Value::as_str), local).await
+    match crate::ui_teams::image_response(project.get("icon_path").and_then(Value::as_str), local)
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(ApiError::Message(StatusCode::NOT_FOUND, _)) => Ok(not_found()),
+        Err(e) => Err(e),
+    }
 }
 
 /// `Project\Edit::uploadIcon`, `ProjectIconStorageService::storeProject`.

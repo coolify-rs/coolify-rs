@@ -40,6 +40,104 @@ pub fn text(body: String) -> Response {
     res
 }
 
+/// Matches Laravel's `$request->expectsJson()` / `wantsJson()`: true when the highest-priority
+/// `Accept` media type is JSON (`/json` or `+json`), or when an `XMLHttpRequest` accepts any
+/// content type (`*/*` or missing `Accept`).
+pub(crate) fn wants_json(headers: &axum::http::HeaderMap) -> bool {
+    let mut best: Option<(f32, String)> = None;
+    if let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        for part in accept.split(',') {
+            let mut pieces = part.split(';');
+            let media = pieces
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if media.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in pieces {
+                let p = param.trim();
+                if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
+                    && let Ok(parsed) = val.trim().parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    q = parsed.clamp(0.0, 1.0);
+                }
+            }
+            if q <= 0.0 {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(best_q, _)| q > *best_q) {
+                best = Some((q, media));
+            }
+        }
+    }
+    let top = best.map(|(_, m)| m);
+    if top
+        .as_deref()
+        .is_some_and(|m| m.contains("/json") || m.contains("+json"))
+    {
+        return true;
+    }
+    let is_xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
+    is_xhr && top.as_deref().is_none_or(|m| m == "*/*")
+}
+
+/// Static HTML error page for browser and webhook routes when the client did not request JSON.
+/// Never interpolates internal error details.
+pub(crate) fn html_error_page(status: StatusCode) -> Response {
+    let code = status.as_u16();
+    let (title, description) = match status {
+        StatusCode::NOT_FOUND => (
+            "How did you get here?",
+            "Sorry, we couldn't find the page you're looking for.",
+        ),
+        StatusCode::INTERNAL_SERVER_ERROR => ("Wait, this is not cool...", "Server Error"),
+        _ => (
+            status.canonical_reason().unwrap_or("Error"),
+            "An error occurred while processing your request.",
+        ),
+    };
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{code} | {title}</title>\
+         <style>body{{font-family:system-ui,sans-serif;margin:0;min-height:100vh;display:grid;place-items:center;background:#101010;color:#f5f5f5}}main{{text-align:center;padding:2rem}}h1{{font-size:3rem;margin:0 0 .5rem}}h2{{font-size:1.25rem;font-weight:600;margin:0 0 .5rem}}p{{color:#a3a3a3;margin:0}}</style>\
+         </head><body><main><h1>{code}</h1><h2>{title}</h2><p>{description}</p></main></body></html>"
+    );
+    let mut res = (status, html).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    res
+}
+
 /// Errors with upstream's exact status codes and bodies.
 #[derive(Debug)]
 pub enum ApiError {
@@ -253,6 +351,72 @@ mod policy_denied_tests {
         assert_eq!(
             reason(ApiError::Message(StatusCode::FORBIDDEN, "Forbidden.")),
             None
+        );
+    }
+
+    #[test]
+    fn content_negotiation_and_html_error_pages() {
+        let mut h = axum::http::HeaderMap::new();
+        assert!(!wants_json(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html,*/*;q=0.8"),
+        );
+        assert!(!wants_json(&h));
+        h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
+        assert!(!wants_json(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("application/json, text/plain, */*"),
+        );
+        assert!(wants_json(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/html;q=0.5, application/vnd.api+json;q=0.9"),
+        );
+        assert!(wants_json(&h));
+
+        let mut xhr = axum::http::HeaderMap::new();
+        xhr.insert(
+            "x-requested-with",
+            HeaderValue::from_static("XMLHttpRequest"),
+        );
+        assert!(wants_json(&xhr));
+        xhr.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+        assert!(!wants_json(&xhr));
+
+        let res404 = html_error_page(StatusCode::NOT_FOUND);
+        assert_eq!(res404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            res404
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            res404
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            res404
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        let res500 = html_error_page(StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res500.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            res500
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
         );
     }
 }

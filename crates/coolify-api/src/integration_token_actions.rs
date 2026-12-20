@@ -135,8 +135,11 @@ pub fn rule_errors(
     }
     match present("name") {
         None => add(&mut errors, "name", messages.required("name")),
-        Some(Value::String(n)) => {
-            if n.chars().count() > 255 {
+        Some(v) => {
+            if !v.is_string() {
+                add(&mut errors, "name", "The name field must be a string.");
+            }
+            if crate::validation::php_size(v) > 255 {
                 add(
                     &mut errors,
                     "name",
@@ -144,17 +147,22 @@ pub fn rule_errors(
                 );
             }
         }
-        Some(_) => add(&mut errors, "name", "The name field must be a string."),
     }
     match present("token") {
         None if creating => add(&mut errors, "token", messages.required("token")),
         None => {}
-        Some(Value::String(t)) => {
-            if provider == "doppler" && !(t.starts_with("dp.st.") || t.starts_with("dp.sa.")) {
+        Some(v) => {
+            if !v.is_string() {
+                add(&mut errors, "token", "The token field must be a string.");
+            }
+            if provider == "doppler"
+                && !v
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("dp.st.") || t.starts_with("dp.sa."))
+            {
                 add(&mut errors, "token", "The token field format is invalid.");
             }
         }
-        Some(_) => add(&mut errors, "token", "The token field must be a string."),
     }
     match data.get("capabilities") {
         v if v.is_none_or(|v| !filled(v)) => add(
@@ -724,5 +732,34 @@ mod tests {
             &json!({"proxied_dns": true})
         ));
         assert!(!proxied_dns_enabled("cloudflare", &json!({})));
+    }
+
+    #[test]
+    fn non_string_values_report_max_and_regex_too() {
+        let big = Value::Array(vec![json!(1); 256]);
+        let errors = rule_errors(
+            "doppler",
+            &data(json!({
+                "provider": "doppler",
+                "name": big,
+                "token": 123,
+                "capabilities": ["secrets"],
+            })),
+            true,
+            Messages::Api,
+        );
+        assert_eq!(
+            Value::Object(errors),
+            json!({
+                "name": [
+                    "The name field must be a string.",
+                    "The name field must not be greater than 255 characters.",
+                ],
+                "token": [
+                    "The token field must be a string.",
+                    "The token field format is invalid.",
+                ],
+            })
+        );
     }
 }

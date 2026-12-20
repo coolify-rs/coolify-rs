@@ -464,6 +464,90 @@ impl MetricsClient {
     }
 }
 
+/// Sentinel metrics payload for MCP `get_server_metrics`.
+pub(crate) async fn mcp_server_metrics(
+    state: &AppState,
+    server: &ServerRow,
+    minutes: i64,
+) -> Value {
+    let range = if minutes <= 1440 {
+        "24h"
+    } else if minutes <= 10080 {
+        "7d"
+    } else {
+        "30d"
+    };
+    let bucket_seconds = bucket_ms(range) / 1000;
+    let now = chrono::Utc::now();
+    let since_ms = (now - chrono::Duration::minutes(minutes)).timestamp_millis();
+    let recent = |points: Vec<Point>| -> Vec<Value> {
+        points
+            .into_iter()
+            .filter(|(ts, _)| *ts >= since_ms)
+            .map(|(ts, val)| json!([ts, val]))
+            .collect()
+    };
+
+    let (summary, cpu, memory, disk, load1, net_rx, net_tx) = match state.jobs.as_ref() {
+        Some(jobs) => {
+            let srv = std::sync::Arc::new(Srv::from_row(jobs, server.clone()));
+            let from = range_from(range, now);
+            let client = MetricsClient {
+                srv,
+                prefetched: std::sync::Arc::new(HashMap::new()),
+            };
+            let summary = client.summary().await;
+            let (rx, tx) = client.network_history(range, &from).await;
+            let cpu = client.history("cpu", range, &from).await;
+            let memory = client.history("memory", range, &from).await;
+            let disk = client.history("disk", range, &from).await;
+            let load1 = client.history("load", range, &from).await;
+            (summary, cpu, memory, disk, load1, rx, tx)
+        }
+        None => (
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+
+    let current = summary.as_ref().map(|s| {
+        json!({
+            "cpu_percent": s.cpu,
+            "memory_used_bytes": s.mem_used,
+            "memory_total_bytes": s.mem_total,
+            "disk_used_bytes": s.disk_used,
+            "disk_total_bytes": s.disk_total,
+            "disk_used_percent": s.disk_percent,
+            "load1": s.load1,
+            "network_rx_bytes_per_sec": s.net_rx,
+            "network_tx_bytes_per_sec": s.net_tx,
+        })
+    });
+
+    json!({
+        "server_uuid": server.uuid,
+        "server_name": server.record.get("name").cloned().unwrap_or(Value::Null),
+        "online": summary.is_some(),
+        "minutes": minutes,
+        "bucket_seconds": bucket_seconds,
+        "current": current,
+        "series": {
+            "cpu_percent": recent(cpu),
+            "memory_used_bytes": recent(memory),
+            "disk_used_percent": recent(disk),
+            "load1": recent(load1),
+            "network_rx_bytes_per_sec": recent(net_rx),
+            "network_tx_bytes_per_sec": recent(net_tx),
+        },
+        "series_format": "[timestamp_ms, value] pairs, averaged per bucket",
+    })
+}
+
 // ---------------------------------------------------------------------------
 // FleetMetricsAggregator
 // ---------------------------------------------------------------------------
