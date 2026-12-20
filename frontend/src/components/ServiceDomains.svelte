@@ -163,6 +163,31 @@
     editError = '';
   }
 
+  function partsOfUrl(url: string): DomainParts {
+    try {
+      const parsed = new URL(url);
+      const path = parsed.pathname === '/' ? '' : parsed.pathname;
+      return {
+        scheme: parsed.protocol.replace(':', ''),
+        host: parsed.hostname,
+        port: parsed.port,
+        path: `${path}${parsed.search}${parsed.hash}`,
+      };
+    } catch {
+      return empty();
+    }
+  }
+
+  function submitSuggested(row: ServiceDomainRow, force: { force_domains?: boolean; force_port?: boolean } = {}): Promise<void> {
+    const parts = partsOfUrl(row.url);
+    return handle(
+      () => servicesApi.addDomain(serviceUuid, { app_id: row.service_application_id, ...parts, ...force }),
+      () => {},
+      (m) => { if (m) notify.error(m); },
+      (f) => submitSuggested(row, { ...force, ...f }),
+    );
+  }
+
   async function generate() {
     try {
       newParts = (await servicesApi.generateDomain(serviceUuid, newApp)).parts;
@@ -311,7 +336,7 @@
     {:else}
       <div class="flex flex-col gap-3">
         {#each shown as group (group.app.id)}
-          {@const hasHttps = group.rows.some((r) => r.url.toLowerCase().startsWith('https://'))}
+          {@const hasHttps = group.rows.some((r) => !r.is_suggested && r.url.toLowerCase().startsWith('https://'))}
           <section id="service-domain-group-{group.app.id}" class="application-settings-section-body is-flush overflow-visible">
             <div class="flex w-full flex-wrap items-center gap-3 rounded-t-lg border-b border-neutral-200 bg-neutral-50 px-4 py-3 dark:border-white/10 dark:bg-white/[0.03]">
               <span class="min-w-0 flex-1 truncate text-sm font-medium text-black dark:text-white">{group.heading}</span>
@@ -360,17 +385,24 @@
               {#each group.rows as row (row.url)}
                 {@const forced = row.url.startsWith('https://') && group.app.force_https}
                 <div class="env-table-item">
-                  <div class="data-table-row service-domains-overview-grid">
+                  <div class="data-table-row service-domains-overview-grid" class:domains-row-suggested={row.is_suggested}>
                     <div class="flex min-w-0 flex-col gap-1">
                       <div class="flex min-w-0 items-center gap-2">
-                        <a
-                          href={row.public_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="min-w-0 flex-1 truncate text-[13px] text-black underline decoration-neutral-300 underline-offset-2 hover:decoration-coollabs dark:text-white dark:decoration-white/30"
-                          title={row.public_url}>{row.public_url}</a
-                        >
+                        {#if row.is_suggested}
+                          <span class="min-w-0 flex-1 truncate text-[13px] text-black dark:text-white" title="{row.url} (not configured yet)">{row.url}</span>
+                        {:else}
+                          <a
+                            href={row.public_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="min-w-0 flex-1 truncate text-[13px] text-black underline decoration-neutral-300 underline-offset-2 hover:decoration-coollabs dark:text-white dark:decoration-white/30"
+                            title={row.public_url}>{row.public_url}</a
+                          >
+                        {/if}
                       </div>
+                      {#if row.is_suggested && row.dns_message}
+                        <p class="text-[12px] leading-4 text-amber-700 sm:truncate dark:text-amber-400/90" title={row.dns_message}>{row.dns_message}</p>
+                      {/if}
                     </div>
                     <div class="service-domain-detail" title="Protocol redirect">
                       <span class="service-domain-detail-label">Protocol redirect</span>
@@ -407,13 +439,24 @@
                     </div>
                     <div class="service-domain-actions flex items-center justify-end gap-1">
                       {#if canUpdate}
-                        <RowActions label="Domain actions">
-                          <RowAction onclick={() => checkDns(row)}>Check DNS</RowAction>
-                          <RowAction ariaLabel="Edit {row.public_url}" onclick={() => openEdit(row, group.app)}>Edit</RowAction>
-                          {#snippet danger()}
-                            <RowAction onclick={() => (removing = row)}>Delete</RowAction>
-                          {/snippet}
-                        </RowActions>
+                        {#if row.is_suggested}
+                          <!-- Only saved domains can be queued for DNS checks. -->
+                          <button
+                            type="button"
+                            class="button button-highlighted h-7! shrink-0 px-2.5! text-[12px]!"
+                            onclick={() => submitSuggested(row)}
+                          >
+                            {row.needs_force_add ? 'Continue' : 'Add domain'}
+                          </button>
+                        {:else}
+                          <RowActions label="Domain actions">
+                            <RowAction onclick={() => checkDns(row)}>Check DNS</RowAction>
+                            <RowAction ariaLabel="Edit {row.public_url}" onclick={() => openEdit(row, group.app)}>Edit</RowAction>
+                            {#snippet danger()}
+                              <RowAction onclick={() => (removing = row)}>Delete</RowAction>
+                            {/snippet}
+                          </RowActions>
+                        {/if}
                       {/if}
                     </div>
                   </div>

@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::Jobs;
-use crate::server_ops::{Srv, helper_version, shell_arg, version_compare};
+use crate::server_ops::{Srv, helper_version, shell_arg};
 
 pub mod auto_update;
 
@@ -31,9 +31,33 @@ fn setting(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+/// The versions file of this installation: `COOLIFY_RS_VERSIONS_URL`, `VERSIONS_URL`, or
+/// `CDN_URL` with upstream's `/coolify/versions.json` path. Never upstream's CDN by default.
+pub fn resolve_versions_url(
+    coolify_rs: Option<&str>,
+    versions: Option<&str>,
+    cdn: Option<&str>,
+) -> Option<String> {
+    let non_empty = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    non_empty(coolify_rs)
+        .or_else(|| non_empty(versions))
+        .or_else(|| {
+            non_empty(cdn)
+                .map(|base| format!("{}/coolify/versions.json", base.trim_end_matches('/')))
+        })
+}
+
 /// `constants.coolify.versions_url`.
-fn versions_url() -> Option<String> {
-    setting("COOLIFY_RS_VERSIONS_URL")
+pub fn versions_url() -> Option<String> {
+    let own = setting("COOLIFY_RS_VERSIONS_URL");
+    let versions = setting("VERSIONS_URL");
+    let cdn = setting("CDN_URL");
+    resolve_versions_url(own.as_deref(), versions.as_deref(), cdn.as_deref())
 }
 
 /// `constants.coolify.upgrade_script_url`.
@@ -44,6 +68,13 @@ fn upgrade_script_url() -> Option<String> {
 fn versions_path() -> PathBuf {
     PathBuf::from(setting("COOLIFY_RS_DATA_DIR").unwrap_or_else(|| "/data/coolify-rs".to_owned()))
         .join("versions.json")
+}
+
+/// A versions file is a JSON object or array; anything else is not a valid versions file.
+pub fn parse_versions(text: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(|v| v.is_object() || v.is_array())
 }
 
 /// `refresh_versions_file`: `None` when the file could not be fetched.
@@ -58,13 +89,13 @@ pub async fn refresh_versions() -> Option<Value> {
         return None;
     }
     let text = response.text().await.ok()?;
-    let data: Value = serde_json::from_str(&text).ok()?;
+    let data = parse_versions(&text)?;
     let _ = std::fs::write(versions_path(), &text);
     Some(data)
 }
 
 /// The Coolify version of a versions file: `coolify.version` (v4.6.0) or `coolify.v4.version`.
-fn version_of(versions: &Value) -> Option<String> {
+pub(crate) fn version_of(versions: &Value) -> Option<String> {
     versions
         .pointer("/coolify/version")
         .or_else(|| versions.pointer("/coolify/v4/version"))
@@ -156,18 +187,77 @@ pub fn previous_after_switch(
     })
 }
 
-/// `version_compare($version, $release, '<')` as PHP orders a pre-release: below its release.
-/// [`version_compare`] puts a word part at 0, so `4.7.0-beta.1` would be above `4.7.0` there.
-fn before_release(version: &str, release: &str) -> bool {
-    let core_end = version
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(version.len());
-    let (core, suffix) = version.split_at(core_end);
-    match version_compare(core.trim_end_matches('.'), release) {
-        Ordering::Less => true,
-        Ordering::Equal => !suffix.is_empty(),
-        Ordering::Greater => false,
+/// `version_compare` for update channels: PHP puts a pre-release (`-beta.1`, `-rc.1`) below
+/// its release, while coolify-rs builds (`4.7.9-rs.N`) sort above the Coolify release of the
+/// same number.
+pub fn version_order(a: &str, b: &str) -> Ordering {
+    fn split(version: &str) -> (&str, Option<&str>) {
+        match version.find(|c: char| !(c.is_ascii_digit() || c == '.')) {
+            Some(i) => (
+                &version[..i],
+                Some(version[i..].trim_start_matches(['-', '+', '.'])),
+            ),
+            None => (version, None),
+        }
     }
+    fn stage(suffix: Option<&str>) -> (i32, String, Vec<u64>) {
+        let Some(suffix) = suffix.filter(|s| !s.is_empty()) else {
+            return (0, String::new(), Vec::new());
+        };
+        let mut parts = suffix.split(['.', '-', '_']);
+        let label = parts.next().unwrap_or("").to_ascii_lowercase();
+        let numbers: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+        let rank = match label.as_str() {
+            "rs" => 1,
+            "dev" => -4,
+            "alpha" => -3,
+            "beta" => -2,
+            _ => -1,
+        };
+        (rank, label, numbers)
+    }
+    let (core_a, suffix_a) = split(a);
+    let (core_b, suffix_b) = split(b);
+    let core = crate::server_ops::version_compare(
+        core_a.trim_end_matches('.'),
+        core_b.trim_end_matches('.'),
+    );
+    if core != Ordering::Equal {
+        return core;
+    }
+    let (rank_a, label_a, numbers_a) = stage(suffix_a);
+    let (rank_b, label_b, numbers_b) = stage(suffix_b);
+    if rank_a != rank_b {
+        return rank_a.cmp(&rank_b);
+    }
+    let label = label_a.cmp(&label_b);
+    if label != Ordering::Equal {
+        return label;
+    }
+    for i in 0..numbers_a.len().max(numbers_b.len()) {
+        let c = numbers_a
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&numbers_b.get(i).copied().unwrap_or(0));
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    Ordering::Equal
+}
+
+/// `version_compare($version, $release, '<')` as PHP orders a pre-release: below its release.
+fn before_release(version: &str, release: &str) -> bool {
+    version_order(version, release) == Ordering::Less
+}
+
+/// Whether a versions file lists channel blocks (`{"stable": {...}, ...}`) rather than being
+/// a stable-only file of an older release. Any channel block counts, so a file can omit one.
+pub fn is_channel_file(file: &Value) -> bool {
+    CHANNELS
+        .iter()
+        .any(|channel| file.get(*channel).is_some_and(Value::is_object))
 }
 
 /// `newest_update_channel()`: the channel of the newest Coolify version this instance takes, its
@@ -190,7 +280,7 @@ pub fn newest_update_channel(channels: &Value, settings: &UpdateChannel, running
             continue;
         };
         let current = version_of_channel(newest).unwrap_or_default();
-        if version_compare(&version, &current) != Ordering::Greater {
+        if version_order(&version, &current) != Ordering::Greater {
             continue;
         }
         if i <= follows || (i as i64 <= until_release && before_release(&version, &release)) {
@@ -204,7 +294,7 @@ pub fn newest_update_channel(channels: &Value, settings: &UpdateChannel, running
 /// lists channels (`{"stable": {...}, "preview": {...}, "nightly": {...}}`, v4.6.0), else the
 /// file itself, a stable-only file of an older release.
 pub fn channel_versions(file: &Value, settings: &UpdateChannel, running: &str) -> (String, Value) {
-    if file.get("stable").is_some_and(Value::is_object) {
+    if is_channel_file(file) {
         let channel = newest_update_channel(file, settings, running);
         let versions = file.get(&channel).cloned().unwrap_or(Value::Null);
         (channel, versions)
@@ -213,16 +303,31 @@ pub fn channel_versions(file: &Value, settings: &UpdateChannel, running: &str) -
     }
 }
 
-/// `upgrade_script_url($channel)`: a channel's `upgrade.sh` is next to the versions file.
+/// `upgrade_script_url($channel)`: metadata fallbacks are not trusted script sources.
 fn upgrade_script_url_for(channel: &str) -> Option<String> {
-    if channel == "stable" {
-        return upgrade_script_url();
+    resolve_upgrade_script_url(
+        channel,
+        upgrade_script_url().as_deref(),
+        setting("COOLIFY_RS_VERSIONS_URL").as_deref(),
+    )
+}
+
+fn resolve_upgrade_script_url(
+    channel: &str,
+    stable_script: Option<&str>,
+    own_versions: Option<&str>,
+) -> Option<String> {
+    match channel {
+        "stable" => stable_script
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        "preview" | "nightly" => {
+            let (base, _) = own_versions?.trim().rsplit_once('/')?;
+            Some(format!("{base}/{channel}/upgrade.sh"))
+        }
+        _ => None,
     }
-    let versions = versions_url()?;
-    let base = versions
-        .rsplit_once('/')
-        .map_or(versions.as_str(), |(b, _)| b);
-    Some(format!("{base}/{channel}/upgrade.sh"))
 }
 
 /// The newest version this instance takes from a versions file.
@@ -230,20 +335,23 @@ pub fn latest_in(file: &Value, settings: &UpdateChannel, running: &str) -> Optio
     version_of(&channel_versions(file, settings, running).1)
 }
 
+/// Whether a versions file offers an update over `current` on the instance's channel. A custom
+/// image tag is installed by hand only (v4.6.0).
+pub fn update_is_available(file: &Value, settings: &UpdateChannel, current: &str) -> bool {
+    !settings.is_custom()
+        && latest_in(file, settings, current)
+            .is_some_and(|latest| version_order(&latest, current) == Ordering::Greater)
+}
+
 /// `CheckForUpdatesJob::handle`. `true` when `new_version_available` is up to date.
 pub async fn check_for_updates(jobs: &Jobs, current: &str) -> bool {
     // `AutoUpdateNotifier::checkResult()`: the new version reports the result of the attempt.
     auto_update::check_result(jobs, current).await;
     let settings = UpdateChannel::load(&jobs.0.db).await;
-    let Some(latest) = refresh_versions()
-        .await
-        .as_ref()
-        .and_then(|f| latest_in(f, &settings, current))
-    else {
+    let Some(file) = refresh_versions().await else {
         return false;
     };
-    // A custom image is installed by hand only (v4.6.0).
-    let newer = !settings.is_custom() && version_compare(&latest, current) == Ordering::Greater;
+    let newer = update_is_available(&file, &settings, current);
     sqlx::query(
         "UPDATE instance_settings SET new_version_available = $1, updated_at = $2 WHERE id = 0",
     )
@@ -319,7 +427,7 @@ pub fn has_reached_target_version(running: &str, target: &str) -> bool {
         first.is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()))
             && numeric(parts.next())
     };
-    !is_version || version_compare(running, target) != Ordering::Less
+    !is_version || version_order(running, target) != Ordering::Less
 }
 
 /// `CoolifyUpgradeStatus::compareAndWriteCommand($expected, $line)`: a shell command that writes
@@ -587,11 +695,11 @@ async fn start_update(jobs: &Jobs, current: &str, manual: bool) -> Result<bool, 
         .fetch_one(db)
         .await
         .map_err(|e| e.to_string())?;
-        if !auto || version_compare(&latest, current) != Ordering::Greater {
+        if !auto || version_order(&latest, current) != Ordering::Greater {
             return Ok(false);
         }
     }
-    if version_compare(&latest, current) == Ordering::Less {
+    if version_order(&latest, current) == Ordering::Less {
         return Err(format!(
             "Cannot downgrade from {current} to {latest}. If you need to downgrade, please do so manually via Docker commands."
         )
@@ -796,6 +904,200 @@ mod tests {
         assert_eq!(version_of(&versions).as_deref(), Some("4.5.3-rs.1"));
     }
 
+    /// A channel file can omit `stable`, or any other channel, and stay a channel file.
+    #[test]
+    fn a_channel_file_without_stable_uses_the_followed_channel() {
+        let file = json!({
+            "preview": {"coolify": {"version": "4.7.10-beta.1"}},
+            "nightly": {"coolify": {"version": "4.7.10-beta.2"}},
+        });
+        let (name, versions) = channel_versions(&file, &channel("preview", None), "4.7.9");
+        assert_eq!(name, "preview");
+        assert_eq!(version_of(&versions).as_deref(), Some("4.7.10-beta.1"));
+        assert_eq!(
+            latest_in(&file, &channel("nightly", None), "4.7.9").as_deref(),
+            Some("4.7.10-beta.2")
+        );
+        // Without a stable block there is no stable release to install.
+        let (name, versions) = channel_versions(&file, &channel("stable", None), "4.7.9");
+        assert_eq!(name, "stable");
+        assert_eq!(version_of(&versions), None);
+        assert_eq!(latest_in(&file, &channel("stable", None), "4.7.9"), None);
+    }
+
+    /// Absent channels are skipped; a stable-only channel file still serves every channel.
+    #[test]
+    fn absent_channels_fall_back_to_the_newest_available_one() {
+        let file = json!({
+            "stable": {"coolify": {"version": "4.7.9-rs.2"}},
+            "nightly": {"coolify": {"version": "4.7.10-rc.1"}},
+        });
+        assert_eq!(
+            latest_in(&file, &channel("preview", None), "4.7.9").as_deref(),
+            Some("4.7.9-rs.2")
+        );
+        assert_eq!(
+            latest_in(&file, &channel("nightly", None), "4.7.9").as_deref(),
+            Some("4.7.10-rc.1")
+        );
+        let stable_only = json!({"stable": {"coolify": {"version": "4.7.9-rs.2"}}});
+        for name in ["stable", "preview", "nightly"] {
+            assert_eq!(
+                latest_in(&stable_only, &channel(name, None), "4.7.9").as_deref(),
+                Some("4.7.9-rs.2"),
+                "{name}"
+            );
+        }
+        // Channel blocks of the old `coolify.v4` shape are accepted too.
+        let v4 = json!({"stable": {"coolify": {"v4": {"version": "4.7.9-rs.3"}}}});
+        assert_eq!(
+            latest_in(&v4, &channel("preview", None), "4.7.9").as_deref(),
+            Some("4.7.9-rs.3")
+        );
+    }
+
+    #[test]
+    fn a_stable_only_file_works_in_both_valid_formats_for_every_channel() {
+        let old = json!({"coolify": {"v4": {"version": "4.5.3-rs.1"}}});
+        let current = json!({"coolify": {"version": "4.7.9-rs.2"}});
+        for file in [&old, &current] {
+            for name in ["stable", "preview", "nightly"] {
+                let (selected, versions) = channel_versions(file, &channel(name, None), "4.5.3");
+                assert_eq!(selected, "stable");
+                assert!(version_of(&versions).is_some());
+            }
+        }
+        assert_eq!(
+            latest_in(&old, &channel("nightly", None), "4.5.3").as_deref(),
+            Some("4.5.3-rs.1")
+        );
+        assert_eq!(
+            latest_in(&current, &channel("nightly", None), "4.7.9").as_deref(),
+            Some("4.7.9-rs.2")
+        );
+    }
+
+    #[test]
+    fn a_channel_file_with_a_malformed_channel_block_is_ignored() {
+        let file = json!({
+            "stable": {"coolify": {"version": "4.7.9-rs.2"}},
+            "preview": {"coolify": {}},
+            "nightly": "not a channel",
+        });
+        assert_eq!(
+            latest_in(&file, &channel("preview", None), "4.7.9").as_deref(),
+            Some("4.7.9-rs.2")
+        );
+        assert_eq!(
+            latest_in(&file, &channel("nightly", None), "4.7.9").as_deref(),
+            Some("4.7.9-rs.2")
+        );
+    }
+
+    /// PHP orders pre-releases below their release; coolify-rs builds stay above it.
+    #[test]
+    fn prereleases_sort_below_their_release() {
+        use Ordering::{Equal, Greater, Less};
+        assert_eq!(version_order("4.7.10-beta.1", "4.7.10"), Less);
+        assert_eq!(version_order("4.7.10-rc.1", "4.7.10-beta.1"), Greater);
+        assert_eq!(version_order("4.7.10-beta.10", "4.7.10-beta.2"), Greater);
+        assert_eq!(version_order("4.7.10-beta.1", "4.7.9-rs.2"), Greater);
+        assert_eq!(version_order("4.7.9-rs.1", "4.7.9"), Greater);
+        assert_eq!(version_order("4.7.9-rs.2", "4.7.9-rs.1"), Greater);
+        assert_eq!(version_order("4.7.9-rs.10", "4.7.9-rs.9"), Greater);
+        assert_eq!(version_order("4.5.3", "4.5.3-rs.1"), Less);
+        assert_eq!(version_order("4.7.9-rs.2", "4.7.9-rs.2"), Equal);
+    }
+
+    #[test]
+    fn a_preview_older_than_stable_is_not_the_newest_channel() {
+        let file = json!({
+            "stable": {"coolify": {"version": "4.7.0"}},
+            "preview": {"coolify": {"version": "4.7.0-beta.1"}},
+            "nightly": {"coolify": {"version": "4.7.0-rc.1"}},
+        });
+        assert_eq!(
+            newest_update_channel(&file, &channel("preview", None), "4.6.0"),
+            "stable"
+        );
+        assert_eq!(
+            latest_in(&file, &channel("nightly", None), "4.6.0").as_deref(),
+            Some("4.7.0")
+        );
+        assert!(!update_is_available(
+            &file,
+            &channel("preview", None),
+            "4.7.0"
+        ));
+    }
+
+    #[test]
+    fn metadata_fallbacks_do_not_authorize_upgrade_scripts() {
+        let metadata = "https://metadata.test/versions.json";
+        let script = "https://release.test/custom/upgrade.sh";
+        assert_eq!(
+            resolve_versions_url(None, Some(metadata), None).as_deref(),
+            Some(metadata)
+        );
+        for channel in CHANNELS {
+            assert_eq!(resolve_upgrade_script_url(channel, None, None), None);
+        }
+        assert_eq!(
+            resolve_upgrade_script_url("stable", None, Some(metadata)),
+            None
+        );
+        assert_eq!(
+            resolve_upgrade_script_url("stable", Some(script), Some(metadata)).as_deref(),
+            Some(script)
+        );
+        assert_eq!(
+            resolve_upgrade_script_url("preview", None, Some(metadata)).as_deref(),
+            Some("https://metadata.test/preview/upgrade.sh")
+        );
+        assert_eq!(
+            resolve_upgrade_script_url("nightly", None, Some(metadata)).as_deref(),
+            Some("https://metadata.test/nightly/upgrade.sh")
+        );
+        assert_eq!(
+            resolve_upgrade_script_url("other", Some(script), Some(metadata)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_versions_file_comes_from_the_installations_own_address() {
+        assert_eq!(
+            resolve_versions_url(
+                Some("https://rs.test/versions.json"),
+                Some("https://v.test/v.json"),
+                Some("https://cdn.test")
+            ),
+            Some("https://rs.test/versions.json".to_owned())
+        );
+        assert_eq!(
+            resolve_versions_url(
+                None,
+                Some("https://v.test/v.json"),
+                Some("https://cdn.test")
+            ),
+            Some("https://v.test/v.json".to_owned())
+        );
+        assert_eq!(
+            resolve_versions_url(Some(" "), None, Some("https://cdn.test/")),
+            Some("https://cdn.test/coolify/versions.json".to_owned())
+        );
+        assert_eq!(resolve_versions_url(None, None, None), None);
+    }
+
+    #[test]
+    fn a_versions_file_is_a_json_object_or_array() {
+        assert!(parse_versions(r#"{"coolify":{"version":"4.7.9"}}"#).is_some());
+        assert!(parse_versions("[]").is_some());
+        assert!(parse_versions("42").is_none());
+        assert!(parse_versions("\"text\"").is_none());
+        assert!(parse_versions("not json").is_none());
+    }
+
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&Utc))
@@ -806,22 +1108,16 @@ mod tests {
     /// the feed's latest version and the upgrade status with the target version.
     #[test]
     fn release_versions_compare() {
+        assert_eq!(version_order("4.5.3-rs.2", "4.5.3-rs.1"), Ordering::Greater);
         assert_eq!(
-            version_compare("4.5.3-rs.2", "4.5.3-rs.1"),
+            version_order("4.5.3-rs.10", "4.5.3-rs.9"),
             Ordering::Greater
         );
-        assert_eq!(
-            version_compare("4.5.3-rs.10", "4.5.3-rs.9"),
-            Ordering::Greater
-        );
-        assert_eq!(
-            version_compare("4.5.4-rs.1", "4.5.3-rs.9"),
-            Ordering::Greater
-        );
-        assert_eq!(version_compare("4.5.3-rs.1", "4.5.3-rs.1"), Ordering::Equal);
-        assert_eq!(version_compare("4.5.3-rs.1", "4.5.4-rs.1"), Ordering::Less);
+        assert_eq!(version_order("4.5.4-rs.1", "4.5.3-rs.9"), Ordering::Greater);
+        assert_eq!(version_order("4.5.3-rs.1", "4.5.3-rs.1"), Ordering::Equal);
+        assert_eq!(version_order("4.5.3-rs.1", "4.5.4-rs.1"), Ordering::Less);
         // Upstream's own release number never offers an rs build of it as an upgrade.
-        assert_ne!(version_compare("4.5.3", "4.5.3-rs.1"), Ordering::Greater);
+        assert_ne!(version_order("4.5.3", "4.5.3-rs.1"), Ordering::Greater);
         let now = at("2026-11-01T10:10:00+00:00");
         let done = status_from_file(
             "6|Done|2026-11-01T10:09:00+00:00",

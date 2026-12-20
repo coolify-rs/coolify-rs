@@ -113,11 +113,22 @@ async fn page_answer(state: &AppState, headers: &HeaderMap, path: &str) -> Optio
 pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Response {
     let path = req.uri().path().to_string();
     if is_api_path(&path) {
-        return if upstream_has_route(req.method().as_str(), &path) {
+        let rate_headers = if crate::throttle_api::is_api_path(&path) {
+            let ip = crate::auth::client_ip(&state, &req);
+            match state.api_rate_limiter.check_ip(&path, ip) {
+                crate::throttle_api::Outcome::Allowed(h) => h,
+                crate::throttle_api::Outcome::Limited(res) => return res,
+            }
+        } else {
+            None
+        };
+        let mut res = if upstream_has_route(req.method().as_str(), &path) {
             ApiError::NotPorted.into_response()
         } else {
             ApiError::RouteNotFound.into_response()
         };
+        crate::throttle_api::apply_headers(&mut res, rate_headers);
+        return res;
     }
     let Some(dir) = state.ui_dir.clone() else {
         return ApiError::RouteNotFound.into_response();
