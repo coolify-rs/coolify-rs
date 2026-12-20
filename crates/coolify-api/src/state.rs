@@ -39,6 +39,8 @@ pub struct Inner {
     pub failed_api_requests: crate::throttle_failed_api::FailedApiRequests,
     /// `OidcDiscoveryService`'s process cache of discovery documents and JWKS.
     pub(crate) oidc_cache: crate::ui_auth::oauth::OidcCache,
+    /// `ThrottleRequests:api`: per-minute API rate limits and `X-RateLimit-*` headers.
+    pub api_rate_limiter: crate::throttle_api::ApiRateLimiter,
 }
 
 /// Optional settings; `Default` is suitable for tests.
@@ -54,6 +56,9 @@ pub struct Options {
     /// `config('api.failed_request_rate_limit')`; `None` reads `API_FAILED_REQUEST_RATE_LIMIT`
     /// (default 30). 0 turns the throttle of failed API requests off.
     pub failed_api_request_limit: Option<i64>,
+    /// `config('api.rate_limit')`; `None` reads `API_RATE_LIMIT` (default 200). 0 turns API rate
+    /// limiting off.
+    pub api_rate_limit: Option<i64>,
 }
 
 impl Default for Options {
@@ -68,6 +73,7 @@ impl Default for Options {
             plugins: None,
             allow_unverified_plugins: false,
             failed_api_request_limit: None,
+            api_rate_limit: None,
         }
     }
 }
@@ -110,6 +116,7 @@ impl AppState {
                 o.failed_api_request_limit,
             ),
             oidc_cache: crate::ui_auth::oauth::OidcCache::default(),
+            api_rate_limiter: crate::throttle_api::ApiRateLimiter::new(o.api_rate_limit),
         }));
         crate::plugin_bridge::connect(&state);
         state
