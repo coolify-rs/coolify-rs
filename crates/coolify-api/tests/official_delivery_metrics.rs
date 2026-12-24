@@ -785,22 +785,29 @@ async fn concurrent_events_are_all_recorded() {
     install(&h).await;
     enable(&h, "acme_owner_write").await;
     let host = h.state.plugins.clone().unwrap();
+    // Await the concurrent deliveries instead of polling the rate-limited API.
+    let mut deliveries = tokio::task::JoinSet::new();
     for n in 0..30 {
         let kind = if n % 3 == 0 {
             "deployment.failed"
         } else {
             "deployment.succeeded"
         };
-        host.dispatch(1, kind, deployment(&format!("app-{}", n % 4), "web", n));
+        let event = coolify_plugins::Event {
+            kind: kind.to_owned(),
+            version: coolify_domain::plugin_events::PAYLOAD_VERSION,
+            team_id: 1,
+            payload: deployment(&format!("app-{}", n % 4), "web", n).to_string(),
+        };
+        let host = host.clone();
+        deliveries.spawn(async move { host.call_event(ID, event).await });
     }
-    let mut v = Value::Null;
-    for _ in 0..200 {
-        v = get_json(&h, "/metrics.json", "acme_owner_read").await;
-        if v["storage"]["deployments"] == 30 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Some(result) = deliveries.join_next().await {
+        result
+            .expect("delivery task panicked")
+            .expect("plugin event failed");
     }
+    let v = get_json(&h, "/metrics.json", "acme_owner_read").await;
     assert_eq!(v["storage"]["deployments"], 30, "{v}");
     assert_eq!(v["metrics"]["deployments"], 30);
     assert_eq!(v["metrics"]["failed"], 10);
