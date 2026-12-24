@@ -907,11 +907,7 @@ async fn remembered_canvas_view_redirects_on_server() {
     h.finish().await;
 }
 
-/// Member access grants work on service pages, resource environment variables, storages,
-/// scheduled tasks, previews, database backups, project/environment shared variables, and
-/// `/ui/session` reports project/environment shared-variable nav visibility accurately.
-#[tokio::test]
-async fn member_access_grants_apply_across_resource_pages_and_shared_var_nav() {
+async fn grant_fixture() -> Harness {
     let h = Harness::new().await;
     let enc = coolify_compat::Encrypter::new(common::APP_KEY).unwrap();
     let env_val = enc.encrypt_serialized("top-secret-env");
@@ -942,6 +938,157 @@ async fn member_access_grants_apply_across_resource_pages_and_shared_var_nav() {
         ),
     )
     .await;
+    h
+}
+
+async fn grant_project(h: &Harness, levels: &[&str]) {
+    sqlx::query("UPDATE team_user SET access = $1 WHERE team_id = 1 AND user_id = 2")
+        .bind(json!([{"scope":"project", "uuid":"prj-g", "levels": levels}]))
+        .execute(h.tdb.db.pool())
+        .await
+        .unwrap();
+}
+
+// A 501 here means the request reached the job dispatcher. This harness has no remote.
+#[tokio::test]
+async fn preview_deploy_only_cannot_create_or_retag() {
+    let h = grant_fixture().await;
+    grant_project(&h, &["deploy"]).await;
+    exec(&h, "UPDATE applications SET build_pack='dockerimage' WHERE id=940;
+        INSERT INTO application_previews (uuid, application_id, pull_request_id, pull_request_html_url, docker_registry_image_tag)
+        VALUES ('existing',940,1,'','stable')").await;
+    let bob = Ui::login(&h, "bob@example.test").await;
+    let path = "/ui/resources/application/app-g/previews/deploy";
+    let mut statuses = Vec::new();
+    for (pr, tag) in [(1, "stable"), (1, "changed"), (2, "new")] {
+        statuses.push(
+            bob.send("POST", path, Some(json!({"pull_request_id":pr,"tag":tag})))
+                .await
+                .status,
+        );
+    }
+    assert_eq!(statuses, [501, 403, 403]);
+    let tags: Vec<String> = sqlx::query_scalar(
+        "SELECT docker_registry_image_tag FROM application_previews WHERE application_id=940",
+    )
+    .fetch_all(h.tdb.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(tags, ["stable"]);
+    grant_project(&h, &["write"]).await;
+    for pr in [1, 2] {
+        assert_eq!(
+            bob.send(
+                "POST",
+                path,
+                Some(json!({"pull_request_id":pr,"tag":"changed"}))
+            )
+            .await
+            .status,
+            501
+        );
+    }
+    let changed: i64 = sqlx::query_scalar("SELECT count(*) FROM application_previews WHERE application_id=940 AND docker_registry_image_tag='changed'").fetch_one(h.tdb.db.pool()).await.unwrap();
+    assert_eq!(changed, 2);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn gpu_refresh_requires_admin_for_every_server() {
+    let h = grant_fixture().await;
+    grant_project(&h, &["write"]).await;
+    let bob = Ui::login(&h, "bob@example.test").await;
+    let alice = Ui::login(&h, "alice@example.test").await;
+    let path = "/ui/resources/application/app-g/gpus/refresh";
+    let advanced = "/ui/resources/application/app-g/advanced";
+    assert_eq!(bob.get(advanced).await["can_refresh_gpus"], false);
+    assert_eq!(alice.get(advanced).await["can_refresh_gpus"], true);
+    let member = bob.send("POST", path, None).await.status;
+    assert_eq!(alice.send("POST", path, None).await.status, 501);
+    exec(&h, r#"INSERT INTO servers (id,uuid,name,ip,team_id,private_key_id,proxy) VALUES (941,'other-node','other','10.4.0.2',2,940,'{}');
+        INSERT INTO standalone_dockers (id,uuid,name,network,server_id) VALUES (941,'dst-other','d','coolify',941);
+        INSERT INTO additional_destinations (application_id,server_id,standalone_docker_id) VALUES (940,941,941)"#).await;
+    assert_eq!(
+        [member, alice.send("POST", path, None).await.status],
+        [403, 403]
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn backup_history_cleanup_needs_delete_not_write() {
+    let h = grant_fixture().await;
+    exec(&h,r#"INSERT INTO local_persistent_volumes (id,uuid,name,mount_path,resource_type,resource_id) VALUES (940,'vol-g','data','/data','App\Models\Application',940);
+        INSERT INTO scheduled_volume_backups (uuid,backupable_type,backupable_id,team_id,frequency) VALUES ('backup-g','App\Models\LocalPersistentVolume',940,1,'daily')"#).await;
+    let bob = Ui::login(&h, "bob@example.test").await;
+    for (level, expected) in [("write", 403), ("delete", 200)] {
+        grant_project(&h, &[level]).await;
+        let mut statuses = Vec::new();
+        for base in [
+            "/ui/databases/db-g/backup-executions",
+            "/ui/volume-backups/application/app-g/backup-g/executions",
+        ] {
+            for action in ["cleanup-failed", "cleanup-deleted"] {
+                statuses.push(
+                    bob.send(
+                        "POST",
+                        &format!("{base}/{action}"),
+                        Some(json!({"password":common::PASSWORD})),
+                    )
+                    .await
+                    .status,
+                );
+            }
+        }
+        assert_eq!(statuses, [expected; 4], "{level}");
+        let history = bob
+            .get("/ui/volume-backups/application/app-g/backup-g/executions")
+            .await;
+        assert_eq!(history["can_delete"], level == "delete");
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn service_part_restart_requires_write() {
+    let h = grant_fixture().await;
+    exec(
+        &h,
+        "INSERT INTO service_applications (uuid,name,service_id) VALUES ('part-g','web',940)",
+    )
+    .await;
+    grant_project(&h, &["deploy"]).await;
+    let bob = Ui::login(&h, "bob@example.test").await;
+    let path = "/ui/services/svc-g/resources/part-g/restart";
+    assert_eq!(bob.send("POST", path, None).await.status, 403);
+    grant_project(&h, &["write"]).await;
+    assert_eq!(bob.send("POST", path, None).await.status, 501);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_task_deletion_requires_write_and_delete() {
+    let h = grant_fixture().await;
+    exec(&h,"INSERT INTO scheduled_tasks (uuid,name,command,frequency,application_id,team_id) VALUES ('task-g','nightly','true','0 0 * * *',940,1)").await;
+    let bob = Ui::login(&h, "bob@example.test").await;
+    let base = "/ui/resources/application/app-g/scheduled-tasks";
+    for levels in [&["write"][..], &["delete"], &["write", "delete"]] {
+        grant_project(&h, levels).await;
+        let allowed = levels.len() == 2;
+        let tasks = bob.get(base).await;
+        let result = bob.send("DELETE", &format!("{base}/task-g"), None).await;
+        assert_eq!(result.status, if allowed { 200 } else { 403 }, "{levels:?}");
+        assert_eq!(tasks["can_delete"], allowed);
+    }
+    h.finish().await;
+}
+
+/// Member access grants work on service pages, resource environment variables, storages,
+/// scheduled tasks, previews, database backups, project/environment shared variables, and
+/// `/ui/session` reports project/environment shared-variable nav visibility accurately.
+#[tokio::test]
+async fn member_access_grants_apply_across_resource_pages_and_shared_var_nav() {
+    let h = grant_fixture().await;
 
     // 1. Resource-only read:sensitive grant on app-g: can read env values, cannot mutate envs,
     //    and /ui/session hides both project and environment shared-variable nav entries.
@@ -1084,7 +1231,7 @@ async fn member_access_grants_apply_across_resource_pages_and_shared_var_nav() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["uuid"] == "prj-g"),
+            .any(|p| p["uuid"] == "prj-g" && p["variables"] == 1),
         "project with project access must be listed: {owners}"
     );
     // Project variables are available as references, team variables stay hidden.
@@ -1296,6 +1443,7 @@ async fn environment_grant_controls_shared_variable_nav_and_owners() {
         .iter()
         .find(|p| p["uuid"] == "prj-980")
         .expect("project with granted environment");
+    assert!(project.get("variables").is_none());
     let envs = project["environments"].as_array().unwrap();
     assert_eq!(envs.len(), 1, "{owners_envs}");
     assert_eq!(envs[0]["uuid"], "env-980");

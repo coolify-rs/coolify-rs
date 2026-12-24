@@ -1213,6 +1213,7 @@ async fn executions(
             .map(str::to_owned)
     });
     Ok(ok(json!({
+        "can_delete": ctx.can_res(AccessLevel::Delete, &res),
         "executions": list,
         "total": total,
         "page": page,
@@ -1230,7 +1231,7 @@ async fn cleanup_failed(
     Path((kind, uuid, backup)): Path<(String, String, String)>,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.can_res(AccessLevel::Write, &res) {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let b = find_schedule(&state, &res, &backup).await?;
@@ -1251,7 +1252,7 @@ async fn cleanup_deleted(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.can_res(AccessLevel::Write, &res) {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

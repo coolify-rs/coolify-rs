@@ -802,6 +802,9 @@ async fn owners(
             }
             if let Value::Object(m) = &mut p {
                 m.remove("id");
+                if !project_readable {
+                    m.remove("variables");
+                }
                 m.insert("environments".into(), Value::Array(envs));
             }
             Some(p)

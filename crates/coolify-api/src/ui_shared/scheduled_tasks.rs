@@ -290,7 +290,7 @@ async fn index(
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
     let can_update = ctx.can_res(AccessLevel::Write, &res);
-    let can_delete = ctx.can_res(AccessLevel::Delete, &res);
+    let can_delete = can_update && ctx.can_res(AccessLevel::Delete, &res);
     let mut rows = Vec::new();
     for task in tasks::list(&state.db, owner).await? {
         let latest = tasks::executions(&state.db, id_of(&task)).await?;
@@ -512,7 +512,7 @@ async fn destroy(
     Path((kind, uuid, task)): Path<(String, String, String)>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.can_res(AccessLevel::Delete, &res) {
+    if !ctx.can_res(AccessLevel::Delete, &res) || !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let task = owned_task(&state, owner, &task).await?;

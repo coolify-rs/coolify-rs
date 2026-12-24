@@ -123,18 +123,22 @@ async fn refresh_gpus(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.can_res(AccessLevel::Write, &res) {
+    if !ctx.is_team_admin() || !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
-    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let mut ids: Vec<i64> = res.server_id.into_iter().collect();
     ids.extend(ops::additional_server_ids(&state.db, res.id).await?);
     ids.dedup();
     let mut functional = Vec::new();
     for id in ids {
-        if let Some(row) = servers::find_by_id(&state.db, id).await?
-            && ServerInfo::from_row(&row).is_functional()
-        {
+        let Some(row) = servers::find_by_id(&state.db, id).await? else {
+            continue;
+        };
+        // ServerPolicy::update requires admin rights in the server's own team.
+        if row.team_id != ctx.team_id {
+            return Err(ApiError::Unauthorized);
+        }
+        if ServerInfo::from_row(&row).is_functional() {
             functional.push(row);
         }
     }
@@ -150,6 +154,7 @@ async fn refresh_gpus(
             "Validate the server connection before you refresh GPUs.".to_owned(),
         ));
     }
+    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let mut failed: Vec<String> = Vec::new();
     for row in functional {
         if !matches!(gather_server_metadata(jobs, row.id).await, Ok(true)) {

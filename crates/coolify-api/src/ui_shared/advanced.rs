@@ -154,6 +154,7 @@ async fn show(
         "server_certificate_resolver": server_setting("traefik_certificate_resolver").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "letsencrypt".to_owned()),
         "certificate_resolver_mode": if resolver.is_empty() { "server" } else if resolver == "none" { "none" } else { "custom" },
         "certificate_resolver_name": (!resolver.is_empty() && resolver != "none").then_some(resolver),
+        "can_refresh_gpus": ctx.is_team_admin() && ctx.can_res(AccessLevel::Write, &res),
         "gpu_servers": gpu_servers(&state, &res, server.as_ref()).await?,
     }))
     .into_response())

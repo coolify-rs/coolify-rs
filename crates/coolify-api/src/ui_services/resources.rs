@@ -558,7 +558,7 @@ pub async fn restart(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_service(&ctx, &s, AccessLevel::Deploy)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     jobs_of(&state)?.spawn_sub_restart(s, part.clone());
     Ok(ok(json!({
         "message": if part.is_application() {

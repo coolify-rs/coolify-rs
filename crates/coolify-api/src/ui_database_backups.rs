@@ -793,7 +793,7 @@ async fn history_cleanup_failed(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.can_db(AccessLevel::Write, &d) {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     for id in schedule_ids(&state, &d).await? {
@@ -809,7 +809,7 @@ async fn history_cleanup_deleted(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.can_db(AccessLevel::Write, &d) {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     let mut count = 0;

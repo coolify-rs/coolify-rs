@@ -610,6 +610,9 @@ async fn find_or_create(
     if !creates {
         return Ok((None, false));
     }
+    if !ctx.can_app(AccessLevel::Write, a) {
+        return Err(ApiError::Unauthorized);
+    }
     let created = ops::create_preview(
         &state.db,
         &NewPreview {
@@ -658,6 +661,9 @@ async fn save_docker_tag(
     };
     if text(preview, "docker_registry_image_tag") == Some(tag) {
         return Ok(());
+    }
+    if !ctx.can_app(AccessLevel::Write, a) {
+        return Err(ApiError::Unauthorized);
     }
     ops::update_preview(
         &state.db,
