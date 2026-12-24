@@ -17,6 +17,7 @@
     uuid,
     task,
     canUpdate,
+    canDelete,
     isRunning,
     isService,
     timezone,
@@ -27,6 +28,7 @@
     uuid: string;
     task: ScheduledTaskRow;
     canUpdate: boolean;
+    canDelete: boolean;
     isRunning: boolean;
     isService: boolean;
     timezone: string;
@@ -46,7 +48,7 @@
   const sections = $derived([
     ['general', 'General'],
     ['executions', 'Executions'],
-    ...(canUpdate ? [['danger', 'Danger Zone']] : []),
+    ...(canDelete ? [['danger', 'Danger Zone']] : []),
   ]);
   let active = $state('general');
   let form = $state(fromTask());
@@ -180,7 +182,7 @@
     </SettingsSection>
   </div>
 
-  {#if canUpdate}
+  {#if canDelete}
     <div class="application-settings-form" class:hidden={active !== 'danger'}>
       <SettingsSection title="Delete scheduled task" description="Permanently remove this task and its execution history.">
         <DangerZone title="This action cannot be undone.">

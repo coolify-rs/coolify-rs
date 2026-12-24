@@ -111,6 +111,7 @@
   }
 
   // Executions
+  let canDelete = $state(false);
   let executions = $state<VolumeExecution[]>([]);
   let total = $state(0);
   let page = $state(1);
@@ -127,6 +128,7 @@
   }
   async function loadExecutions() {
     const r = await volumeBackupsUi.executions(kind, uuid, backupUuid, page, perPage);
+    canDelete = r.can_delete;
     executions = r.executions;
     total = r.total;
     timezone = r.server_timezone;
@@ -233,15 +235,17 @@
       <div>
         <SettingsSection title="Executions" description="Review generated archives, availability, and cleanup status." flush>
           {#snippet actions()}
-            <button
-              type="button"
-              class="button"
-              onclick={async () => {
-                await volumeBackupsUi.cleanupFailed(kind, uuid, backupUuid);
-                await loadExecutions();
-              }}>Cleanup failed</button
-            >
-            <button type="button" class="button button-error" onclick={() => (cleaning = true)}>Cleanup deleted</button>
+            {#if canDelete}
+              <button
+                type="button"
+                class="button"
+                onclick={async () => {
+                  await volumeBackupsUi.cleanupFailed(kind, uuid, backupUuid);
+                  await loadExecutions();
+                }}>Cleanup failed</button
+              >
+              <button type="button" class="button button-error" onclick={() => (cleaning = true)}>Cleanup deleted</button>
+            {/if}
           {/snippet}
 
           {#if loaded && total > 0}
@@ -296,7 +300,7 @@
                         <Reicon name="upload" class="size-3.5 rotate-180" />
                       </button>
                     {/if}
-                    {#if recoveryPending(e) && e.status !== 'running'}
+                    {#if canDelete && recoveryPending(e) && e.status !== 'running'}
                       <RowActions label="Backup actions">
                         <RowAction onclick={() => retryRecovery(e.id)}>Retry recovery</RowAction>
                         {#snippet danger()}
@@ -307,7 +311,7 @@
                       <button type="button" class="icon-button shrink-0" onclick={() => retryRecovery(e.id)} title="Retry recovery" aria-label="Retry recovery">
                         <Reicon name="refresh" class="size-3.5" />
                       </button>
-                    {:else if e.status !== 'running'}
+                    {:else if canDelete && e.status !== 'running'}
                       <button
                         type="button"
                         class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"

@@ -51,7 +51,7 @@ export interface Owners {
     uuid: string;
     name: string;
     description: string | null;
-    variables: number;
+    variables?: number;
     environments: { uuid: string; name: string; description: string | null }[];
   }[];
   servers: { uuid: string; name: string; description: string | null; ip: string; functional: boolean }[];

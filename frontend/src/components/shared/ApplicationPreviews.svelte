@@ -408,10 +408,12 @@
                   <Reicon name="external-link" class="size-3" />
                 </a>
               </div>
-              <div class="flex shrink-0 items-center gap-2">
-                <button type="button" class="button" onclick={() => run(() => previewsUi.add(uuid, pull.number, pull.html_url))}>Configure</button>
-                <button type="button" class="button" onclick={() => runDeploy(() => previewsUi.deploy(uuid, { pull_request_id: pull.number, html_url: pull.html_url, add: true }))}>Deploy preview</button>
-              </div>
+              {#if canUpdate}
+                <div class="flex shrink-0 items-center gap-2">
+                  <button type="button" class="button" onclick={() => run(() => previewsUi.add(uuid, pull.number, pull.html_url))}>Configure</button>
+                  <button type="button" class="button" onclick={() => runDeploy(() => previewsUi.deploy(uuid, { pull_request_id: pull.number, html_url: pull.html_url, add: true }))}>Deploy preview</button>
+                </div>
+              {/if}
             </div>
           {:else}
             <Empty size="sm" title="No open pull requests" description="No open pull requests were found for this repository." iconName="sources" />
