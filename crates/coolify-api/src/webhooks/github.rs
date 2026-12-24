@@ -247,7 +247,7 @@ pub async fn manual(
     {
         Ok(r) => r,
         Err(Failure::Invalid(e)) => text_response(e.0),
-        Err(Failure::Other(e)) => server_error(&e),
+        Err(Failure::Other(e)) => server_error(&headers, &e),
     }
 }
 
@@ -482,7 +482,7 @@ pub async fn normal(
     match normal_inner(&state, &headers, &uri, &body, &event).await {
         Ok(r) => r,
         Err(Failure::Invalid(e)) => text_response(e.0),
-        Err(Failure::Other(e)) => server_error(&e),
+        Err(Failure::Other(e)) => server_error(&headers, &e),
     }
 }
 

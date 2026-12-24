@@ -9,6 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::IntoResponse;
+use coolify_compat::yaml::PhpValue;
 use coolify_db::application_ops::{self as ops, NewPreview};
 use coolify_db::applications::{self as apps, ApplicationRow};
 use coolify_db::records::Record;
@@ -19,7 +20,7 @@ use coolify_jobs::applications::ops::{
     preview_fqdn_compose,
 };
 use coolify_jobs::applications::queue::{QueueOptions, Queued};
-use coolify_jobs::compose_parser::{php, service, validate as compose_validate};
+use coolify_jobs::compose_parser::{php, service, validate as compose_validate, volumes};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -225,6 +226,205 @@ pub(crate) async fn deploy_preview(
     Ok(Some(preview))
 }
 
+/// A Compose bind mount of the file that a preview can store before its panels load.
+struct PreviewBind {
+    source: String,
+    target: String,
+    content: Option<String>,
+    explicit_directory: Option<bool>,
+    string_volume: Option<String>,
+    keeps_missing_host_path: bool,
+}
+
+impl PreviewBind {
+    fn parse(volume: &PhpValue) -> Option<Self> {
+        match volume {
+            PhpValue::Str(text) => {
+                // A preview has no resolved variable environment; the deployment parser stores it.
+                if text.contains('$') {
+                    return None;
+                }
+                let parsed = compose_validate::parse_docker_volume_string(text).ok()?;
+                let source = parsed.source.unwrap_or_default();
+                if !volumes::source_is_local(&source) {
+                    return None;
+                }
+                let target = parsed.target.unwrap_or_default();
+                if target.is_empty() {
+                    return None;
+                }
+                Some(Self {
+                    source,
+                    target,
+                    content: None,
+                    explicit_directory: None,
+                    string_volume: Some(text.clone()),
+                    keeps_missing_host_path: false,
+                })
+            }
+            PhpValue::Array(_) => {
+                if php::get(volume, "type").map(php::to_string).as_deref() != Some("bind") {
+                    return None;
+                }
+                let source = bind_string_field(volume, "source")?;
+                let target = bind_string_field(volume, "target")?;
+                if source.contains('$') || target.contains('$') {
+                    return None;
+                }
+                if compose_validate::validate_compose_array_volume_source(&source).is_err()
+                    || compose_validate::validate_shell_safe_path(&target, "volume target").is_err()
+                    || compose_validate::validate_compose_content_volume_source(volume).is_err()
+                {
+                    return None;
+                }
+                Some(Self {
+                    source,
+                    target,
+                    content: php::get(volume, "content")
+                        .filter(|c| **c != PhpValue::Null)
+                        .map(php::to_string),
+                    explicit_directory: php::get(volume, "is_directory")
+                        .filter(|v| **v != PhpValue::Null)
+                        .or_else(|| php::get(volume, "isDirectory"))
+                        .filter(|v| **v != PhpValue::Null)
+                        .map(php::truthy),
+                    string_volume: None,
+                    keeps_missing_host_path: volumes::compose_bind_keeps_missing_host_path(volume),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn bind_string_field(volume: &PhpValue, key: &str) -> Option<String> {
+    match php::get(volume, key) {
+        Some(PhpValue::Str(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+async fn store_preview_bind(
+    state: &AppState,
+    a: &ApplicationRow,
+    bind: &PreviewBind,
+    main_directory: &str,
+) -> Result<(), ApiError> {
+    let found =
+        coolify_db::compose::file_volume_by_mount(&state.db, apps::MORPH, a.id, &bind.target)
+            .await?;
+    if bind.keeps_missing_host_path {
+        coolify_db::compose::forget_file_volumes(&state.db, apps::MORPH, a.id, &bind.target)
+            .await?;
+        return Ok(());
+    }
+    let Ok(resolved) = volumes::resolve_compose_bind_source(
+        &bind.source,
+        main_directory,
+        found.as_ref().map(|f| f.fs_path.as_str()),
+    ) else {
+        return Ok(());
+    };
+    let (stored_source, variable_source, _) = volumes::keep_saved_compose_bind_source(
+        &resolved,
+        bind.string_volume.as_deref(),
+        main_directory,
+        found.as_ref().map(|f| {
+            (
+                f.fs_path.as_str(),
+                f.mount_path.as_deref().unwrap_or_default(),
+            )
+        }),
+    );
+    match &found {
+        Some(f) => {
+            coolify_db::compose::file_volume_update(
+                &state.db,
+                f.id,
+                &stored_source,
+                variable_source.as_deref(),
+                &bind.target,
+                None,
+                f.is_directory,
+                state.now(),
+            )
+            .await?;
+        }
+        None => {
+            let content_encrypted = match (&bind.content, state.encrypter.as_ref()) {
+                (Some(text), Some(enc)) => Some(enc.encrypt_string(text)),
+                (Some(_), None) => return Err(ApiError::Internal),
+                (None, _) => None,
+            };
+            let is_directory = bind.explicit_directory.unwrap_or(bind.content.is_none());
+            let id = coolify_db::compose::file_volume_insert(
+                &state.db,
+                apps::MORPH,
+                a.id,
+                &stored_source,
+                variable_source.as_deref(),
+                &bind.target,
+                content_encrypted.as_deref(),
+                is_directory,
+                state.now(),
+            )
+            .await?;
+            if let Some(jobs) = &state.jobs {
+                jobs.spawn_created_application_file(a.id, id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The volume part of `applicationParser()` for a preview of `a`: the named volumes of the
+/// Compose file get their preview rows and its bind mounts get `local_file_volumes` rows, as
+/// upstream's `generate_preview_fqdn_compose()` parse does before it saves the preview.
+pub(crate) async fn persist_compose_preview_volumes(
+    state: &AppState,
+    a: &ApplicationRow,
+    pull_request_id: i64,
+) -> Result<(), ApiError> {
+    let raw = a.str("docker_compose_raw").unwrap_or_default();
+    for (name, target) in compose_preview_volumes(raw, &a.uuid, pull_request_id) {
+        coolify_db::compose::persistent_volume_upsert(
+            &state.db,
+            apps::MORPH,
+            a.id,
+            &name,
+            &target,
+            state.now(),
+        )
+        .await?;
+    }
+    let Ok(compose) = compose_validate::parse_docker_compose_yaml(raw) else {
+        return Ok(());
+    };
+    let Some(PhpValue::Array(services)) = php::get(&compose, "services") else {
+        return Ok(());
+    };
+    let main_directory = format!(
+        "{}/applications/{}",
+        volumes::BASE_CONFIGURATION_DIR,
+        a.uuid
+    );
+    for (_, service) in services {
+        let Some(PhpValue::Array(volumes)) = php::get(service, "volumes") else {
+            continue;
+        };
+        for (_, volume) in volumes {
+            let Some(bind) = PreviewBind::parse(volume) else {
+                continue;
+            };
+            if ["/var/run/docker.sock", "/tmp", "/tmp/"].contains(&bind.source.as_str()) {
+                continue;
+            }
+            store_preview_bind(state, a, &bind, &main_directory).await?;
+        }
+    }
+    Ok(())
+}
+
 /// `generate_preview_fqdn_compose()` or `generate_preview_fqdn()` for a preview of `a`, saved.
 pub(crate) async fn store_preview_domains(
     state: &AppState,
@@ -240,17 +440,7 @@ pub(crate) async fn store_preview_domains(
     let generated: Option<PreviewDomains> = if a.str("build_pack") == Some("dockercompose") {
         let raw = a.str("docker_compose_raw").unwrap_or_default();
         // The parse in `composeServiceNamesForPreview()` stores the preview's volumes.
-        for (name, target) in compose_preview_volumes(raw, &a.uuid, pull_request_id) {
-            coolify_db::compose::persistent_volume_upsert(
-                &state.db,
-                apps::MORPH,
-                a.id,
-                &name,
-                &target,
-                state.now(),
-            )
-            .await?;
-        }
+        persist_compose_preview_volumes(state, a, pull_request_id).await?;
         let names = compose_service_names(raw);
         Some(preview_fqdn_compose(
             a.str("docker_compose_domains"),

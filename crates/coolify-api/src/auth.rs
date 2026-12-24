@@ -279,7 +279,19 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
 }
 
 /// `auth:sanctum` + `api.token.team`.
-async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthCtx, ApiError> {
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthCtx, ApiError> {
+    let token = authenticate_sanctum(state, headers).await?;
+    authorize_token_team(state, token).await
+}
+
+/// `auth:sanctum`: verifies the bearer token and updates `last_used_at` when writable.
+async fn authenticate_sanctum(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<auth::AccessToken, ApiError> {
     let raw = bearer(headers).ok_or(ApiError::Unauthenticated)?;
     let parsed = parse_bearer_token(&raw).ok_or(ApiError::Unauthenticated)?;
     let now = state.now();
@@ -291,7 +303,14 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthCtx, 
     {
         tracing::warn!(error = %e, "could not update token last_used_at");
     }
+    Ok(token)
+}
 
+/// `api.token.team`: validates team membership and access grants of an authenticated token.
+async fn authorize_token_team(
+    state: &AppState,
+    token: auth::AccessToken,
+) -> Result<AuthCtx, ApiError> {
     let team_id = token.team_id().ok_or(ApiError::InvalidToken)?;
     let membership = coolify_db::access::membership(&state.db, team_id, token.user_id)
         .await?
@@ -342,18 +361,19 @@ async fn ip_check(state: &AppState, client: IpAddr) -> Result<(), ApiError> {
 
 /// `Handler::unauthenticated` for `api/*`: `auditLog('api.auth.unauthenticated', ...)`, recorded once
 /// per source and reason in the window of `auditFailureDeduplicationWindow` (300 seconds).
-async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &HeaderMap) {
-    if crate::rules::throttle(
-        &format!("audit-failure-dedup:api.auth.unauthenticated:{client}"),
-        1,
-        std::time::Duration::from_secs(300),
-    )
-    .is_some()
-    {
+pub(crate) async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &HeaderMap) {
+    let ip = client.to_string();
+    let fp = crate::audit::FailureFingerprint {
+        event: "api.auth.unauthenticated",
+        ip: Some(&ip),
+        reason: Some("Unauthenticated."),
+        ..crate::audit::FailureFingerprint::default()
+    };
+    if !crate::audit::first_failure_in_window(state, &fp, std::time::Duration::from_secs(300)) {
         return;
     }
     let meta = crate::audit::Meta {
-        ip: Some(client.to_string()),
+        ip: Some(ip),
         user_agent: Some(
             headers
                 .get(axum::http::header::USER_AGENT)
@@ -373,14 +393,31 @@ async fn audit_unauthenticated(state: &AppState, client: IpAddr, headers: &Heade
     .await;
 }
 
-/// Main group guard.
+/// Main group guard (`auth:sanctum` → `throttle:api` → `api.token.team` → `ApiAllowed`).
 pub async fn main_guard(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let headers = req.headers().clone();
     let client = client_ip(&state, &req);
+    let is_mcp_bridge = req
+        .extensions()
+        .get::<crate::mcp::rest_bridge::McpRestBridge>()
+        .is_some();
+    let token = match authenticate_sanctum(&state, &headers).await {
+        Ok(token) => token,
+        Err(e) => {
+            if matches!(e, ApiError::Unauthenticated) {
+                audit_unauthenticated(&state, client, &headers).await;
+            }
+            return e.into_response();
+        }
+    };
+    let rate_headers = match state.api_rate_limiter.check_user(token.user_id) {
+        crate::throttle_api::Outcome::Allowed(h) => h,
+        crate::throttle_api::Outcome::Limited(res) => return res,
+    };
     let result = async {
-        let ctx = authenticate(&state, &headers).await?;
+        let ctx = authorize_token_team(&state, token).await?;
         let settings = instance::api_settings(&state.db).await?;
-        if !settings.is_api_enabled {
+        if !settings.is_api_enabled && !is_mcp_bridge {
             return Err(ApiError::ApiDisabled);
         }
         if !api_ip_allowed(settings.allowed_ips.as_deref(), client) {
@@ -389,7 +426,7 @@ pub async fn main_guard(State(state): State<AppState>, mut req: Request, next: N
         Ok(ctx)
     }
     .await;
-    match result {
+    let mut response = match result {
         Ok(ctx) => {
             tracing::Span::current().record("team_id", ctx.team_id);
             let access = ctx.access.clone();
@@ -424,17 +461,14 @@ pub async fn main_guard(State(state): State<AppState>, mut req: Request, next: N
             audit_token_exceeds_access(&state, &ctx, client, &headers).await;
             ApiError::TokenExceedsAccess(ctx).into_response()
         }
-        Err(e) => {
-            if matches!(e, ApiError::Unauthenticated) {
-                audit_unauthenticated(&state, client, &headers).await;
-            }
-            e.into_response()
-        }
-    }
+        Err(e) => e.into_response(),
+    };
+    crate::throttle_api::apply_headers(&mut response, rate_headers);
+    response
 }
 
 /// `auditLog('api.auth.token_exceeds_access', ...)` of `EnsureTokenBelongsToCurrentTeamMember`.
-async fn audit_token_exceeds_access(
+pub(crate) async fn audit_token_exceeds_access(
     state: &AppState,
     ctx: &AuthCtx,
     client: IpAddr,
@@ -473,12 +507,23 @@ pub async fn disable_guard(
 ) -> Response {
     let headers = req.headers().clone();
     let client = client_ip(&state, &req);
-    let result = async {
-        ip_check(&state, client).await?;
-        authenticate(&state, &headers).await
+    if let Err(e) = ip_check(&state, client).await {
+        return e.into_response();
     }
-    .await;
-    match result {
+    let token = match authenticate_sanctum(&state, &headers).await {
+        Ok(token) => token,
+        Err(e) => {
+            if matches!(e, ApiError::Unauthenticated) {
+                audit_unauthenticated(&state, client, &headers).await;
+            }
+            return e.into_response();
+        }
+    };
+    let rate_headers = match state.api_rate_limiter.check_user(token.user_id) {
+        crate::throttle_api::Outcome::Allowed(h) => h,
+        crate::throttle_api::Outcome::Limited(res) => return res,
+    };
+    let mut response = match authorize_token_team(&state, token).await {
         Ok(ctx) => {
             let access = ctx.access.clone();
             req.extensions_mut().insert(ctx);
@@ -489,7 +534,9 @@ pub async fn disable_guard(
             ApiError::TokenExceedsAccess(ctx).into_response()
         }
         Err(e) => e.into_response(),
-    }
+    };
+    crate::throttle_api::apply_headers(&mut response, rate_headers);
+    response
 }
 
 /// The request's address, for what runs after the guard.

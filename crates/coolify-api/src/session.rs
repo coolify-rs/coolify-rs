@@ -1525,27 +1525,39 @@ pub(crate) fn signed_in(cookie: HeaderValue, body: Value) -> Response {
 }
 
 /// The once-a-minute key of `audit_failed_login`: hashed, so its size does not depend on the email.
+#[cfg_attr(not(test), allow(dead_code))]
 fn audit_failed_login_key(ip: &str, email: &str) -> String {
-    format!(
-        "audit-failure-dedup:{}",
-        hex_digest(&format!("{ip}|{}", email.trim().to_lowercase()))
+    crate::audit::failure_dedup_key(
+        "",
+        &crate::audit::FailureFingerprint {
+            event: "auth.user.login_failed",
+            ip: Some(ip),
+            attempted_email: Some(email),
+            ..crate::audit::FailureFingerprint::default()
+        },
     )
 }
 
 /// `auditLog('auth.user.login_failed', ...)`, once a minute per address and attempted email.
 async fn audit_failed_login(state: &AppState, email: &str, meta: &Meta) {
-    let key = audit_failed_login_key(meta.ip.as_deref().unwrap_or_default(), email);
-    if crate::rules::throttle(&key, 1, Duration::from_secs(60)).is_some() {
+    // Users sometimes type a password into the email field: only a valid address is stored.
+    let attempted_str = if email.is_empty() {
+        None
+    } else if crate::rules::is_email(email) {
+        Some(email)
+    } else {
+        Some("[invalid]")
+    };
+    let fp = crate::audit::FailureFingerprint {
+        event: "auth.user.login_failed",
+        ip: meta.ip.as_deref(),
+        attempted_email: attempted_str,
+        ..crate::audit::FailureFingerprint::default()
+    };
+    if !crate::audit::first_failure_in_window(state, &fp, Duration::from_secs(60)) {
         return;
     }
-    // Users sometimes type a password into the email field: only a valid address is stored.
-    let attempted = if email.is_empty() {
-        Value::Null
-    } else if crate::rules::is_email(email) {
-        json!(email)
-    } else {
-        json!("[invalid]")
-    };
+    let attempted = attempted_str.map_or(Value::Null, |s| json!(s));
     crate::audit::log_system(
         state,
         None,

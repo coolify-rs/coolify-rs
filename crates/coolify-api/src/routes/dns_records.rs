@@ -330,7 +330,13 @@ fn validate_body(
     let body = validated_json(headers, &Uri::from_static("/"), body)?.0;
     let mut errors = Map::new();
     let mut add = |field: &str, text: String| {
-        errors.insert(field.to_owned(), json!([text]));
+        if let Some(list) = errors
+            .entry(field.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+        {
+            list.push(Value::String(text));
+        }
     };
     for &(field, required) in fields {
         let attribute = field.replace('_', " ");
@@ -342,15 +348,17 @@ fn validate_body(
                 add(field, "This field is required.".to_owned())
             }
             None | Some(Value::Null) => {}
-            Some(Value::String(s)) => {
-                if field == "hostname" && s.chars().count() > 255 {
+            Some(v) => {
+                if !v.is_string() {
+                    add(field, format!("The {attribute} field must be a string."));
+                }
+                if field == "hostname" && crate::validation::php_size(v) > 255 {
                     add(
                         field,
                         format!("The {attribute} field must not be greater than 255 characters."),
                     );
                 }
             }
-            Some(_) => add(field, format!("The {attribute} field must be a string.")),
         }
     }
     for k in body.keys() {
@@ -807,5 +815,36 @@ mod tests {
             &uri("/x?delete_record=1"),
             &Bytes::new()
         ));
+    }
+
+    #[test]
+    fn non_string_hostname_reports_string_and_max_too() {
+        let big = Value::Array(vec![json!("a"); 256]);
+        let body = Bytes::from(json!({"hostname": big}).to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        let err = validate_body(
+            &headers,
+            &Uri::from_static("/"),
+            &body,
+            &[("hostname", true)],
+        );
+        match err {
+            Err(ApiError::Validation(errors)) => {
+                assert_eq!(
+                    Value::Object(errors),
+                    json!({
+                        "hostname": [
+                            "The hostname field must be a string.",
+                            "The hostname field must not be greater than 255 characters.",
+                        ]
+                    })
+                );
+            }
+            other => panic!("expected validation error, got {other:?}"),
+        }
     }
 }

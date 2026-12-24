@@ -95,15 +95,14 @@ pub(crate) async fn record_failure(
 ) {
     let (method, path, headers) = request;
     let event = format!("webhook.{provider}.signature_failed");
-    let key = format!(
-        "audit-failure-dedup:{event}:{}:{reason}:{}",
-        meta.ip.as_deref().unwrap_or_default(),
-        context
-            .get("server_uuid")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    );
-    if crate::rules::throttle(&key, 1, failure_dedup_window(provider, reason)).is_some() {
+    let fp = crate::audit::FailureFingerprint {
+        event: &event,
+        ip: meta.ip.as_deref(),
+        reason: Some(reason),
+        server_uuid: context.get("server_uuid").and_then(Value::as_str),
+        ..crate::audit::FailureFingerprint::default()
+    };
+    if !crate::audit::first_failure_in_window(state, &fp, failure_dedup_window(provider, reason)) {
         return;
     }
     let team_id = context.get("team_id").and_then(Value::as_i64);
@@ -122,15 +121,20 @@ pub(crate) fn audit_failure(provider: &str, reason: &str, detail: &str) {
     tracing::warn!(target: "audit", event = %format!("webhook.{provider}.signature_failed"), reason = %reason, detail = %detail, "webhook signature failed");
 }
 
-/// `handleError($e)` outside Livewire: the exception handler's answer.
-fn server_error(message: &str) -> Response {
+/// `handleError($e)` outside Livewire: renders an HTML 500 error page by default, or JSON when
+/// the client explicitly requests JSON. Never leaks internal error details in the response body.
+fn server_error(headers: &HeaderMap, message: &str) -> Response {
     tracing::error!(error = %message, "webhook failed");
-    use axum::response::IntoResponse;
-    (
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        axum::Json(json!({"message": "Server Error"})),
-    )
-        .into_response()
+    if crate::response::wants_json(headers) {
+        use axum::response::IntoResponse;
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"message": "Server Error"})),
+        )
+            .into_response()
+    } else {
+        crate::response::html_error_page(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
 }
 
 /// The applications with the given ids, in the order given.
@@ -471,5 +475,44 @@ mod tests {
                 assert!(url.to_lowercase().contains("acme/my_repo"), "{url}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn webhook_server_error_renders_html_by_default_and_json_when_requested() {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+        use http_body_util::BodyExt;
+
+        let default_res = super::server_error(&HeaderMap::new(), "secret internal db detail");
+        assert_eq!(default_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            default_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let bytes = default_res.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("<!DOCTYPE html>"), "{html}");
+        assert!(html.contains("500"), "{html}");
+        assert!(
+            !html.contains("secret internal db detail"),
+            "internal error details must never be leaked"
+        );
+
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        let json_res = super::server_error(&json_headers, "secret internal db detail");
+        assert_eq!(json_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            json_res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let bytes = json_res.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(body, r#"{"message":"Server Error"}"#);
     }
 }

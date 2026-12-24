@@ -18,7 +18,8 @@ use coolify_db::instance_settings as settings;
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue};
 use coolify_jobs::server_ops::proxy as proxy_ops;
-use coolify_jobs::server_ops::{Srv, version_compare, versions_data};
+use coolify_jobs::server_ops::{Srv, versions_data};
+use coolify_jobs::updates::version_order;
 use serde_json::{Map, Value, json};
 
 use crate::audit::Meta;
@@ -1446,8 +1447,13 @@ fn latest_version(state: &AppState, channel: &coolify_jobs::updates::UpdateChann
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .unwrap_or_else(versions_data);
-    coolify_jobs::updates::latest_in(&data, channel, &state.version)
-        .unwrap_or_else(|| "0.0.0".to_owned())
+    let latest = coolify_jobs::updates::latest_in(&data, channel, &state.version)
+        .unwrap_or_else(|| "0.0.0".to_owned());
+    if version_order(&latest, &state.version) == std::cmp::Ordering::Less {
+        state.version.clone()
+    } else {
+        latest
+    }
 }
 
 fn data_versions_path(_state: &AppState) -> std::path::PathBuf {
@@ -1471,7 +1477,7 @@ async fn refresh_upgrade_state(state: &AppState) -> Result<Value, ApiError> {
         }));
     }
     let latest = latest_version(state, &channel);
-    let newer = version_compare(&latest, &current) == std::cmp::Ordering::Greater;
+    let newer = version_order(&latest, &current) == std::cmp::Ordering::Greater;
     let mut flag = row.get("new_version_available") == Some(&json!(true));
     if flag && !newer {
         settings::update(
@@ -1565,8 +1571,7 @@ fn registry_env_sync_command(url: &str) -> Vec<String> {
 
 /// `refresh_versions_file` with `cdnTries: 1`. The URL is `constants.coolify.versions_url`.
 async fn refresh_versions_file(state: &AppState) -> Option<Value> {
-    let url = std::env::var("COOLIFY_RS_VERSIONS_URL")
-        .unwrap_or_else(|_| "https://cdn.coollabs.io/coolify/versions.json".to_owned());
+    let url = coolify_jobs::updates::versions_url()?;
     let response = reqwest::Client::new()
         .get(&url)
         .timeout(Duration::from_secs(10))
@@ -1577,7 +1582,7 @@ async fn refresh_versions_file(state: &AppState) -> Option<Value> {
         return None;
     }
     let text = response.text().await.ok()?;
-    let data: Value = serde_json::from_str(&text).ok()?;
+    let data = coolify_jobs::updates::parse_versions(&text)?;
     let _ = std::fs::write(data_versions_path(state), &text);
     Some(data)
 }
@@ -1602,11 +1607,9 @@ async fn updates_action(
                 ));
             };
             let channel = coolify_jobs::updates::UpdateChannel::load(&state.db).await;
-            let latest = coolify_jobs::updates::latest_in(&versions, &channel, &state.version)
-                .unwrap_or_else(|| "0.0.0".to_owned());
             // A custom image is installed by hand only (v4.6.0).
-            let newer = !channel.is_custom()
-                && version_compare(&latest, &state.version) == std::cmp::Ordering::Greater;
+            let newer =
+                coolify_jobs::updates::update_is_available(&versions, &channel, &state.version);
             settings::update(
                 &state.db,
                 &[("new_version_available", ColumnValue::Bool(newer))],
@@ -1747,14 +1750,11 @@ async fn updates_action(
     // `invalidate_versions_cache()` and `(new CheckForUpdatesJob(cdnTries: 1))->handle()`: only
     // where an update address is set (`CheckForUpdatesJob` is off without one).
     if channel_changed
-        && std::env::var("COOLIFY_RS_VERSIONS_URL").is_ok_and(|u| !u.is_empty())
+        && coolify_jobs::updates::versions_url().is_some()
         && let Some(versions) = refresh_versions_file(&state).await
     {
         let channel = coolify_jobs::updates::UpdateChannel::load(&state.db).await;
-        let newer = !channel.is_custom()
-            && coolify_jobs::updates::latest_in(&versions, &channel, &state.version).is_some_and(
-                |latest| version_compare(&latest, &state.version) == std::cmp::Ordering::Greater,
-            );
+        let newer = coolify_jobs::updates::update_is_available(&versions, &channel, &state.version);
         settings::update(
             &state.db,
             &[("new_version_available", ColumnValue::Bool(newer))],

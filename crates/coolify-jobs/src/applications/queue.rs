@@ -359,6 +359,14 @@ impl Jobs {
                     deployment_uuid: existing.uuid.clone(),
                 });
             }
+            // `validateDockerRegistryImageConfiguration()` raises before the deployment runs;
+            // checking here as well means an invalid image name or tag never starts a queue row.
+            crate::applications::deploy::image_config::validate_docker_registry_image_configuration(
+                a.str("docker_registry_image_name"),
+                a.str("docker_registry_image_tag"),
+                o.docker_registry_image_tag.as_deref(),
+            )
+            .map_err(str::to_owned)?;
             let new = NewDeployment {
                 application_id: a.id,
                 application_name: a.str("name").unwrap_or_default().to_owned(),

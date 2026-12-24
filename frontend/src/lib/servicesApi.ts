@@ -174,6 +174,11 @@ export interface ServiceDomainRow {
   dns_message: string;
   is_noindexed: boolean;
   editing_parts: DomainParts;
+  is_suggested?: boolean;
+  suggested_for?: string | null;
+  suggestion_label?: string | null;
+  suggestion_role?: string | null;
+  needs_force_add?: boolean;
 }
 
 export interface ServiceDomains {
