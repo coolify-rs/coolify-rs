@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use coolify_db::database_parts as parts;
 use coolify_db::servers::ColumnValue as C;
+use coolify_domain::grants::AccessLevel;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -146,7 +147,7 @@ async fn limits(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "limitsCpus": res.raw.get("limits_cpus"),
         "limitsCpuset": res.raw.get("limits_cpuset"),
         "limitsCpuShares": res.raw.get("limits_cpu_shares"),
@@ -174,7 +175,7 @@ async fn save_limits(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let field = |k: &str| body.get(k).and_then(text_of).unwrap_or_default();
@@ -289,7 +290,10 @@ async fn health(
     ] {
         m.insert(k.to_owned(), res.raw.get(k).cloned().unwrap_or(Value::Null));
     }
-    m.insert("can_update".into(), json!(ctx.is_team_admin()));
+    m.insert(
+        "can_update".into(),
+        json!(ctx.can_res(AccessLevel::Write, &res)),
+    );
     Ok(ok(Value::Object(m)).into_response())
 }
 
@@ -468,7 +472,7 @@ async fn save_health(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let errors = health_errors(&body);
@@ -501,7 +505,7 @@ async fn toggle_health(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let was_enabled = res.bool("health_check_enabled");
@@ -563,7 +567,7 @@ async fn tags(
         .iter()
         .map(|t| json!({"id": t.get("id"), "name": t.get("name")}))
         .collect();
-    Ok(ok(json!({"can_update": ctx.is_team_admin(), "assigned": assigned, "available": available})).into_response())
+    Ok(ok(json!({"can_update": ctx.can_res(AccessLevel::Write, &res), "assigned": assigned, "available": available})).into_response())
 }
 
 /// `Tags::submit`.
@@ -575,7 +579,7 @@ async fn add_tags(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let input = body
@@ -645,7 +649,7 @@ async fn add_tag(
     Path((kind, uuid, id)): Path<(String, String, i64)>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let tag = team_tags(&state, res.team_id)
@@ -682,7 +686,7 @@ async fn remove_tag(
     Path((kind, uuid, id)): Path<(String, String, i64)>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     parts::detach_tag(&state.db, &res.morph, res.id, id).await?;
@@ -741,7 +745,7 @@ async fn webhooks(
     let base = coolify_jobs::notifications::Ctx::load(&state.db)
         .await
         .base_url;
-    let can = ctx.is_team_admin();
+    let can = ctx.can_res(AccessLevel::Write, &res);
     let source_id = res.int("source_id");
     let no_source = source_id.is_none() || source_id == Some(0);
     let manual = |t: &str| {
@@ -784,7 +788,7 @@ async fn save_webhooks(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let enc = state.encrypter.as_ref().ok_or(ApiError::Internal)?;
@@ -836,7 +840,7 @@ async fn generate_secret(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let provider = body

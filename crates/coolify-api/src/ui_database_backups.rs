@@ -20,6 +20,7 @@ use coolify_db::databases::{self as dbs, DatabaseRow, Kind};
 use coolify_db::records::Record;
 use coolify_db::servers::ColumnValue;
 use coolify_db::volume_backups as vb;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::databases::s3::S3Target;
 use futures_util::stream;
 use serde_json::{Map, Value, json};
@@ -134,7 +135,7 @@ async fn index(
         "schedules": schedules,
         "team_id": d.team_id,
         // `can('manageBackups', $database)`.
-        "can_manage": ctx.is_team_admin(),
+        "can_manage": ctx.can_db(AccessLevel::Write, &d),
     }))
     .into_response())
 }
@@ -148,7 +149,7 @@ async fn create(
     body: Bytes,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
     }
     if !backup_available(d.kind) {
@@ -311,7 +312,7 @@ async fn action(
     body: Bytes,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Write, &d) {
         return Err(ApiError::Unauthorized);
     }
     let b = find_backup(&state, &ctx, &d, &backup).await?;
@@ -513,7 +514,7 @@ async fn destroy(
     body: Bytes,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -698,8 +699,8 @@ async fn history(
         "sort": sort_by,
         "server_timezone": timezone,
         "s3_downloads": s3_downloads_enabled(&state).await,
-        "can_delete": ctx.is_team_admin(),
-        "can_manage": ctx.is_team_admin(),
+        "can_delete": ctx.can_db(AccessLevel::Delete, &d),
+        "can_manage": ctx.can_db(AccessLevel::Write, &d),
     }))
     .into_response())
 }
@@ -792,7 +793,7 @@ async fn history_cleanup_failed(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     for id in schedule_ids(&state, &d).await? {
@@ -808,7 +809,7 @@ async fn history_cleanup_deleted(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     let mut count = 0;
@@ -836,7 +837,7 @@ async fn history_delete(
     body: Bytes,
 ) -> ApiResult {
     let d = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_db(AccessLevel::Delete, &d) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -902,19 +903,40 @@ async fn prepare_download(
     body: Bytes,
 ) -> ApiResult {
     use coolify_jobs::databases::backup_download::PreparedDownload as P;
-    if !ctx.is_team_admin() {
-        return Err(ApiError::Unauthorized);
-    }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let id = input
         .get("execution")
         .and_then(Value::as_i64)
         .ok_or(NOT_FOUND)?;
     let volume = input.get("type").and_then(Value::as_str) == Some("storage");
-    let (row, team, server_id, stream) = if volume {
+    let (row, server_id, stream) = if volume {
         let (row, backup) = vb::execution_by_id(&state.db, id).await?.ok_or(NOT_FOUND)?;
         let team = backup.get("team_id").and_then(Value::as_i64).unwrap_or(-1);
-        let server = match vb::target_of(&state.db, &backup).await? {
+        let target = vb::target_of(&state.db, &backup).await?;
+        let resource = match &target {
+            Some(t) => {
+                vb::resource_access(
+                    &state.db,
+                    parts::str_of(&t.row, "resource_type").unwrap_or_default(),
+                    t.row
+                        .get("resource_id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1),
+                )
+                .await?
+            }
+            None => None,
+        };
+        if team != ctx.team_id {
+            return Err(NOT_FOUND);
+        }
+        if !resource
+            .as_ref()
+            .is_some_and(|r| can_update_resource(&ctx, r))
+        {
+            return Err(ApiError::Unauthorized);
+        }
+        let server = match &target {
             Some(t) => {
                 vb::resource_server(
                     &state.db,
@@ -928,7 +950,7 @@ async fn prepare_download(
             }
             None => None,
         };
-        (row, team, server, format!("/download/volume-backup/{id}"))
+        (row, server, format!("/download/volume-backup/{id}"))
     } else {
         let (row, backup) = pages::execution_by_id(&state.db, id)
             .await?
@@ -938,25 +960,39 @@ async fn prepare_download(
             .get("database_id")
             .and_then(Value::as_i64)
             .unwrap_or(-1);
-        let database = if morph == dbs::SERVICE_DATABASE_MORPH {
-            dbs::service_database_by_id(&state.db, database_id).await?
-        } else {
-            match Kind::ALL.into_iter().find(|k| k.morph() == morph) {
-                Some(kind) => dbs::find_of_kind(&state.db, kind, database_id).await?,
-                None => None,
+        if morph == Kind::Postgresql.morph() && database_id == 0 {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM standalone_postgresqls WHERE id = 0 AND deleted_at IS NULL)",
+            )
+            .fetch_one(state.db.pool())
+            .await
+            .map_err(coolify_db::DbError::from)?;
+            if !exists {
+                return Err(NOT_FOUND);
             }
-        };
-        let d = database.ok_or(NOT_FOUND)?;
-        (
-            row,
-            d.team_id,
-            d.server_id(),
-            format!("/download/backup/{id}"),
-        )
+            if !coolify_db::instance_settings::is_instance_admin(&state.db, ctx.user_id).await? {
+                return Err(ApiError::Unauthorized);
+            }
+            (row, Some(0), format!("/download/backup/{id}"))
+        } else {
+            let database = if morph == dbs::SERVICE_DATABASE_MORPH {
+                dbs::service_database_by_id(&state.db, database_id).await?
+            } else {
+                match Kind::ALL.into_iter().find(|k| k.morph() == morph) {
+                    Some(kind) => dbs::find_of_kind(&state.db, kind, database_id).await?,
+                    None => None,
+                }
+            };
+            let d = database.ok_or(NOT_FOUND)?;
+            if d.team_id != ctx.team_id {
+                return Err(NOT_FOUND);
+            }
+            if !ctx.can_db(AccessLevel::Write, &d) {
+                return Err(ApiError::Unauthorized);
+            }
+            (row, d.server_id(), format!("/download/backup/{id}"))
+        }
     };
-    if team != ctx.team_id {
-        return Err(NOT_FOUND);
-    }
     let server = match server_id.filter(|_| !parts::bool_of(&row, "local_storage_deleted")) {
         Some(s) => coolify_db::servers::find_by_id(&state.db, s)
             .await?
@@ -1256,45 +1292,73 @@ async fn download_inner(
         .get("database_id")
         .and_then(Value::as_i64)
         .unwrap_or(-1);
-    let database = if morph == dbs::SERVICE_DATABASE_MORPH {
-        dbs::service_database_by_id(&state.db, database_id).await?
+    let is_instance_db = morph == Kind::Postgresql.morph() && database_id == 0;
+    let (database, team_id) = if is_instance_db {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM standalone_postgresqls WHERE id = 0 AND deleted_at IS NULL)",
+        )
+        .fetch_one(state.db.pool())
+        .await
+        .map_err(coolify_db::DbError::from)?;
+        if !exists {
+            return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
+        }
+        if !coolify_db::instance_settings::is_instance_admin(&state.db, ctx.user_id).await? {
+            return Ok(message(
+                StatusCode::FORBIDDEN,
+                "You need write access on this database to download its backups.",
+            ));
+        }
+        (None, Some(coolify_domain::ROOT_TEAM_ID))
     } else {
-        let Some(kind) = Kind::ALL.into_iter().find(|k| k.morph() == morph) else {
+        let database = if morph == dbs::SERVICE_DATABASE_MORPH {
+            dbs::service_database_by_id(&state.db, database_id).await?
+        } else {
+            let Some(kind) = Kind::ALL.into_iter().find(|k| k.morph() == morph) else {
+                return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
+            };
+            dbs::find_of_kind(&state.db, kind, database_id).await?
+        };
+        let team_id = database.as_ref().map(|d| d.team_id);
+        let Some(team) = team_id else {
             return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
         };
-        dbs::find_of_kind(&state.db, kind, database_id).await?
+        // 4.7.7: `can('manageBackups', $database)` (write access on it) instead of an admin of the
+        // team. The session's access covers the current team only.
+        if team != ctx.team_id
+            || !database
+                .as_ref()
+                .is_some_and(|d| ctx.can_db(coolify_domain::AccessLevel::Write, d))
+        {
+            return Ok(message(
+                StatusCode::FORBIDDEN,
+                "You need write access on this database to download its backups.",
+            ));
+        }
+        (database, team_id)
     };
-    let team_id = database.as_ref().map(|d| d.team_id);
-    let Some(team) = team_id else {
-        return Ok(message(StatusCode::NOT_FOUND, "Team not found."));
-    };
-    // 4.7.7: `can('manageBackups', $database)` (write access on it) instead of an admin of the
-    // team. The session's access covers the current team only.
-    if team != ctx.team_id
-        || !database
-            .as_ref()
-            .is_some_and(|d| ctx.can_db(coolify_domain::AccessLevel::Write, d))
-    {
-        return Ok(message(
-            StatusCode::FORBIDDEN,
-            "You need write access on this database to download its backups.",
-        ));
-    }
     let filename = parts::str_of(&row, "filename")
         .unwrap_or_default()
         .to_owned();
-    if !parts::bool_of(&row, "local_storage_deleted")
-        && !filename.is_empty()
-        && let Some(d) = &database
-        && let Some(server) = server_of(state, d).await?
-    {
-        let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
-        match jobs.read_server_file(&server, &filename).await {
-            Ok(Some(read)) => {
-                return Ok(file_response(read, &filename, "application/octet-stream"));
+    if !parts::bool_of(&row, "local_storage_deleted") && !filename.is_empty() {
+        let server = if is_instance_db {
+            coolify_db::servers::find_by_id(&state.db, 0)
+                .await?
+                .map(|r| coolify_jobs::server::ServerInfo::from_row(&r))
+        } else if let Some(d) = &database {
+            server_of(state, d).await?
+        } else {
+            None
+        };
+        if let Some(server) = server {
+            let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
+            match jobs.read_server_file(&server, &filename).await {
+                Ok(Some(read)) => {
+                    return Ok(file_response(read, &filename, "application/octet-stream"));
+                }
+                Ok(None) => {}
+                Err(_) => return Err(ApiError::Internal),
             }
-            Ok(None) => {}
-            Err(_) => return Err(ApiError::Internal),
         }
     }
     if let Some(team) = team_id

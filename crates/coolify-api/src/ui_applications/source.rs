@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use coolify_db::applications::{self as apps, ApplicationRow};
 use coolify_db::servers::ColumnValue;
+use coolify_domain::grants::AccessLevel;
 use serde_json::{Value, json};
 
 use super::source_host_keys;
@@ -233,8 +234,8 @@ pub async fn show(
         .iter()
         .find(|(id, _)| Some(*id) == key_id)
         .map(|(_, n)| n.clone());
-    let can_update = ctx.is_team_admin();
-    let sources = if can_update && key_id.is_none() {
+    let can_update = ctx.can_app(AccessLevel::Write, &a);
+    let sources = if can_update && ctx.can_use_team_credentials() && key_id.is_none() {
         other_sources(&state, &ctx, &a).await?
     } else {
         Vec::new()
@@ -300,7 +301,7 @@ pub async fn update(
     bytes: axum::body::Bytes,
 ) -> ApiResult {
     let a = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     let m = body(&bytes);
@@ -438,7 +439,7 @@ pub async fn remove_git_https_credential(
     Path(uuid): Path<String>,
 ) -> ApiResult {
     let a = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     if state
@@ -469,9 +470,10 @@ pub async fn change(
     bytes: axum::body::Bytes,
 ) -> ApiResult {
     let a = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
+    ctx.authorize_team_credentials()?;
     let m = body(&bytes);
     let now = state.now();
     if let Some(key) = m.get("private_key_id").and_then(Value::as_i64) {

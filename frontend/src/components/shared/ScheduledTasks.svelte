@@ -92,6 +92,7 @@
             {uuid}
             task={selected}
             canUpdate={data.can_update}
+            canDelete={data.can_delete}
             isRunning={data.is_running}
             isService={data.type === 'service'}
             timezone={data.server_timezone}

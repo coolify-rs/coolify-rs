@@ -3,6 +3,7 @@
   // livewire/project/database/backup-edit/{general,s3,retention}.blade.php (BackupEdit) and the list
   // of livewire/project/database/backup-executions.blade.php (BackupExecutions).
   import Callout from '../components/Callout.svelte';
+  import ConfirmModal from '../components/ConfirmModal.svelte';
   import Empty from '../components/Empty.svelte';
   import FormInput from '../components/FormInput.svelte';
   import Listbox from '../components/Listbox.svelte';
@@ -15,6 +16,7 @@
   import { link, router } from '../lib/router.svelte';
   import { settingsUi, type BackupPayload, type Values } from '../lib/settingsApi';
   import { notify } from '../lib/toast.svelte';
+  import { downloadBackup } from '../lib/volumeBackupsApi';
 
   document.title = 'Instance Backup | coolify-rs';
 
@@ -38,6 +40,9 @@
   }
   let total = $state(0);
   let skip = $state(0);
+  let s3Downloads = $state(false);
+  let cleaning = $state(false);
+  let deleting = $state<Values | null>(null);
   const take = 10;
 
   const onOff = [
@@ -69,6 +74,34 @@
     const r = await settingsUi.backupExecutions(skip);
     executions = r.executions;
     total = r.total;
+    s3Downloads = !!r.s3_downloads;
+    if (skip > 0 && skip >= total) {
+      skip = Math.max(0, Math.floor((Math.max(1, total) - 1) / take) * take);
+    }
+  }
+
+  async function cleanupFailed() {
+    try {
+      await settingsUi.backupCleanupFailed();
+      await loadExecutions();
+    } catch (e) {
+      notify.failure(e instanceof ApiError ? e.message : String(e));
+    }
+  }
+
+  async function cleanupDeleted() {
+    await settingsUi.backupCleanupDeleted();
+    await loadExecutions();
+  }
+
+  async function deleteExecution(e: Values, password: string, selectedActions: string[]) {
+    try {
+      await settingsUi.backupDeleteExecution(String(e.uuid), password, selectedActions);
+      await loadExecutions();
+    } catch (err) {
+      if (err instanceof ApiError && err.message === 'The provided password is incorrect.') return err.message;
+      throw err;
+    }
   }
 
   async function run(action: string, values: Values = {}) {
@@ -184,24 +217,21 @@
                     {/if}
                   {/snippet}
                   <div class="grid gap-4 sm:grid-cols-2">
-                    <div class="flex flex-col gap-1.5">
-                      <!-- svelte-ignore a11y_label_has_associated_control -->
-                      <label class="flex gap-1 items-center mb-1 text-sm font-medium text-black dark:text-white">S3 storages</label>
-                      {#each data.backup.storages as s}
-                        <label class="flex items-center gap-2 text-sm">
-                          <input
-                            type="checkbox"
-                            checked={(edit.s3_storage_ids ?? []).includes(s.id)}
-                            onchange={(e) => {
-                              const on = e.currentTarget.checked;
-                              edit.s3_storage_ids = on ? [...edit.s3_storage_ids, s.id] : edit.s3_storage_ids.filter((x: number) => x !== s.id);
-                              run('edit', $state.snapshot(edit));
-                            }}
-                          />
-                          {s.name}{s.is_usable ? '' : ' (unavailable)'}
-                        </label>
-                      {/each}
-                    </div>
+                    <Listbox
+                      id="s3StorageIds"
+                      label="S3 storages"
+                      multiple
+                      helper="Each backup is uploaded to every selected storage."
+                      placeholder="Select S3 storages"
+                      bind:values={
+                        () => (edit.s3_storage_ids ?? []).map(String),
+                        (v) => {
+                          edit.s3_storage_ids = v.map(Number);
+                          run('edit', $state.snapshot(edit));
+                        }
+                      }
+                      options={data.backup.storages.map((s) => ({ value: String(s.id), label: s.name + (s.is_usable ? '' : ' (unavailable)') }))}
+                    />
                     <Listbox
                       id="disableLocalBackup"
                       label="Local copy"
@@ -254,6 +284,10 @@
             <section class="application-settings-section overflow-hidden">
               <div class="application-settings-section-header">
                 <div><h2>Executions</h2></div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button type="button" class="button" onclick={cleanupFailed}>Clean failed backups</button>
+                  <button type="button" class="button button-error" onclick={() => (cleaning = true)}>Clean deleted entries</button>
+                </div>
               </div>
               <div class="application-settings-section-body p-0!">
                 {#if total === 0}
@@ -287,8 +321,62 @@
                           <div class="tabular-nums text-neutral-500 dark:text-fg-dim">{e.size ?? '-'}</div>
                           <div class="flex flex-wrap items-center gap-1.5">
                             <StatusBadge label={e.local_storage_deleted ? 'Local deleted' : 'Local'} type={e.local_storage_deleted ? 'neutral' : 'success'} />
+                            {#each e.s3_replicas ?? [] as replica}
+                              {@const replicaLabel = replica.s3_storage_deleted
+                                ? `${replica.name} deleted`
+                                : replica.s3_uploaded === true
+                                  ? replica.name
+                                  : replica.s3_uploaded === false
+                                    ? `${replica.name} failed`
+                                    : `${replica.name} ${e.status === 'running' ? 'pending' : 'not uploaded'}`}
+                              {@const replicaType =
+                                replica.s3_storage_deleted || replica.s3_uploaded == null ? 'neutral' : replica.s3_uploaded ? 'success' : 'error'}
+                              <span title={replica.message ?? undefined}>
+                                <StatusBadge label={replicaLabel} type={replicaType} />
+                              </span>
+                            {/each}
+                            {#if !(e.s3_replicas ?? []).length && e.s3_uploaded != null}
+                              <StatusBadge
+                                label={e.s3_storage_deleted ? 'S3 deleted' : e.s3_uploaded ? 'S3' : 'S3 failed'}
+                                type={e.s3_storage_deleted ? 'neutral' : e.s3_uploaded ? 'success' : 'error'}
+                              />
+                            {/if}
                           </div>
-                          <div class="flex items-center justify-end gap-1"></div>
+                          <div class="flex items-center justify-end gap-1">
+                            {#if e.download_url}
+                              {#if s3Downloads}
+                                <button
+                                  type="button"
+                                  class="icon-button shrink-0"
+                                  title="Download backup"
+                                  aria-label="Download backup"
+                                  onclick={() => downloadBackup('database', e.id, true)}
+                                >
+                                  <Reicon name="upload" class="size-3.5 rotate-180" />
+                                </button>
+                              {:else}
+                                <a
+                                  href={e.download_url}
+                                  target="_blank"
+                                  rel="noopener"
+                                  class="icon-button shrink-0"
+                                  title="Download backup"
+                                  aria-label="Download backup"
+                                >
+                                  <Reicon name="upload" class="size-3.5 rotate-180" />
+                                </a>
+                              {/if}
+                            {/if}
+                            <button
+                              type="button"
+                              class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
+                              title="Delete backup"
+                              aria-label="Delete backup"
+                              onclick={() => (deleting = e)}
+                            >
+                              <Reicon name="trash" class="size-3.5" />
+                            </button>
+                          </div>
                         </div>
                         {#if e.message}
                           <div class="px-4 pb-3">
@@ -350,3 +438,32 @@
     {/if}
   </SettingsLayout>
 </div>
+
+{#if cleaning}
+  <ConfirmModal
+    title="Cleanup Deleted Backup Entries?"
+    actions={['Permanently delete execution records already removed from local storage.', 'Actual backup files are not changed.']}
+    confirmationText="cleanup deleted backups"
+    confirmationLabel="Type cleanup deleted backups to confirm."
+    shortConfirmationLabel="Confirmation"
+    onconfirm={async () => {
+      await cleanupDeleted();
+    }}
+    onclose={() => (cleaning = false)}
+  />
+{/if}
+
+{#if deleting}
+  {@const e = deleting}
+  <ConfirmModal
+    title="Confirm Backup Deletion?"
+    checkboxes={e.has_live_s3_copies ? [{ id: 'delete_backup_s3', label: 'Delete the selected backup permanently from every S3 storage' }] : []}
+    actions={[e.local_storage_deleted || !e.filename ? 'This backup execution record will be deleted.' : 'This backup will be permanently deleted from local storage.']}
+    confirmationText={e.filename || e.uuid}
+    confirmationLabel="Enter the backup filename to confirm."
+    shortConfirmationLabel="Backup Filename"
+    confirmWithPassword
+    onconfirm={(password, selectedActions) => deleteExecution(e, password, selectedActions)}
+    onclose={() => (deleting = null)}
+  />
+{/if}

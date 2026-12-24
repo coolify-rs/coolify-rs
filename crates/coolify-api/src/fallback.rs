@@ -86,13 +86,25 @@ enum PageAnswer {
     Login,
 }
 
-/// `routes/web.php`: `/admin` and `/invitations/{uuid}` are behind `auth`, then `Admin\\Index::mount`
-/// and `Controller::showInvitation` decide.
+/// `routes/web.php`: `/admin`, `/invitations/{uuid}`, and the admin-only security pages
+/// (`/security/cloud-tokens`, `/security/cloud-init-scripts`, `/security/integration-tokens`)
+/// are behind `auth` and policy checks (`Admin\\Index::mount`, `Controller::showInvitation`,
+/// `CloudProviderTokenPolicy`, `CloudInitScriptPolicy`, `IntegrationTokenPolicy`).
 async fn page_answer(state: &AppState, headers: &HeaderMap, path: &str) -> Option<PageAnswer> {
+    let trimmed = path.trim_end_matches('/');
     let invitation = path
         .strip_prefix("/invitations/")
         .filter(|u| !u.is_empty() && !u.contains('/'));
-    if path != "/admin" && invitation.is_none() {
+    let admin_security = matches!(
+        trimmed,
+        "/security/cloud-tokens" | "/security/cloud-init-scripts" | "/security/integration-tokens"
+    ) || trimmed
+        .strip_prefix("/security/cloud-tokens/")
+        .is_some_and(|u| !u.is_empty() && !u.contains('/'))
+        || trimmed
+            .strip_prefix("/security/cloud-init-scripts/")
+            .is_some_and(|u| !u.is_empty() && !u.contains('/'));
+    if trimmed != "/admin" && invitation.is_none() && !admin_security {
         return None;
     }
     let Ok(live) = crate::session::live_session(state, headers).await else {
@@ -102,6 +114,13 @@ async fn page_answer(state: &AppState, headers: &HeaderMap, path: &str) -> Optio
         Some(uuid) => crate::ui_teams::invitation_page_status(state, live.user.id, uuid)
             .await
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        None if admin_security => {
+            if live.is_team_admin() {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        }
         None if crate::ui_subscription::admin_allowed(state, live.user.id, headers) => {
             StatusCode::OK
         }
@@ -110,8 +129,96 @@ async fn page_answer(state: &AppState, headers: &HeaderMap, path: &str) -> Optio
     Some(PageAnswer::Status(status))
 }
 
+/// Maps a list page path to `(remembered_page_key, canvas_url, requires_team_wide)`,
+/// mirroring `RemembersCanvasView` and `frontend/src/lib/canvasView.ts`.
+fn canvas_page_for_path(path: &str) -> Option<(&'static str, String, bool)> {
+    let trimmed = path.trim_end_matches('/');
+    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        [] => Some(("dashboard", "/dashboard/canvas".into(), true)),
+        ["servers"] => Some(("servers", "/servers/canvas".into(), true)),
+        ["server", uuid, "resources"] => {
+            Some(("server_resources", format!("/server/{uuid}/canvas"), true))
+        }
+        ["tags"] => Some(("tags", "/canvas/tags".into(), true)),
+        ["projects"] => Some(("projects", "/projects/canvas".into(), false)),
+        ["project", uuid] => Some(("project", format!("/project/{uuid}/canvas"), false)),
+        ["project", uuid, "environment", env] => Some((
+            "environment",
+            format!("/project/{uuid}/environment/{env}/canvas"),
+            false,
+        )),
+        ["shared-variables", "team"] => Some((
+            "team_variables",
+            "/shared-variables/team/canvas".into(),
+            true,
+        )),
+        ["shared-variables", "project", uuid] => Some((
+            "project_variables",
+            format!("/shared-variables/project/{uuid}/canvas"),
+            false,
+        )),
+        [
+            "shared-variables",
+            "environments",
+            "project",
+            uuid,
+            "environment",
+            env,
+        ] => Some((
+            "environment_variables",
+            format!("/shared-variables/environments/project/{uuid}/environment/{env}/canvas"),
+            false,
+        )),
+        ["shared-variables", "server", uuid] => Some((
+            "server_variables",
+            format!("/shared-variables/server/{uuid}/canvas"),
+            true,
+        )),
+        _ => None,
+    }
+}
+
+fn query_list_view(query: Option<&str>) -> Option<&'static str> {
+    query.and_then(|q| {
+        q.split('&').find_map(|pair| match pair.split_once('=') {
+            Some(("view", "table")) => Some("table"),
+            Some(("view", "grid")) => Some("grid"),
+            Some(("view", "list")) => Some("list"),
+            _ => None,
+        })
+    })
+}
+
+fn query_switches_to_list(query: Option<&str>) -> bool {
+    query_list_view(query).is_some()
+}
+
+/// `RemembersCanvasView::prefersCanvasView`: returns the canvas URL to redirect to when the
+/// user's cookie says `canvas` and `?view=table|grid|list` is not forcing list view.
+fn canvas_redirect_target(
+    path: &str,
+    query: Option<&str>,
+    user_id: i64,
+    covers_whole_team: bool,
+    cookie_header: Option<&str>,
+) -> Option<String> {
+    if query_switches_to_list(query) {
+        return None;
+    }
+    let (page, target, team_wide) = canvas_page_for_path(path)?;
+    if team_wide && !covers_whole_team {
+        return None;
+    }
+    let wanted = format!("coolify_{user_id}_{page}_view=canvas");
+    let has_cookie =
+        cookie_header.is_some_and(|raw| raw.split(';').map(str::trim).any(|part| part == wanted));
+    has_cookie.then_some(target)
+}
+
 pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Response {
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_owned);
     if is_api_path(&path) {
         let rate_headers = if crate::throttle_api::is_api_path(&path) {
             let ip = crate::auth::client_ip(&state, &req);
@@ -144,6 +251,32 @@ pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Respon
     if matches!(answer, Some(PageAnswer::Login)) {
         return (StatusCode::FOUND, [(header::LOCATION, "/login")]).into_response();
     }
+    let mut remembered_view_cookie: Option<String> = None;
+    if answer.is_none()
+        && *req.method() == Method::GET
+        && let Some((page_key, _, _)) = canvas_page_for_path(&path)
+        && let Ok(live) = crate::session::live_session(&state, req.headers()).await
+    {
+        let cookie_hdr = req
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok());
+        if let Some(target) = canvas_redirect_target(
+            &path,
+            query.as_deref(),
+            live.user.id,
+            live.covers_whole_team(),
+            cookie_hdr,
+        ) {
+            return (StatusCode::FOUND, [(header::LOCATION, target)]).into_response();
+        }
+        if let Some(mode) = query_list_view(query.as_deref()) {
+            remembered_view_cookie = Some(format!(
+                "coolify_{}_{page_key}_view={mode}; Path=/; Max-Age=31536000; SameSite=Lax",
+                live.user.id
+            ));
+        }
+    }
     if answer.is_some() {
         // A 304 would hide the status.
         req.headers_mut().remove(header::IF_MODIFIED_SINCE);
@@ -160,7 +293,21 @@ pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Respon
     if let Some(PageAnswer::Status(status)) = answer {
         *res.status_mut() = status;
     }
+    if let Some(cookie) = remembered_view_cookie
+        && let Ok(value) = HeaderValue::from_str(&cookie)
+    {
+        res.headers_mut().append(header::SET_COOKIE, value);
+    }
     let h = res.headers_mut();
+    let html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("text/html"));
+    apply_security_headers(h, &path, html);
+    res
+}
+
+fn apply_security_headers(h: &mut HeaderMap, path: &str, html: bool) {
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
@@ -174,14 +321,53 @@ pub async fn fallback(State(state): State<AppState>, mut req: Request) -> Respon
         HeaderValue::from_static("same-origin"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    let html = h
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|t| t.starts_with("text/html"));
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(cache_control(&path, html)),
+        HeaderValue::from_static(cache_control(path, html)),
     );
+}
+
+/// Renders a styled HTML error page (the SPA shell tagged with the status code when `ui_dir`
+/// is configured, or a standalone styled HTML fallback otherwise) with the given HTTP status.
+pub(crate) fn html_error_page(state: &AppState, status: StatusCode, code: u16) -> Response {
+    let body = state
+        .ui_dir
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("index.html")).ok())
+        .map(|html| {
+            let tag = format!(r#"<meta name="coolify-error-code" content="{code}">"#);
+            if let Some(pos) = html.find("</head>") {
+                format!("{}{tag}{}", &html[..pos], &html[pos..])
+            } else {
+                format!("{tag}{html}")
+            }
+        })
+        .unwrap_or_else(|| {
+            let (title, description) = match code {
+                403 => (
+                    "You shall not pass!",
+                    "You don't have permission to access this page.",
+                ),
+                404 => (
+                    "How did you get here?",
+                    "Sorry, we couldn't find the page you're looking for.",
+                ),
+                _ => (
+                    "Wait, this is not cool...",
+                    "There has been an error with the following error message:",
+                ),
+            };
+            format!(
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{code} | coolify-rs</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;font-family:system-ui,-apple-system,sans-serif;background:#101010;color:#fff}}main{{max-width:32rem;padding:2rem;text-align:center}}.code{{font-size:3rem;font-weight:700;color:#ef4444;margin:0}}h1{{font-size:1.5rem;margin:.5rem 0}}p{{color:#a3a3a3}}a{{display:inline-block;margin:.75rem .35rem 0;padding:.5rem 1rem;border-radius:.5rem;border:1px solid #333;color:#fff;text-decoration:none}}</style></head><body><main><p class="code">{code}</p><h1>{title}</h1><p>{description}</p><div><a href="/">Dashboard</a><a href="/login">Login</a></div></main></body></html>"#
+            )
+        });
+    let mut res = (
+        status,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        body,
+    )
+        .into_response();
+    apply_security_headers(res.headers_mut(), "/", true);
     res
 }
 
@@ -229,5 +415,112 @@ mod tests {
         assert!(is_api_path("/ui/session"));
         assert!(!is_api_path("/projects"));
         assert!(!is_api_path("/apis"));
+    }
+
+    #[test]
+    fn remembered_canvas_view_mapping_and_cookies() {
+        assert_eq!(
+            canvas_redirect_target(
+                "/projects",
+                None,
+                1,
+                true,
+                Some("other=1; coolify_1_projects_view=canvas")
+            )
+            .as_deref(),
+            Some("/projects/canvas")
+        );
+        // Switching back via ?view=table suppresses the redirect.
+        assert_eq!(
+            canvas_redirect_target(
+                "/projects",
+                Some("view=table"),
+                1,
+                true,
+                Some("coolify_1_projects_view=canvas")
+            ),
+            None
+        );
+        // Cookie of another user does not redirect.
+        assert_eq!(
+            canvas_redirect_target(
+                "/projects",
+                None,
+                1,
+                true,
+                Some("coolify_2_projects_view=canvas")
+            ),
+            None
+        );
+        // Project, environment and shared-variable canvases.
+        assert_eq!(
+            canvas_redirect_target(
+                "/project/p1",
+                None,
+                1,
+                false,
+                Some("coolify_1_project_view=canvas")
+            )
+            .as_deref(),
+            Some("/project/p1/canvas")
+        );
+        assert_eq!(
+            canvas_redirect_target(
+                "/project/p1/environment/e1",
+                None,
+                1,
+                false,
+                Some("coolify_1_environment_view=canvas")
+            )
+            .as_deref(),
+            Some("/project/p1/environment/e1/canvas")
+        );
+        // Team-wide canvases only redirect when covers_whole_team is true.
+        assert_eq!(
+            canvas_redirect_target("/", None, 1, true, Some("coolify_1_dashboard_view=canvas"))
+                .as_deref(),
+            Some("/dashboard/canvas")
+        );
+        assert_eq!(
+            canvas_redirect_target("/", None, 1, false, Some("coolify_1_dashboard_view=canvas")),
+            None
+        );
+        assert_eq!(
+            canvas_redirect_target(
+                "/servers",
+                None,
+                1,
+                true,
+                Some("coolify_1_servers_view=canvas")
+            )
+            .as_deref(),
+            Some("/servers/canvas")
+        );
+        assert_eq!(
+            canvas_redirect_target(
+                "/server/s1/resources",
+                None,
+                1,
+                true,
+                Some("coolify_1_server_resources_view=canvas")
+            )
+            .as_deref(),
+            Some("/server/s1/canvas")
+        );
+        assert_eq!(
+            canvas_redirect_target("/tags", None, 1, true, Some("coolify_1_tags_view=canvas"))
+                .as_deref(),
+            Some("/canvas/tags")
+        );
+        assert_eq!(
+            canvas_redirect_target(
+                "/tags/prod",
+                None,
+                1,
+                true,
+                Some("coolify_1_tags_view=canvas")
+            ),
+            None
+        );
     }
 }

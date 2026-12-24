@@ -10,6 +10,7 @@ use base64::Engine as _;
 use coolify_db::applications as apps;
 use coolify_db::resource_ops as ops;
 use coolify_db::servers::{self, ColumnValue};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::queue::{QueueOptions, Queued, validate_commit};
 use coolify_jobs::server::ServerInfo;
 use coolify_jobs::server_ops::install::gather_server_metadata;
@@ -57,7 +58,7 @@ async fn rollback_image(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Deploy, &res) {
         return Err(ApiError::Unauthorized);
     }
     let commit = body
@@ -122,18 +123,22 @@ async fn refresh_gpus(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.is_team_admin() || !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
-    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let mut ids: Vec<i64> = res.server_id.into_iter().collect();
     ids.extend(ops::additional_server_ids(&state.db, res.id).await?);
     ids.dedup();
     let mut functional = Vec::new();
     for id in ids {
-        if let Some(row) = servers::find_by_id(&state.db, id).await?
-            && ServerInfo::from_row(&row).is_functional()
-        {
+        let Some(row) = servers::find_by_id(&state.db, id).await? else {
+            continue;
+        };
+        // ServerPolicy::update requires admin rights in the server's own team.
+        if row.team_id != ctx.team_id {
+            return Err(ApiError::Unauthorized);
+        }
+        if ServerInfo::from_row(&row).is_functional() {
             functional.push(row);
         }
     }
@@ -149,6 +154,7 @@ async fn refresh_gpus(
             "Validate the server connection before you refresh GPUs.".to_owned(),
         ));
     }
+    let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let mut failed: Vec<String> = Vec::new();
     for row in functional {
         if !matches!(gather_server_metadata(jobs, row.id).await, Ok(true)) {
@@ -183,7 +189,7 @@ async fn swarm_show(
         .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "swarm_replicas": res.int("swarm_replicas"),
         "swarm_placement_constraints": constraints,
         "is_swarm_only_worker_nodes": res.setting_bool("is_swarm_only_worker_nodes"),
@@ -199,7 +205,7 @@ async fn swarm_save(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = application(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     // `#[Validate('required')] public int $swarmReplicas`: Livewire casts the input to an int.

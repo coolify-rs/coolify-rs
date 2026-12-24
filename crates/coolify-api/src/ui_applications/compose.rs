@@ -6,6 +6,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::applications::{inject_build_args, inject_compose_flags};
 use coolify_jobs::compose_parser::{application_parser, load_compose_file};
 use serde_json::{Value, json};
@@ -26,7 +27,7 @@ pub async fn load(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let a = find(&state, &ctx, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::Write, &a) {
         return Err(ApiError::Unauthorized);
     }
     // `$isInit && ! $this->needsComposeFile()`.
@@ -66,7 +67,7 @@ pub async fn parse(
     if let Err(message) = &parsed {
         return Ok(ok(json!({"error": message})).into_response());
     }
-    if !ctx.is_team_admin() {
+    if !ctx.can_app(AccessLevel::ReadSensitive, &a) {
         return Ok(ok(json!({})).into_response());
     }
     let enc = state.encrypter.as_ref().ok_or(ApiError::Internal)?;

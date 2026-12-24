@@ -85,15 +85,80 @@
   };
   let details = $state<Details | null>(null);
   let fetchingDetails = $state(false);
+  let refreshingProvider = $state(false);
+  let poweringOn = $state(false);
   const hasMetadata = $derived(!!details?.metadata && Object.keys(details.metadata).length > 0);
+
+  const ucfirst = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+  const linkedProvider = $derived.by(() => {
+    if (!facts) return null;
+    if (facts.hetzner_server_id) return 'Hetzner';
+    if (facts.digitalocean_droplet_id) return 'DigitalOcean';
+    if (facts.vultr_instance_id) return 'Vultr';
+    if (facts.hostinger_virtual_machine_id) return 'Hostinger';
+    return null;
+  });
+  const providerStatus = $derived.by(() => {
+    if (!facts || !linkedProvider) return null;
+    if (linkedProvider === 'Hetzner') return facts.hetzner_server_status ?? null;
+    if (linkedProvider === 'DigitalOcean') return facts.digitalocean_droplet_status ?? null;
+    if (linkedProvider === 'Vultr') return facts.vultr_instance_status ?? null;
+    return facts.hostinger_virtual_machine_status ?? null;
+  });
+  const providerStatusType = $derived.by<'success' | 'warning' | 'error' | 'neutral'>(() => {
+    const s = providerStatus ?? '';
+    if (['running', 'active'].includes(s)) return 'success';
+    if (['starting', 'initializing', 'pending', 'new', 'initial', 'creating', 'unsuspending', 'recreating', 'restoring'].includes(s)) return 'warning';
+    if (['off', 'stopped', 'suspended', 'archive', 'deleted', 'destroyed', 'error'].includes(s)) return 'error';
+    return 'neutral';
+  });
+  const canRefreshProvider = $derived(!!linkedProvider && !!facts?.has_cloud_provider_token && !facts?.transferred);
+  const canPowerOn = $derived(
+    canRefreshProvider &&
+      canEdit &&
+      ((linkedProvider === 'Hetzner' && !facts?.functional && providerStatus === 'off') ||
+        (linkedProvider === 'DigitalOcean' && providerStatus === 'off') ||
+        (linkedProvider === 'Vultr' && providerStatus === 'stopped') ||
+        (linkedProvider === 'Hostinger' && providerStatus === 'stopped')),
+  );
+
+  /** `check*Status`: refreshes provider status from the cloud API. */
+  async function refreshProviderStatus() {
+    refreshingProvider = true;
+    try {
+      const r = await post<{ message: string }>(`/server-page/${encodeURIComponent(uuid)}/provider/status`);
+      notify.success(r.message);
+      await load();
+    } catch (e) {
+      failure(e);
+    } finally {
+      refreshingProvider = false;
+    }
+  }
+
+  /** `start*`: powers on a stopped cloud server. */
+  async function powerOnServer() {
+    poweringOn = true;
+    try {
+      const r = await post<{ message: string }>(`/server-page/${encodeURIComponent(uuid)}/provider/start`);
+      notify.success(r.message);
+      await load();
+    } catch (e) {
+      failure(e);
+    } finally {
+      poweringOn = false;
+    }
+  }
 
   /** `refreshServerMetadata`. */
   async function refreshDetails() {
     fetchingDetails = true;
     try {
-      const r = await post<{ message: string }>(`/server-page/${encodeURIComponent(uuid)}/details`);
+      const r = await post<{ message: string; info?: boolean }>(`/server-page/${encodeURIComponent(uuid)}/details`);
       details = await get<Details>(`/server-page/${encodeURIComponent(uuid)}/details`);
-      notify.success(r.message);
+      if (r.info) notify.info(r.message);
+      else notify.success(r.message);
+      await load();
     } catch (e) {
       failure(e);
     } finally {
@@ -329,8 +394,8 @@
 {/snippet}
 
 {#snippet refreshDetailsButton()}
-  <span class="relative inline-flex" title={facts?.functional ? undefined : 'Validate the connection first.'}>
-    <button type="button" class="button" disabled={!facts?.functional || fetchingDetails} onclick={refreshDetails}>
+  <span class="relative inline-flex" title={facts?.functional || canRefreshProvider ? undefined : 'Validate the connection first.'}>
+    <button type="button" class="button" disabled={(!facts?.functional && !canRefreshProvider) || fetchingDetails} onclick={refreshDetails}>
       <Reicon name="refresh" class="size-3.5" />
       {hasMetadata ? 'Refresh details' : 'Fetch server details'}
     </button>
@@ -551,7 +616,23 @@
         </SettingsSection>
 
         <SettingsSection title="Server overview" description="Provider state, operating system, and hardware details.">
+          {#snippet badges()}
+            {#if linkedProvider}
+              <StatusBadge label={linkedProvider + (providerStatus ? ` · ${ucfirst(providerStatus)}` : '')} type={providerStatusType} />
+            {/if}
+          {/snippet}
           {#snippet actions()}
+            {#if canPowerOn}
+              <button type="button" class="button button-highlighted" disabled={poweringOn} onclick={powerOnServer}>
+                Power On
+              </button>
+            {/if}
+            {#if canRefreshProvider}
+              <button type="button" class="button" disabled={refreshingProvider} onclick={refreshProviderStatus}>
+                <Reicon name="refresh" class="size-3.5" />
+                Refresh status
+              </button>
+            {/if}
             {@render refreshDetailsButton()}
           {/snippet}
           <div class="flex items-start gap-3">

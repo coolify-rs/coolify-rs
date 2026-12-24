@@ -102,6 +102,9 @@ export interface SessionInfo {
     two_factor_blocked: boolean;
     /** `EnsureTeamWideAccess`: false for a member limited to some projects. */
     covers_whole_team?: boolean;
+    /** Shared-variable sidebar visibility from project/environment access grants. */
+    can_read_project_variables?: boolean;
+    can_read_environment_variables?: boolean;
   } | null;
   csrf_token: string;
   version: string;
@@ -295,7 +298,19 @@ export interface ServerFacts {
   sentinel_status: 'waiting' | 'in_sync' | 'out_of_sync';
   sentinel_enabled: boolean;
   cloud: boolean;
+  hetzner_server_id?: number | string | null;
+  vultr_instance_id?: string | null;
+  digitalocean_droplet_id?: number | string | null;
+  hostinger_virtual_machine_id?: number | string | null;
+  hetzner_server_status?: string | null;
+  vultr_instance_status?: string | null;
+  digitalocean_droplet_status?: string | null;
+  hostinger_virtual_machine_status?: string | null;
+  has_cloud_provider_token?: boolean;
   resources: number;
+  patch_status?: { failed: boolean; updates: number; security: number; reboot_required: boolean } | null;
+  patch_badges?: { label: string; type: 'success' | 'warning' | 'error' }[];
+  patch_checked_at?: string | null;
 }
 
 export interface ServersPageData {
@@ -498,12 +513,40 @@ export const dbUi = {
   ) => request<{ message: string }>('POST', `/ui/databases/${encodeURIComponent(uuid)}/delete`, body),
 };
 
+export interface ConfigurationDiffChange {
+  key: string;
+  section: string;
+  section_label: string;
+  label: string;
+  type: string;
+  impact: string;
+  sensitive: boolean;
+  display_summary: string | null;
+  old_display_value: string;
+  new_display_value: string;
+  old_full_value: string | null;
+  new_full_value: string | null;
+  expandable: boolean;
+}
+
+export interface ConfigurationDiff {
+  changed: boolean;
+  count: number;
+  requires_build: boolean;
+  build_reasons: string[];
+  requires_redeploy: boolean;
+  legacy_fallback: boolean;
+  changes: ConfigurationDiffChange[];
+}
+
 /** What the application pages poll besides the record. */
 export interface ApplicationState {
   /** `Heading::imageScanGate()`: a blocked or unscanned latest deployment. */
   image_scan_gate?: { result: Record<string, unknown>; action: string | null; deployment_uuid: string } | null;
   /** `Heading::restartPlan()` (v4.7.9). */
   restart_plan?: { builds: boolean; reasons: string[] };
+  /** `ConfigurationChecker::$configurationDiff` (pending changes since the last deployed snapshot). */
+  configuration_diff?: ConfigurationDiff | null;
   can_update: boolean;
   can_deploy: boolean;
   running_deployment_url: string | null;
@@ -679,7 +722,14 @@ export const appUi = {
   loadCompose: (uuid: string, isInit = false) => request<{ message?: string }>('POST', `${appPath(uuid)}/compose/load`, { is_init: isInit }),
   composePreviews: (uuid: string, body: { build: string; start: string; base_directory: string; docker_compose_location: string }) =>
     request<{ build: string; start: string }>('POST', `${appPath(uuid)}/compose/previews`, body),
-  update: (uuid: string, body: Record<string, unknown>) => request<{ message: string; toasts?: string[]; error?: string | null }>('PATCH', appPath(uuid), body),
+  update: (uuid: string, body: Record<string, unknown>) =>
+    request<{
+      message?: string;
+      toasts?: string[];
+      error?: string | null;
+      dns_error?: string | null;
+      domain_conflicts?: { domain: string; resource_name: string; resource_link?: string | null; resource_type: string; service_name?: string | null }[];
+    }>('PATCH', appPath(uuid), body),
   settings: (uuid: string, body: Record<string, unknown>) =>
     request<{ message: string | null; toasts?: string[]; error?: string | null }>('POST', `${appPath(uuid)}/settings`, body),
   deploy: (uuid: string, force = false) => request<QueueAnswer>('POST', `${appPath(uuid)}/deploy`, { force }),

@@ -575,6 +575,16 @@ impl Client {
         self.delete(&format!("/servers/{id}")).await.map(|_| ())
     }
 
+    pub async fn hetzner_power_on(&self, id: i64) -> Result<(), CloudError> {
+        self.request(
+            Method::POST,
+            &format!("/servers/{id}/actions/poweron"),
+            Some(&json!([])),
+        )
+        .await
+        .map(|_| ())
+    }
+
     // ── Vultr ───────────────────────────────────────────────────────────
 
     pub async fn vultr_regions(&self) -> Result<Vec<Value>, CloudError> {
@@ -631,6 +641,15 @@ impl Client {
         self.delete(&format!("/instances/{}", rawurlencode(id)))
             .await
             .map(|_| ())
+    }
+
+    pub async fn vultr_start(&self, id: &str) -> Result<(), CloudError> {
+        self.post(
+            &format!("/instances/{}/start", rawurlencode(id)),
+            &json!({}),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `VultrService::getPublicIp`.
@@ -746,6 +765,15 @@ impl Client {
         self.delete(&format!("/droplets/{id}")).await.map(|_| ())
     }
 
+    pub async fn do_power_on(&self, id: i64) -> Result<(), CloudError> {
+        self.post(
+            &format!("/droplets/{id}/actions"),
+            &json!({"type": "power_on"}),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// `DigitalOceanService::getPublicIpAddress`.
     pub fn do_public_ip(droplet: &Value, enable_v4: bool, enable_v6: bool) -> Option<String> {
         let find = |p: &str| {
@@ -858,6 +886,15 @@ impl Client {
     pub async fn hostinger_get_vm(&self, id: i64) -> Result<Value, CloudError> {
         self.get(&format!("/api/vps/v1/virtual-machines/{id}"), None)
             .await
+    }
+
+    pub async fn hostinger_start(&self, id: i64) -> Result<(), CloudError> {
+        self.post(
+            &format!("/api/vps/v1/virtual-machines/{id}/start"),
+            &json!({}),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn hostinger_vms(&self) -> Result<Vec<Value>, CloudError> {
@@ -1732,6 +1769,73 @@ mod tests {
         assert_eq!(
             names(&filter_hetzner_server_types(types, Some("nbg1"), false)),
             vec!["cx22:nbg1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn power_on_requests_hit_provider_start_endpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen.clone();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Ok(mut g) = seen_bg.lock() {
+                        g.push(line);
+                    }
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        assert!(
+            Client::with_base(Provider::Hetzner, "t", &base)
+                .hetzner_power_on(42)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Client::with_base(Provider::DigitalOcean, "t", &base)
+                .do_power_on(99)
+                .await
+                .is_ok()
+        );
+        assert!(
+            Client::with_base(Provider::Vultr, "t", &base)
+                .vultr_start("abc-123")
+                .await
+                .is_ok()
+        );
+        assert!(
+            Client::with_base(Provider::Hostinger, "t", &base)
+                .hostinger_start(7)
+                .await
+                .is_ok()
+        );
+        let lines = seen.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            lines,
+            vec![
+                "POST /servers/42/actions/poweron HTTP/1.1",
+                "POST /droplets/99/actions HTTP/1.1",
+                "POST /instances/abc-123/start HTTP/1.1",
+                "POST /api/vps/v1/virtual-machines/7/start HTTP/1.1",
+            ]
         );
     }
 }

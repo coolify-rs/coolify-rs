@@ -344,14 +344,17 @@ async fn panels_are_sandboxed_documents_for_teams_that_enabled_them() {
         "deployment.succeeded",
         json!({"application_name": "<b>web</b>", "application_uuid": "app-1"}),
     );
-    let mut stats = Value::Null;
+    // Dispatch is asynchronous and deploy-board writes the team totals before the app totals.
+    let mut app_stats = Value::Null;
     for _ in 0..100 {
-        stats = bob.get(&h, &format!("{EXT}/stats")).await.json();
-        if stats["succeeded"] == 1 {
+        app_stats = bob.get(&h, &format!("{EXT}/apps/app-1")).await.json();
+        if app_stats["succeeded"] == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(app_stats["succeeded"], 1);
+    let stats = bob.get(&h, &format!("{EXT}/stats")).await.json();
     assert_eq!(stats["succeeded"], 1);
     let r = bob.frame(&h, PANEL).await;
     assert_eq!(r.status, 200, "{}", r.body);

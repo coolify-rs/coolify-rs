@@ -37,6 +37,11 @@ pub fn routes() -> Router<AppState> {
             &format!("{SERVER_PAGE}/provider-links/{{provider}}"),
             post(link),
         )
+        .route(
+            &format!("{SERVER_PAGE}/provider/status"),
+            post(refresh_status),
+        )
+        .route(&format!("{SERVER_PAGE}/provider/start"), post(power_on))
 }
 
 /// What differs between the four providers in `Server\Show`.
@@ -396,4 +401,212 @@ async fn link(
     servers::update_columns(&state.db, s.id, &updates, state.now()).await?;
     tracing::info!(target: "audit", event = "ui.server.provider_linked", team_id = ctx.team_id, server = %uuid, provider = spec.name);
     Ok(ok(json!({"message": spec.success})).into_response())
+}
+
+/// Finds the linked cloud provider spec and its provider-side ID on `s`.
+fn linked_spec(s: &ServerRow) -> Option<(&'static Spec, String)> {
+    for sp in &SPECS {
+        if let Some(v) = s.record.get(sp.id_column).filter(|v| php_truthy(v)) {
+            let id = crate::routes::servers::as_php_string(v);
+            if !id.is_empty() {
+                return Some((sp, id));
+            }
+        }
+    }
+    None
+}
+
+/// Loads and decrypts the server's `cloud_provider_token_id` if it belongs to the same team and provider.
+async fn linked_token(
+    state: &AppState,
+    s: &ServerRow,
+    sp: &Spec,
+) -> Result<Option<String>, ApiError> {
+    let Some(token_id) = s
+        .record
+        .get("cloud_provider_token_id")
+        .and_then(Value::as_i64)
+    else {
+        return Ok(None);
+    };
+    let Some(row) = db::find_token_by_id(&state.db, token_id).await? else {
+        return Ok(None);
+    };
+    if row.get("team_id").and_then(Value::as_i64) != Some(s.team_id)
+        || row.get("provider").and_then(Value::as_str) != Some(sp.name)
+    {
+        return Ok(None);
+    }
+    Ok(Some(plain_token(state, &row)?))
+}
+
+fn ucfirst(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Refreshes the linked cloud provider status and persists it (plus placeholder IP backfill).
+/// Outer `Err` is a DB/internal error; inner `Err(msg)` is a provider API error for a toast;
+/// `Ok(Ok(None))` means the server has no linked provider/token or is transferred away.
+async fn refresh_linked_provider_details(
+    state: &AppState,
+    s: &ServerRow,
+) -> Result<Result<Option<(&'static Spec, Option<String>)>, String>, ApiError> {
+    if crate::routes::servers::is_transferred(s) {
+        return Ok(Ok(None));
+    }
+    let Some((sp, id)) = linked_spec(s) else {
+        return Ok(Ok(None));
+    };
+    let Some(token) = linked_token(state, s, sp).await? else {
+        return Ok(Ok(None));
+    };
+    let client = Client::new(sp.provider, &token);
+    let (status, assigned_ip) = match fetch(sp, &client, &id).await {
+        Err(e) if e.status() == 404 && matches!(sp.name, "vultr" | "digitalocean") => {
+            (Some("deleted".to_owned()), None)
+        }
+        Err(e) => return Ok(Err(e.to_string())),
+        Ok(data) => {
+            let status = if sp.name == "vultr"
+                && data.get("power_status").and_then(Value::as_str) == Some("stopped")
+            {
+                Some("stopped".to_owned())
+            } else {
+                data.get(sp.status_key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let ip = match sp.name {
+                "hetzner" => data
+                    .pointer("/public_net/ipv4/ip")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        coolify_jobs::cloud::hetzner_server_ipv6(
+                            data.pointer("/public_net/ipv6/ip").and_then(Value::as_str),
+                        )
+                    }),
+                "vultr" => Client::vultr_public_ip(&data, false, true),
+                "digitalocean" => Client::do_public_ip(&data, true, true),
+                _ => Client::hostinger_public_ip(&data),
+            };
+            (status, ip)
+        }
+    };
+    let mut updates = vec![(sp.status_column, C::Text(status.clone()))];
+    let current_ip = s
+        .record
+        .get("ip")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if current_ip == "1.2.3.4"
+        && let Some(ip) = assigned_ip.filter(|i| !i.is_empty())
+        && !servers::ip_in_use(&state.db, &ip, Some(s.id)).await?
+    {
+        updates.push(("ip", C::Text(Some(ip))));
+    }
+    servers::update_columns(&state.db, s.id, &updates, state.now()).await?;
+    Ok(Ok(Some((sp, status))))
+}
+
+/// Refreshes the linked provider for callers outside this module without exposing provider
+/// internals. Outer `Err` is a DB/internal error; inner `Err(msg)` is a provider API error;
+/// `Ok(Ok(true))` means a linked provider/token was refreshed and persisted.
+pub(crate) async fn refresh_linked_provider(
+    state: &AppState,
+    s: &ServerRow,
+) -> Result<Result<bool, String>, ApiError> {
+    match refresh_linked_provider_details(state, s).await? {
+        Ok(refreshed) => Ok(Ok(refreshed.is_some())),
+        Err(message) => Ok(Err(message)),
+    }
+}
+
+/// `checkHetznerServerStatus`, `checkDigitalOceanDropletStatus`, `checkVultrInstanceStatus`,
+/// `checkHostingerVirtualMachineStatus`.
+async fn refresh_status(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Path(uuid): Path<String>,
+) -> ApiResult {
+    let s = find_server(&state, &ctx, &uuid).await?;
+    if crate::routes::servers::is_transferred(&s) {
+        return toast_error(TRANSFERRED);
+    }
+    match refresh_linked_provider_details(&state, &s).await? {
+        Ok(Some((sp, status))) => {
+            let noun = match sp.name {
+                "hetzner" => "Server",
+                "digitalocean" => "Droplet",
+                "vultr" => "Instance",
+                _ => "VPS",
+            };
+            let label = ucfirst(status.as_deref().unwrap_or("unknown"));
+            Ok(ok(json!({
+                "provider": sp.name,
+                "status": status,
+                "message": format!("{noun} status refreshed: {label}"),
+            }))
+            .into_response())
+        }
+        Ok(None) => toast_error("This server is not associated with a cloud provider or token."),
+        Err(msg) => toast_error(msg),
+    }
+}
+
+/// `startHetznerServer`, `startDigitalOceanDroplet`, `startVultrInstance`, `startHostingerVirtualMachine`.
+async fn power_on(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthCtx>,
+    Path(uuid): Path<String>,
+) -> ApiResult {
+    let s = find_server(&state, &ctx, &uuid).await?;
+    if !ctx.is_team_admin() {
+        return toast_error(UNAUTHORIZED);
+    }
+    if crate::routes::servers::is_transferred(&s) {
+        return toast_error(TRANSFERRED);
+    }
+    let Some((sp, id)) = linked_spec(&s) else {
+        return toast_error("This server is not associated with a cloud provider or token.");
+    };
+    let Some(token) = linked_token(&state, &s, sp).await? else {
+        return toast_error(format!(
+            "This server is not associated with a {} or token.",
+            sp.singular
+        ));
+    };
+    let client = Client::new(sp.provider, &token);
+    let res = match sp.name {
+        "hetzner" => client.hetzner_power_on(php_int(&id)).await,
+        "digitalocean" => client.do_power_on(php_int(&id)).await,
+        "vultr" => client.vultr_start(&id).await,
+        _ => client.hostinger_start(php_int(&id)).await,
+    };
+    if let Err(e) = res {
+        return toast_error(e.to_string());
+    }
+    let (next_status, message) = match sp.name {
+        "hetzner" => ("starting", "Hetzner server is starting..."),
+        "digitalocean" => ("new", "DigitalOcean droplet is starting..."),
+        "vultr" => ("starting", "Vultr instance is starting..."),
+        _ => ("starting", "Hostinger VPS is starting..."),
+    };
+    servers::update_columns(
+        &state.db,
+        s.id,
+        &[(sp.status_column, C::Text(Some(next_status.to_owned())))],
+        state.now(),
+    )
+    .await?;
+    Ok(ok(json!({
+        "provider": sp.name,
+        "status": next_status,
+        "message": message,
+    }))
+    .into_response())
 }

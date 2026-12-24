@@ -182,7 +182,7 @@
         {#if d.build_pack !== 'dockercompose'}
           <SettingsSubsection id="advanced-gpu-section" title="GPU" helper="Give this application access to the host's GPUs. More info <a href='https://docs.docker.com/compose/gpu-support/' class='underline dark:text-white' target='_blank'>here</a>.">
             {#snippet actions()}
-              <button type="button" class="button" disabled={!canUpdate || !d.gpu_servers.some((g: any) => g.is_functional)} title={d.gpu_servers.some((g: any) => g.is_functional) ? undefined : 'Validate the server connection first.'} onclick={refreshGpus}>
+              <button type="button" class="button" disabled={!d.can_refresh_gpus || !d.gpu_servers.some((g: any) => g.is_functional)} title={d.gpu_servers.some((g: any) => g.is_functional) ? undefined : 'Validate the server connection first.'} onclick={refreshGpus}>
                 <Reicon name="refresh" class="size-3.5" />
                 Refresh GPUs
               </button>

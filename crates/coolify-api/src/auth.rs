@@ -70,6 +70,28 @@ impl AuthCtx {
         self.can_resource(level, a.int("environment_id"), &a.uuid)
     }
 
+    /// `canAccess` on a service.
+    pub fn can_service(&self, level: AccessLevel, s: &coolify_db::services::ServiceRow) -> bool {
+        let env_id = s
+            .raw
+            .get("environment_id")
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| s.environment.get("id").and_then(serde_json::Value::as_i64));
+        self.can_resource(level, env_id, &s.uuid)
+    }
+
+    /// `canAccess` on any shared UI resource (`Res`).
+    pub fn can_res(&self, level: AccessLevel, res: &crate::ui_shared::Res) -> bool {
+        if res.class == crate::ui_shared::Class::Database
+            && res.id == 0
+            && res.team_id == coolify_domain::ROOT_TEAM_ID
+        {
+            return self.can_instance_database(level);
+        }
+        let uuid = res.service_uuid.as_deref().unwrap_or(&res.uuid);
+        self.can_resource(level, res.environment_id, uuid)
+    }
+
     /// `canAccess` on a standalone database (`DatabasePolicy::allows`: the instance database,
     /// id 0 of the root team, needs an owner or admin of the root team). It has no environment,
     /// so since 4.7.5 the check also uses the root team grants and the API token limits

@@ -3,6 +3,7 @@
   // livewire/shared-variables/environment/index.blade.php and
   // livewire/shared-variables/server/index.blade.php with
   // components/shared-variables/view-controls.blade.php.
+  import { onMount } from 'svelte';
   import Reicon from '../components/Reicon.svelte';
   import Empty from '../components/Empty.svelte';
   import SectionHeading from '../components/SectionHeading.svelte';
@@ -22,7 +23,9 @@
   let data = $state<Owners | null>(null);
   let search = $state('');
   let viewMode = $state(read());
-  sharedVariablesUi.owners().then((d) => (data = d));
+  onMount(async () => {
+    data = await sharedVariablesUi.owners(kind);
+  });
 
   function read(): string {
     try {
@@ -48,7 +51,7 @@
   const iconBox = 'flex size-8 shrink-0 items-center justify-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-500 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-fg-dim';
   const rowCls = 'flex min-h-14 items-center gap-3 border-b border-neutral-200 px-4 py-2.5 last:border-b-0 hover:bg-neutral-50 hover:no-underline dark:border-white/[0.07] dark:hover:bg-white/[0.025]';
   const listBox = 'overflow-hidden rounded-xl border border-neutral-200 bg-white shadow-sm dark:border-white/[0.08] dark:bg-white/[0.05]';
-  const variables = (n: number) => `${n} ${n === 1 ? 'variable' : 'variables'}`;
+  const variables = (n?: number) => n === undefined ? '' : `${n} ${n === 1 ? 'variable' : 'variables'}`;
 </script>
 
 {#snippet controls()}

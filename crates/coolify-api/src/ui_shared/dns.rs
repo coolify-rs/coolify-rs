@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use coolify_db::managed_dns as store;
+use coolify_domain::grants::AccessLevel;
 use coolify_domain::new_public_id;
 use coolify_jobs::integrations::cloudflare::{self as cf, Deletion, Dns, DnsError, DnsResource};
 use coolify_jobs::integrations::dns_check;
@@ -292,7 +293,7 @@ async fn show(
         .collect();
     let public = public_ips(&f);
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "domain_connect_available": false,
         "hints": list,
         "no_public_address_message": cf::NO_PUBLIC_ADDRESS_MESSAGE,
@@ -310,7 +311,7 @@ async fn check_dns(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let rows = domain_rows(&state, &res).await?;
@@ -771,7 +772,7 @@ async fn create_record(
     Json(body): Json<Map<String, Value>>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let hostname = body
@@ -854,7 +855,7 @@ async fn replace_record(
     Json(body): Json<Map<String, Value>>,
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let text = |k: &str| {

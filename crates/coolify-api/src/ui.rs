@@ -711,6 +711,11 @@ fn server_facts(s: &coolify_db::servers::ServerRow) -> Value {
         "vultr_instance_id": s.record.get("vultr_instance_id"),
         "digitalocean_droplet_id": s.record.get("digitalocean_droplet_id"),
         "hostinger_virtual_machine_id": s.record.get("hostinger_virtual_machine_id"),
+        "hetzner_server_status": s.record.get("hetzner_server_status"),
+        "vultr_instance_status": s.record.get("vultr_instance_status"),
+        "digitalocean_droplet_status": s.record.get("digitalocean_droplet_status"),
+        "hostinger_virtual_machine_status": s.record.get("hostinger_virtual_machine_status"),
+        "has_cloud_provider_token": s.record.get("cloud_provider_token_id").is_some_and(crate::serialize::php_truthy),
         "uuid": s.uuid,
         "name": s.record.get("name"),
         "description": s.record.get("description"),
@@ -740,6 +745,62 @@ fn server_facts(s: &coolify_db::servers::ServerRow) -> Value {
     })
 }
 
+/// `ServerSetting::patchStatus()` and the badges of `livewire/server/index.blade.php`.
+fn patch_summary(s: &coolify_db::servers::ServerRow) -> (Value, Value, Value) {
+    let Some(settings) = s.settings.as_ref() else {
+        return (Value::Null, json!([]), Value::Null);
+    };
+    let Some(checked_at) = settings
+        .get("patch_checked_at")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return (Value::Null, json!([]), Value::Null);
+    };
+    let result = match settings.get("patch_check_result") {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => Value::Null,
+    };
+    let count = |k: &str| {
+        result
+            .get(k)
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0)
+    };
+    let updates = count("total_updates");
+    let security = count("security_updates");
+    let reboot_required = result.get("reboot_required") == Some(&Value::Bool(true));
+    let failed = settings
+        .get("patch_check_error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty());
+
+    let mut badges = Vec::new();
+    if failed {
+        badges.push(json!({"label": "Patch check failed", "type": "error"}));
+    } else if security > 0 {
+        let word = if security == 1 { "update" } else { "updates" };
+        badges.push(json!({"label": format!("{security} security {word}"), "type": "error"}));
+    } else if updates > 0 {
+        let word = if updates == 1 { "update" } else { "updates" };
+        badges.push(json!({"label": format!("{updates} {word}"), "type": "warning"}));
+    } else {
+        badges.push(json!({"label": "Up to date", "type": "success"}));
+    }
+    if !failed && reboot_required {
+        badges.push(json!({"label": "Reboot required", "type": "warning"}));
+    }
+
+    let status = json!({
+        "failed": failed,
+        "updates": if failed { 0 } else { updates },
+        "security": if failed { 0 } else { security },
+        "reboot_required": !failed && reboot_required,
+    });
+    (status, Value::Array(badges), json!(checked_at))
+}
+
 /// Servers index (`Livewire\Server\Index`) and the server switcher.
 async fn servers_data(
     State(state): State<AppState>,
@@ -749,6 +810,7 @@ async fn servers_data(
     let mut items = Vec::with_capacity(rows.len());
     // `$server->team->usesSwarm()`, for the Swarm entry of the server menu.
     let uses_swarm = crate::ui_server_general::team_uses_swarm(&state, ctx.team_id).await?;
+    let can_view_security = ctx.is_team_admin();
     for s in &rows {
         let mut v = server_facts(s);
         v["team_uses_swarm"] = json!(uses_swarm);
@@ -759,6 +821,14 @@ async fn servers_data(
                 .is_some_and(crate::serialize::php_truthy)
         );
         v["resources"] = json!(coolify_db::servers::resource_count(&state.db, s.id).await?);
+        let (patch_status, patch_badges, patch_checked_at) = if can_view_security {
+            patch_summary(s)
+        } else {
+            (Value::Null, json!([]), Value::Null)
+        };
+        v["patch_status"] = patch_status;
+        v["patch_badges"] = patch_badges;
+        v["patch_checked_at"] = patch_checked_at;
         items.push(v);
     }
     let (two_step, password) = confirmation_steps(&state, ctx.user_id).await?;

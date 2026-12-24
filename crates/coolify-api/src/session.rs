@@ -24,7 +24,7 @@ use axum::routing::{get, post};
 use coolify_compat::{password, totp};
 use coolify_db::audit::Actor;
 use coolify_db::users::{self, LoginUser, Membership};
-use coolify_domain::grants::{Access, AccessLevel, AccessScope};
+use coolify_domain::grants::{Access, AccessLevel, AccessScope, Target};
 use coolify_domain::{Abilities, Ability, Role, TeamId};
 use rand::RngCore;
 use serde_json::{Value, json};
@@ -731,6 +731,21 @@ pub(crate) struct Live {
     access: Arc<Access>,
 }
 
+impl Live {
+    /// Whether the signed-in user is an owner or admin of the active session team.
+    pub(crate) fn is_team_admin(&self) -> bool {
+        self.memberships
+            .iter()
+            .find(|m| m.team_id == self.team_id)
+            .is_some_and(|m| m.role.is_admin())
+    }
+
+    /// Whether the signed-in user has team-wide access in the active session team.
+    pub(crate) fn covers_whole_team(&self) -> bool {
+        self.access.covers_whole_team()
+    }
+}
+
 /// Loads and validates the session; ends it if the user or password changed.
 pub(crate) async fn live_session(state: &AppState, headers: &HeaderMap) -> Result<Live, ApiError> {
     let id = session_cookie(headers).ok_or(ApiError::Unauthenticated)?;
@@ -1055,7 +1070,6 @@ const TEAM_WIDE_UI_PREFIXES: &[&str] = &[
     "/ui/sources",
     "/ui/cloud",
     "/ui/shared-variables/overview",
-    "/ui/shared-variables/owners",
     "/ui/plugins/team",
 ];
 
@@ -1282,15 +1296,38 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/session/two-factor", post(two_factor_challenge))
 }
 
+/// `navbar.blade.php` `$canReadProjectVariables` / `$canReadEnvironmentVariables`: whether the
+/// user can read shared variables on at least one project or environment of the active team.
+fn shared_variable_nav_flags(access: &Access) -> (bool, bool) {
+    if access.covers_whole_team() {
+        return (true, true);
+    }
+    let Some(layer) = access.layers.first() else {
+        return (false, false);
+    };
+    let projects = layer
+        .project_levels
+        .keys()
+        .any(|&id| access.allows(AccessLevel::Read, &Target::project(id)));
+    let environments = layer
+        .full_environment_ids()
+        .into_iter()
+        .any(|id| access.allows(AccessLevel::Read, &Target::environment(id)));
+    (projects, environments)
+}
+
 fn session_json(
     state: &AppState,
     user: &LoginUser,
     memberships: &[Membership],
     team_id: TeamId,
     csrf: &str,
+    access: &Access,
 ) -> Value {
     let current = memberships.iter().find(|m| m.team_id == team_id);
     let impersonating = state.sessions.impersonating_with_csrf(csrf);
+    let (can_read_project_variables, can_read_environment_variables) =
+        shared_variable_nav_flags(access);
     json!({
         "user": {
             "id": user.id,
@@ -1309,6 +1346,8 @@ fn session_json(
             "two_factor_blocked": m.two_factor_required && user.two_factor_confirmed_at.is_none(),
             // `EnsureTeamWideAccess`: false for a member limited to some projects.
             "covers_whole_team": membership_covers_whole_team(m),
+            "can_read_project_variables": can_read_project_variables,
+            "can_read_environment_variables": can_read_environment_variables,
         })),
         "csrf_token": csrf,
         // `CheckForcePasswordReset` and `showBoarding()`, which the pages redirect on.
@@ -1338,6 +1377,7 @@ pub async fn current(
         &live.memberships,
         live.team_id,
         &live.csrf,
+        &live.access,
     );
     // `shouldSkipPasswordConfirmation()`, for the label of the confirmation modal.
     let (_, password) = crate::ui_teams::confirm_steps(&state, &headers, live.user.id).await?;
@@ -1470,9 +1510,10 @@ pub(crate) async fn establish(
         "auth.user.login_succeeded",
     )
     .await;
+    let access = membership_access(state, &memberships, team_id).await?;
     Ok((
         set_cookie(state, &id, None),
-        session_json(state, &user, &memberships, team_id, &csrf),
+        session_json(state, &user, &memberships, team_id, &csrf, &access),
     ))
 }
 
@@ -1785,9 +1826,17 @@ pub async fn switch_team(
         tracing::warn!(error = %e, "could not persist current team");
     }
     state.sessions.set_team(&live.id, team_id);
+    let access = membership_access(&state, &live.memberships, team_id).await?;
     Ok(PhpJson(
         StatusCode::OK,
-        session_json(&state, &live.user, &live.memberships, team_id, &live.csrf),
+        session_json(
+            &state,
+            &live.user,
+            &live.memberships,
+            team_id,
+            &live.csrf,
+            &access,
+        ),
     )
     .into_response())
 }

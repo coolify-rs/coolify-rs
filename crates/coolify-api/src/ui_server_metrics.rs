@@ -487,6 +487,65 @@ pub(crate) fn map_rows(rows: &[Value], field: &str, mins: i64) -> Vec<(i64, f64)
     metrics
 }
 
+/// `Charts::pollSeconds()` / `Project\Shared\Metrics::pollSeconds()`: seconds between live
+/// refreshes, or `None` when live refresh is off.
+fn poll_seconds(mins: i64, live: bool) -> Option<u64> {
+    if !live {
+        return None;
+    }
+    Some(if mins <= 60 { 5 } else { 60 })
+}
+
+/// Server-side throttle for live metrics polling (`RateLimiter::attempt('metrics-poll:...', 1, ..., $seconds - 1)`).
+#[derive(Default)]
+struct PollLimiter {
+    last: HashMap<String, Instant>,
+}
+
+impl PollLimiter {
+    fn allow_at(&mut self, key: &str, mins: i64, live: bool, now: Instant) -> bool {
+        let Some(secs) = poll_seconds(mins, live) else {
+            return false;
+        };
+        let window = Duration::from_secs(secs.saturating_sub(1));
+        if self
+            .last
+            .get(key)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < window)
+        {
+            return false;
+        }
+        if self.last.len() > 1024 {
+            let cutoff = Duration::from_secs(120);
+            self.last
+                .retain(|_, t| now.saturating_duration_since(*t) < cutoff);
+        }
+        self.last.insert(key.to_owned(), now);
+        true
+    }
+}
+
+static POLL_LIMITER: LazyLock<Mutex<PollLimiter>> =
+    LazyLock::new(|| Mutex::new(PollLimiter::default()));
+
+/// Returns `false` when a live poll (`?poll=1`) must be dropped on the server.
+/// Loading a range (without `poll=1`) is never limited.
+fn allow_live_poll(query: &HashMap<String, String>, user_id: i64, target: &str, mins: i64) -> bool {
+    let is_poll = query
+        .get("poll")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !is_poll {
+        return true;
+    }
+    let live = !query
+        .get("live")
+        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    let key = format!("{user_id}:{target}");
+    POLL_LIMITER
+        .lock()
+        .is_ok_and(|mut l| l.allow_at(&key, mins, live, Instant::now()))
+}
+
 /// `Server\Charts::loadData`.
 async fn data(
     State(state): State<AppState>,
@@ -495,13 +554,16 @@ async fn data(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let s = find_server(&state, &ctx, &uuid).await?;
-    if !metrics_enabled(&s) {
-        return Ok(ok(json!({"cpuSeries": null, "memorySeries": null, "diskSeries": null, "loadSeries": null, "networkRxSeries": [], "networkTxSeries": []})).into_response());
-    }
     let mins: i64 = query
         .get("interval")
         .and_then(|i| i.parse().ok())
         .unwrap_or(5);
+    if !allow_live_poll(&query, ctx.user_id, &format!("server:{}", s.uuid), mins) {
+        return Ok(ok(json!({"throttled": true})).into_response());
+    }
+    if !metrics_enabled(&s) {
+        return Ok(ok(json!({"cpuSeries": null, "memorySeries": null, "diskSeries": null, "loadSeries": null, "networkRxSeries": [], "networkTxSeries": []})).into_response());
+    }
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let srv = Srv::from_row(jobs, s);
     let mut answers = prefetch(&srv, &TYPES, None, mins).await;
@@ -579,6 +641,18 @@ async fn resource_data(
     Query(query): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let res = crate::ui_shared::find(&state, &ctx, &kind, &uuid).await?;
+    let mins: i64 = query
+        .get("interval")
+        .and_then(|i| i.parse().ok())
+        .unwrap_or(5);
+    if !allow_live_poll(
+        &query,
+        ctx.user_id,
+        &format!("resource:{kind}:{}", res.uuid),
+        mins,
+    ) {
+        return Ok(ok(json!({"throttled": true})).into_response());
+    }
     let server = match res.server_id {
         Some(id) => coolify_db::servers::find_by_id(&state.db, id).await?,
         None => None,
@@ -586,10 +660,6 @@ async fn resource_data(
     let Some(server) = server.filter(metrics_enabled) else {
         return Ok(ok(json!({"cpu": null, "memory": null})).into_response());
     };
-    let mins: i64 = query
-        .get("interval")
-        .and_then(|i| i.parse().ok())
-        .unwrap_or(5);
     let jobs = state.jobs.as_ref().ok_or(ApiError::NotPorted)?;
     let srv = Srv::from_row(jobs, server);
     let mut answers = prefetch(&srv, &["cpu", "memory"], Some(&res.uuid), mins).await;
@@ -692,5 +762,29 @@ mod tests {
     fn averages_per_minute() {
         let out = average_per_minute(&[(60_000, 1.0), (61_000, 3.0), (120_000, 5.0)]);
         assert_eq!(out, vec![(60_000, 2.0), (120_000, 5.0)]);
+    }
+
+    #[test]
+    fn live_poll_throttle_enforces_period_and_pauses() {
+        assert_eq!(poll_seconds(5, true), Some(5));
+        assert_eq!(poll_seconds(60, true), Some(5));
+        assert_eq!(poll_seconds(720, true), Some(60));
+        assert_eq!(poll_seconds(5, false), None);
+
+        let mut limiter = PollLimiter::default();
+        let t0 = Instant::now();
+        // Short range: 5s period with 1s slack -> 4s minimum gap.
+        assert!(limiter.allow_at("1:server:a", 5, true, t0));
+        assert!(!limiter.allow_at("1:server:a", 5, true, t0 + Duration::from_secs(3)));
+        assert!(limiter.allow_at("1:server:a", 5, true, t0 + Duration::from_secs(4)));
+        // Another user or target has its own bucket.
+        assert!(limiter.allow_at("2:server:a", 5, true, t0 + Duration::from_secs(1)));
+        assert!(limiter.allow_at("1:server:b", 5, true, t0 + Duration::from_secs(1)));
+        // Long range: 60s period with 1s slack -> 59s minimum gap.
+        assert!(limiter.allow_at("1:server:long", 720, true, t0));
+        assert!(!limiter.allow_at("1:server:long", 720, true, t0 + Duration::from_secs(58)));
+        assert!(limiter.allow_at("1:server:long", 720, true, t0 + Duration::from_secs(59)));
+        // Paused live refresh is always refused.
+        assert!(!limiter.allow_at("1:server:paused", 5, false, t0));
     }
 }

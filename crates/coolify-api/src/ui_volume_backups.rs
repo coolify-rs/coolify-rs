@@ -14,6 +14,7 @@ use coolify_db::database_parts as parts;
 use coolify_db::databases as dbs;
 use coolify_db::services::{self as svc, SubKind};
 use coolify_db::volume_backups::{self as vb, BackupTarget, FILE_MORPH, ScheduleValues};
+use coolify_domain::grants::AccessLevel;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -404,7 +405,8 @@ async fn index(
         });
     }
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
+        "can_delete": ctx.can_res(AccessLevel::Delete, &res),
         "team_id": res.team_id,
         "name": res.name,
         "backups": backups,
@@ -477,7 +479,7 @@ async fn create(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -993,7 +995,7 @@ async fn action(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let b = find_schedule(&state, &res, &backup).await?;
@@ -1132,7 +1134,7 @@ async fn destroy(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1211,6 +1213,7 @@ async fn executions(
             .map(str::to_owned)
     });
     Ok(ok(json!({
+        "can_delete": ctx.can_res(AccessLevel::Delete, &res),
         "executions": list,
         "total": total,
         "page": page,
@@ -1228,7 +1231,7 @@ async fn cleanup_failed(
     Path((kind, uuid, backup)): Path<(String, String, String)>,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let b = find_schedule(&state, &res, &backup).await?;
@@ -1249,7 +1252,7 @@ async fn cleanup_deleted(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1290,7 +1293,7 @@ async fn retry_recovery(
     Path((kind, uuid, backup, execution)): Path<(String, String, String, String)>,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let b = find_schedule(&state, &res, &backup).await?;
@@ -1338,7 +1341,7 @@ async fn delete_execution(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1391,7 +1394,7 @@ async fn service_backup_now(
     body: Bytes,
 ) -> ApiResult {
     let res = resource(&state, &ctx, "service", &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1676,7 +1679,7 @@ async fn service_import_databases(
 ) -> ApiResult {
     let res = resource(&state, &ctx, "service", &uuid).await?;
     // `can.update.resource` and `$this->authorize('update', $this->service)`.
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let mut out = Vec::new();

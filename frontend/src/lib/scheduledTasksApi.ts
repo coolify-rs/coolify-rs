@@ -22,6 +22,7 @@ export interface ScheduledTaskRow {
 
 export interface ScheduledTasksIndex {
   can_update: boolean;
+  can_delete: boolean;
   type: string;
   server_timezone: string;
   is_running: boolean;

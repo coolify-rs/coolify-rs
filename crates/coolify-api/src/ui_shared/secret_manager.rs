@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Router};
 use coolify_db::resource_envs as re;
 use coolify_db::secret_managers as store;
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::integrations::secret_managers::{self as provider, Link};
 use serde_json::{Map, Value, json};
 
@@ -116,7 +117,7 @@ async fn show(
     let enc = state.encrypter.as_ref().ok_or(ApiError::Internal)?;
     Ok(ok(json!({
         "linked": link.is_some(),
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_res(AccessLevel::Write, &res),
         "available_tokens": tokens
             .iter()
             .map(|t| json!({
@@ -192,9 +193,10 @@ async fn update_token(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
+    ctx.authorize_team_credentials()?;
     let wanted = body
         .get("integration_token_uuid")
         .and_then(Value::as_str)
@@ -265,9 +267,10 @@ async fn save_settings(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
+    ctx.authorize_team_credentials()?;
     let Some(link) = link_of(&state, &res).await? else {
         return Ok(ok(json!({})).into_response());
     };
@@ -318,7 +321,7 @@ async fn remove_source(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let link = link_of(&state, &res).await?;
@@ -369,7 +372,7 @@ async fn load_keys(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(link) = link_of(&state, &res).await? else {
@@ -420,7 +423,7 @@ async fn add_reference(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let key = body
@@ -532,7 +535,7 @@ async fn import_all(
 ) -> ApiResult {
     let res = find(&state, &ctx, &kind, &uuid).await?;
     supported(&res)?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let Some(link) = link_of(&state, &res).await? else {
@@ -591,7 +594,7 @@ async fn autocomplete(
     let Some(link) = link_of(&state, &res).await? else {
         return Ok(ok(json!({"keys": []})).into_response());
     };
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Ok(unauthorized());
     }
     let cache_key = format!(

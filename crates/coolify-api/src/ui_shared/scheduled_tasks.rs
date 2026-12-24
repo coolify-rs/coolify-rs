@@ -11,6 +11,7 @@ use coolify_db::records::Record;
 use coolify_db::scheduled_tasks::{self as tasks, NewTask, Owner, TaskChanges};
 use coolify_db::servers;
 use coolify_db::services::{self as svc, SubKind};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::compose_parser::validate::parse_docker_compose_yaml;
 use serde_json::{Map, Value, json};
 
@@ -217,13 +218,13 @@ async fn is_running(state: &AppState, ctx: &AuthCtx, res: &Res) -> Result<bool, 
     Ok(res.str("status").unwrap_or_default().starts_with("running"))
 }
 
-fn task_json(ctx: &AuthCtx, task: &Record, latest: Option<&Record>) -> Value {
+fn task_json(can_update: bool, task: &Record, latest: Option<&Record>) -> Value {
     json!({
         "id": id_of(task),
         "uuid": text(task, "uuid"),
         "name": text(task, "name"),
         // `syncData()`.
-        "command": if ctx.is_team_admin() {
+        "command": if can_update {
             text(task, "command").unwrap_or_default()
         } else {
             "Hidden (only admins can view)"
@@ -288,13 +289,16 @@ async fn index(
     Path((kind, uuid)): Path<(String, String)>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
+    let can_update = ctx.can_res(AccessLevel::Write, &res);
+    let can_delete = can_update && ctx.can_res(AccessLevel::Delete, &res);
     let mut rows = Vec::new();
     for task in tasks::list(&state.db, owner).await? {
         let latest = tasks::executions(&state.db, id_of(&task)).await?;
-        rows.push(task_json(&ctx, &task, latest.first()));
+        rows.push(task_json(can_update, &task, latest.first()));
     }
     Ok(ok(json!({
-        "can_update": ctx.is_team_admin(),
+        "can_update": can_update,
+        "can_delete": can_delete,
         "type": res.type_name,
         "server_timezone": server_timezone(&state, &res).await?,
         "is_running": is_running(&state, &ctx, &res).await?,
@@ -313,7 +317,7 @@ async fn add(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let input = input_of(body);
@@ -378,7 +382,7 @@ async fn save(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let task = owned_task(&state, owner, &task).await?;
@@ -443,7 +447,7 @@ async fn toggle(
     Path((kind, uuid, task)): Path<(String, String, String)>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let task = owned_task(&state, owner, &task).await?;
@@ -476,7 +480,7 @@ async fn execute(
     Path((kind, uuid, task)): Path<(String, String, String)>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let task = owned_task(&state, owner, &task).await?;
@@ -508,7 +512,7 @@ async fn destroy(
     Path((kind, uuid, task)): Path<(String, String, String)>,
 ) -> ApiResult {
     let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
-    if !ctx.is_team_admin() {
+    if !ctx.can_res(AccessLevel::Delete, &res) || !ctx.can_res(AccessLevel::Write, &res) {
         return Err(ApiError::Unauthorized);
     }
     let task = owned_task(&state, owner, &task).await?;
@@ -532,7 +536,8 @@ async fn executions(
     Extension(ctx): Extension<AuthCtx>,
     Path((kind, uuid, task)): Path<(String, String, String)>,
 ) -> ApiResult {
-    let (_, owner) = resource(&state, &ctx, &kind, &uuid).await?;
+    let (res, owner) = resource(&state, &ctx, &kind, &uuid).await?;
+    let can_read = ctx.can_res(AccessLevel::Write, &res);
     let task = owned_task(&state, owner, &task).await?;
     let rows: Vec<Value> = tasks::executions(&state.db, id_of(&task))
         .await?
@@ -544,12 +549,12 @@ async fn executions(
                 "status": text(e, "status"),
                 "created_at": text(e, "created_at"),
                 "finished_at": text(e, "finished_at"),
-                "message": if ctx.is_team_admin() { text(e, "message") } else { None },
+                "message": if can_read { text(e, "message") } else { None },
             })
         })
         .collect();
     Ok(ok(json!({
-        "can_read_output": ctx.is_team_admin(),
+        "can_read_output": can_read,
         "executions": rows,
     }))
     .into_response())

@@ -20,6 +20,7 @@
     uuid,
     row,
     canUpdate,
+    canViewSensitive,
     availableVars,
     openKey = null,
     onchange,
@@ -28,6 +29,7 @@
     uuid: string;
     row: ManagedEnvRow;
     canUpdate: boolean;
+    canViewSensitive?: boolean;
     availableVars: AvailableVars;
     /** Set by a `focus-compose-environment-variable` link from a hardcoded row. */
     openKey?: string | null;
@@ -58,7 +60,7 @@
   let root: HTMLDivElement | undefined = $state();
 
   const locked = $derived(row.is_shown_once);
-  const hidden = $derived(!canUpdate);
+  const hidden = $derived(!(canViewSensitive ?? canUpdate));
   const disabled = $derived(row.is_magic);
   const canEditValue = $derived(canUpdate && !locked && !disabled && !hidden);
   const showFlags = $derived(!row.is_redis_credential && !row.is_magic);

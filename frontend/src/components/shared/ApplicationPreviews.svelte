@@ -41,6 +41,8 @@
 
   const message = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
   const canUpdate = $derived(!!data?.can_update);
+  const canDeploy = $derived(data?.can_deploy ?? canUpdate);
+  const canDelete = $derived(data?.can_delete ?? canUpdate);
 
   async function load() {
     const next = await previewsUi.page(uuid);
@@ -321,7 +323,7 @@
                 </button>
                 {#if menu === `actions-${pr}`}
                   <div class="listbox-panel top-full! right-0! left-auto! z-[90]! mt-1! w-max! min-w-52!" role="menu">
-                    {#if canUpdate}
+                    {#if canDeploy}
                       <button
                         type="button"
                         class="listbox-option justify-start! gap-2.5!"
@@ -335,14 +337,17 @@
                         <Reicon name="refresh" class="size-3.5 shrink-0 opacity-70" />
                         {isStopped ? 'Deploy (without cache)' : 'Redeploy (without cache)'}
                       </button>
-                      <!-- `!$previewIsStopped || can('delete')`: Delete shows with the same permission here. -->
-                      <div class="my-1 border-t border-neutral-200 dark:border-white/[0.08]"></div>
+                      {#if !isStopped || canDelete}
+                        <div class="my-1 border-t border-neutral-200 dark:border-white/[0.08]"></div>
+                      {/if}
                       {#if !isStopped}
                         <button type="button" class="listbox-option justify-start! gap-2.5! text-error! hover:text-error!" role="menuitem" onclick={() => (stopping = preview)}>
                           <Reicon name="stop" class="size-3.5" />
                           Stop
                         </button>
                       {/if}
+                    {/if}
+                    {#if canDelete}
                       <button type="button" class="listbox-option justify-start! gap-2.5! text-error! hover:text-error!" role="menuitem" onclick={() => (deleting = preview)}>
                         <Reicon name="trash" class="size-3.5" />
                         Delete
@@ -403,10 +408,12 @@
                   <Reicon name="external-link" class="size-3" />
                 </a>
               </div>
-              <div class="flex shrink-0 items-center gap-2">
-                <button type="button" class="button" onclick={() => run(() => previewsUi.add(uuid, pull.number, pull.html_url))}>Configure</button>
-                <button type="button" class="button" onclick={() => runDeploy(() => previewsUi.deploy(uuid, { pull_request_id: pull.number, html_url: pull.html_url, add: true }))}>Deploy preview</button>
-              </div>
+              {#if canUpdate}
+                <div class="flex shrink-0 items-center gap-2">
+                  <button type="button" class="button" onclick={() => run(() => previewsUi.add(uuid, pull.number, pull.html_url))}>Configure</button>
+                  <button type="button" class="button" onclick={() => runDeploy(() => previewsUi.deploy(uuid, { pull_request_id: pull.number, html_url: pull.html_url, add: true }))}>Deploy preview</button>
+                </div>
+              {/if}
             </div>
           {:else}
             <Empty size="sm" title="No open pull requests" description="No open pull requests were found for this repository." iconName="sources" />

@@ -157,7 +157,7 @@ export const volumeBackupsUi = {
   remove: (kind: BackupOwner, uuid: string, backup: string, password: string, selected: string[]) =>
     post<Toasted & { deleted?: boolean }>(`${base(kind, uuid)}/${backup}/delete`, { password, selected }),
   executions: (kind: BackupOwner, uuid: string, backup: string, page: number, perPage: number) =>
-    request<{ executions: VolumeExecution[]; total: number; page: number; per_page: number; server_timezone: string | null; s3_downloads: boolean }>(
+    request<{ can_delete: boolean; executions: VolumeExecution[]; total: number; page: number; per_page: number; server_timezone: string | null; s3_downloads: boolean }>(
       'GET',
       `${base(kind, uuid)}/${backup}/executions?page=${page}&per_page=${perPage}`,
     ),

@@ -435,28 +435,25 @@ pub async fn state(
     };
     // `Heading::imageScanGate()`: the badge of a blocked or unscanned latest deployment.
     let image_scan_gate = image_scan_gate::heading_gate(&state, &fresh).await;
-    // `Heading::restartPlan()` (v4.7.9, 2b2421b1d): what the Restart button does, from the same
-    // configuration diff that the deployment job uses to skip the build.
+    // `Heading::restartPlan()` (v4.7.9, 2b2421b1d) and `ConfigurationChecker` pending diff.
+    let pending = snapshot::pending_diff(&state.db, enc, &fresh).await.ok();
     let restart_plan = if fresh.str("build_pack") == Some("dockerimage") {
         json!({"builds": false, "reasons": []})
+    } else if let Some(diff) = &pending {
+        json!({"builds": diff.requires_build(), "reasons": diff.build_reasons()})
     } else {
-        match state.encrypter.as_ref() {
-            Some(enc) => {
-                match coolify_jobs::applications::snapshot::pending_diff(&state.db, enc, &fresh)
-                    .await
-                {
-                    Ok(diff) => {
-                        json!({"builds": diff.requires_build(), "reasons": diff.build_reasons()})
-                    }
-                    Err(_) => json!({"builds": false, "reasons": []}),
-                }
-            }
-            None => json!({"builds": false, "reasons": []}),
-        }
+        json!({"builds": false, "reasons": []})
     };
+    let configuration_diff = pending.map(|diff| {
+        redact_hidden_changes(
+            diff.to_array(),
+            !ctx.can_app(AccessLevel::ReadSensitive, &fresh),
+        )
+    });
     Ok(ok(json!({
         "image_scan_gate": image_scan_gate,
         "restart_plan": restart_plan,
+        "configuration_diff": configuration_diff,
         "source_is_public": source_is_public,
         "has_build_servers": build.0,
         "build_server_fallback": build.1,
@@ -487,6 +484,71 @@ pub async fn state(
         "is_swarm": a.str("destination_type") == Some(r"App\Models\SwarmDocker") || server.as_ref().is_some_and(|s| coolify_jobs::server::ServerInfo::from_row(s).is_swarm()),
     }))
     .into_response())
+}
+
+/// `ConfigurationChecker::redactHiddenChanges()`: members without `read:sensitive` must never see
+/// environment variable values, Compose content, commands, or configuration in the pending diff.
+fn redact_hidden_changes(mut diff: Value, redact: bool) -> Value {
+    if !redact {
+        return diff;
+    }
+    const HIDDEN_KEYS: &[&str] = &[
+        "install_command",
+        "build_command",
+        "start_command",
+        "pre_deployment_command",
+        "post_deployment_command",
+        "health_check_command",
+        "health_check_response_text",
+        "custom_docker_run_options",
+        "docker_compose_custom_start_command",
+        "docker_compose_custom_build_command",
+        "custom_nginx_configuration",
+        "docker_compose_raw",
+        "dockerfile",
+        "custom_labels",
+    ];
+    if let Some(changes) = diff.get_mut("changes").and_then(Value::as_array_mut) {
+        for change in changes {
+            let Some(obj) = change.as_object_mut() else {
+                continue;
+            };
+            let section = obj.get("section").and_then(Value::as_str);
+            let tail = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|k| k.rsplit('.').next().unwrap_or(k))
+                .unwrap_or_default();
+            if section != Some("environment") && !HIDDEN_KEYS.contains(&tail) {
+                continue;
+            }
+            let old_masked = if obj.get("old_display_value").and_then(Value::as_str) == Some("-") {
+                "-"
+            } else {
+                "••••••••"
+            };
+            let new_masked = if obj.get("new_display_value").and_then(Value::as_str) == Some("-") {
+                "-"
+            } else {
+                "••••••••"
+            };
+            let is_changed = obj.get("type").and_then(Value::as_str) == Some("changed");
+            obj.insert("old_display_value".into(), Value::String(old_masked.into()));
+            obj.insert("new_display_value".into(), Value::String(new_masked.into()));
+            obj.insert("old_full_value".into(), Value::Null);
+            obj.insert("new_full_value".into(), Value::Null);
+            obj.insert("expandable".into(), Value::Bool(false));
+            obj.insert(
+                "display_summary".into(),
+                if is_changed {
+                    Value::String("Changed".into())
+                } else {
+                    Value::Null
+                },
+            );
+        }
+    }
+    diff
 }
 
 /// `$application->http_basic_auth_password` (an `encrypted` cast).
@@ -1447,27 +1509,119 @@ pub async fn update(
         )
         .into_response());
     }
-    // `composeDomainsForStorage()`: a changed value resets the labels, and with them the Compose file.
+    // `composeDomainsForStorage()`: validate syntax, check DNS and domain conflicts (unless
+    // `force_save_domains`), and on change save, reset labels, and reload Compose.
     let mut error = None;
+    let mut dns_error = None;
     if pack == "dockercompose" && a.str("build_pack") == Some("dockercompose") {
+        use coolify_compat::yaml::{Key, PhpValue};
+        use coolify_jobs::applications::domains;
         use coolify_jobs::compose_parser::domains::rekey_compose_domains_to_service_names;
         use coolify_jobs::compose_parser::php;
         let stored = a.str("docker_compose_domains");
+        let submitted_json = m.get("docker_compose_domains").and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(_) => serde_json::to_string(v).ok(),
+            _ => None,
+        });
+        let source_domains = match submitted_json.as_deref() {
+            Some(raw) => php::json_array(Some(raw)),
+            None => php::json_array(stored),
+        };
         let names: Vec<String> = a
             .str("docker_compose_raw")
             .and_then(|raw| {
                 coolify_jobs::compose_parser::validate::parse_docker_compose_yaml(raw).ok()
             })
             .and_then(|parsed| match php::get(&parsed, "services") {
-                Some(coolify_compat::yaml::PhpValue::Array(items)) => {
+                Some(PhpValue::Array(items)) => {
                     Some(items.iter().map(|(k, _)| k.as_string()).collect())
                 }
                 _ => None,
             })
             .unwrap_or_default();
-        let rekeyed = rekey_compose_domains_to_service_names(&php::json_array(stored), &names);
-        let encoded = php::json_encode(&coolify_compat::yaml::PhpValue::Array(rekeyed));
+        let mut rekeyed = rekey_compose_domains_to_service_names(&source_domains, &names);
+        let mut all_domains: Vec<String> = Vec::new();
+        let domain_key = Key::from_php_string("domain");
+        for (_, service) in &mut rekeyed {
+            let PhpValue::Array(fields) = service else {
+                continue;
+            };
+            let Some(raw_str) =
+                php::get_key(fields, &domain_key).map(|raw_domain| match raw_domain {
+                    PhpValue::Null => None,
+                    other => {
+                        let s = php::to_string(other);
+                        (!s.trim().is_empty()).then_some(s)
+                    }
+                })
+            else {
+                continue;
+            };
+            if let Some(raw) = &raw_str
+                && let Some(first) = domains::validate_domains(raw).into_iter().next()
+            {
+                return Ok(
+                    PhpJson(StatusCode::UNPROCESSABLE_ENTITY, json!({"message": first}))
+                        .into_response(),
+                );
+            }
+            let normalized = domains::normalize_domains(raw_str.as_deref());
+            if let Some(n) = &normalized {
+                if let Some(first) = domains::validate_domains(n).into_iter().next() {
+                    return Ok(PhpJson(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({"message": first}),
+                    )
+                    .into_response());
+                }
+                for d in n.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    all_domains.push(d.to_owned());
+                }
+            }
+            php::put_str(
+                fields,
+                "domain",
+                normalized.map_or(PhpValue::Null, PhpValue::Str),
+            );
+        }
+        let encoded = php::json_encode(&PhpValue::Array(rekeyed));
         if stored != Some(encoded.as_str()) {
+            for d in &all_domains {
+                if dns_error.is_none()
+                    && let Some(guidance) =
+                        crate::ui_settings::validate_server_dns_entry(&state, d, a.server_id())
+                            .await?
+                {
+                    dns_error = Some(guidance);
+                }
+            }
+            let force_save = m
+                .get("force_save_domains")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !force_save && !all_domains.is_empty() {
+                let own = format!("/application/{}", a.uuid);
+                let mut conflicts = Vec::new();
+                for d in &all_domains {
+                    for conflict in crate::ui_settings::domain_usage(&state, d).await? {
+                        let mine = conflict
+                            .get("resource_link")
+                            .and_then(Value::as_str)
+                            .is_some_and(|l| l.ends_with(&own));
+                        if !mine {
+                            conflicts.push(conflict);
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    return Ok(ok(json!({
+                        "domain_conflicts": conflicts,
+                        "dns_error": dns_error,
+                    }))
+                    .into_response());
+                }
+            }
             apps::update_if_changed(
                 &state.db,
                 a.id,
@@ -1485,10 +1639,13 @@ pub async fn update(
             }
         }
     }
-    Ok(
-        ok(json!({"message": "Application settings updated!", "toasts": fx.toasts, "error": error}))
-            .into_response(),
-    )
+    Ok(ok(json!({
+        "message": "Application settings updated!",
+        "toasts": fx.toasts,
+        "error": error,
+        "dns_error": dns_error,
+    }))
+    .into_response())
 }
 
 /// `resetDefaultLabels($manualReset)`: regenerates Coolify-managed labels (always on a manual reset).
@@ -1725,5 +1882,58 @@ mod tests {
             parse_reference("nginx:1.2"),
             ("nginx".into(), "1.2".into(), false)
         );
+    }
+
+    #[test]
+    fn redact_hidden_changes_masks_env_and_commands_only_when_requested() {
+        let raw = json!({
+            "changed": true,
+            "count": 3,
+            "changes": [
+                {
+                    "key": "environment.API_KEY",
+                    "section": "environment",
+                    "type": "changed",
+                    "old_display_value": "old",
+                    "new_display_value": "new",
+                    "old_full_value": "old-full",
+                    "new_full_value": "new-full",
+                    "expandable": true
+                },
+                {
+                    "key": "build.build_command",
+                    "section": "build",
+                    "type": "added",
+                    "old_display_value": "-",
+                    "new_display_value": "npm run build",
+                    "old_full_value": null,
+                    "new_full_value": "npm run build",
+                    "expandable": true
+                },
+                {
+                    "key": "limits.limits_memory",
+                    "section": "limits",
+                    "type": "changed",
+                    "old_display_value": "256m",
+                    "new_display_value": "512m",
+                    "old_full_value": null,
+                    "new_full_value": null,
+                    "expandable": false
+                }
+            ]
+        });
+        assert_eq!(redact_hidden_changes(raw.clone(), false), raw);
+        let redacted = redact_hidden_changes(raw, true);
+        let changes = redacted["changes"].as_array().unwrap();
+        assert_eq!(changes[0]["old_display_value"], "••••••••");
+        assert_eq!(changes[0]["new_display_value"], "••••••••");
+        assert_eq!(changes[0]["expandable"], false);
+        assert_eq!(changes[0]["display_summary"], "Changed");
+        assert!(changes[0]["new_full_value"].is_null());
+        assert_eq!(changes[1]["old_display_value"], "-");
+        assert_eq!(changes[1]["new_display_value"], "••••••••");
+        assert!(changes[1]["display_summary"].is_null());
+        assert_eq!(changes[2]["old_display_value"], "256m");
+        assert_eq!(changes[2]["new_display_value"], "512m");
     }
 }

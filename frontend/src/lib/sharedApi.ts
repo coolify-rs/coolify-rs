@@ -58,6 +58,7 @@ export interface EnvList {
   service_options: string[];
   show_preview: boolean;
   can_manage: boolean;
+  can_view_sensitive?: boolean;
   is_application: boolean;
   build_pack: string | null;
   is_env_sorting_enabled: boolean;

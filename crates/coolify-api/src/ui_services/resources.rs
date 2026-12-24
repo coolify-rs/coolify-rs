@@ -11,10 +11,11 @@ use coolify_jobs::applications::domains as app_domains;
 use coolify_jobs::services::templates;
 use serde_json::{Map, Value, json};
 
-use super::{NOT_FOUND, database_type, find_service, jobs_of, require_admin, sub_json, toast};
+use super::{NOT_FOUND, database_type, find_service, jobs_of, require_service, sub_json, toast};
 use crate::auth::AuthCtx;
 use crate::response::{ApiError, ApiResult, ok};
 use crate::state::AppState;
+use coolify_domain::grants::AccessLevel;
 
 const RESOLVER_NONE: &str = "none";
 
@@ -168,7 +169,9 @@ pub async fn show(
     Ok(ok(json!({
         "service": {"uuid": s.uuid, "name": s.name()},
         "resource": out,
-        "can_update": ctx.is_team_admin(),
+        "can_update": ctx.can_service(AccessLevel::Write, &s),
+        "can_deploy": ctx.can_service(AccessLevel::Deploy, &s),
+        "can_delete": ctx.can_service(AccessLevel::Delete, &s),
     }))
     .into_response())
 }
@@ -218,7 +221,7 @@ pub async fn submit(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     super::validation_toast(if part.is_application() {
         submit_application(&state, &ctx, &s, &part, &body).await
@@ -439,7 +442,7 @@ pub async fn instant_settings(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let (_, _, drain, _) = proxy_facts(&state, &s).await?;
     if body.get("is_log_drain_enabled") == Some(&json!(true)) && !drain {
@@ -482,7 +485,7 @@ pub async fn public_access(
     let part = svc::sub_by_uuid(&state.db, SubKind::Database, s.id, &resource)
         .await?
         .ok_or(NOT_FOUND)?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let public = flag(&body, "is_public", false);
     let port = body.get("public_port").and_then(as_int);
@@ -555,7 +558,7 @@ pub async fn restart(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     jobs_of(&state)?.spawn_sub_restart(s, part.clone());
     Ok(ok(json!({
         "message": if part.is_application() {
@@ -575,7 +578,7 @@ pub async fn remove_container(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     jobs_of(&state)?.stop_sub(&s, &part, true, true).await;
     Ok(ok(json!({"message": "Container removed."})).into_response())
 }
@@ -588,7 +591,7 @@ pub async fn convert(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Write)?;
     let target = if part.is_application() {
         SubKind::Database
     } else {
@@ -644,7 +647,7 @@ pub async fn delete(
 ) -> ApiResult {
     let s = find_service(&state, &ctx, &uuid).await?;
     let part = find_part(&state, s.id, &resource).await?;
-    require_admin(&ctx)?;
+    require_service(&ctx, &s, AccessLevel::Delete)?;
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !crate::ui::password_confirmed(
         &state,
