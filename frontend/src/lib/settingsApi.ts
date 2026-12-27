@@ -41,7 +41,7 @@ export interface EmailSettingsResult extends ActionResult {
 export interface DomainConflict {
   domain: string;
   resource_name: string;
-  resource_link: string;
+  resource_link: string | null;
   resource_type: string;
   service_name?: string;
 }
