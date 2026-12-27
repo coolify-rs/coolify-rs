@@ -332,6 +332,7 @@ struct SaveOptions<'a> {
 /// `Domains::saveDomainListForApp`: `Ok(None)` when saved, else the answer for the page.
 async fn save_list(
     state: &AppState,
+    ctx: &AuthCtx,
     s: &ServiceRow,
     app: &SubRow,
     domains: &[String],
@@ -352,7 +353,7 @@ async fn save_list(
     }
     let list = split(normalized.as_deref());
     if options.check_conflicts && !options.force_domains && !list.is_empty() {
-        let conflicts = super::domain_conflicts(state, s, &list).await?;
+        let conflicts = super::domain_conflicts(state, ctx, s, &list).await?;
         if !conflicts.is_empty() {
             return Ok((
                 Some(ok(json!({"domain_conflicts": conflicts})).into_response()),
@@ -489,6 +490,7 @@ pub async fn add(
     merged.extend(added.iter().cloned());
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &s,
         &app,
         &merged,
@@ -636,6 +638,7 @@ pub async fn update(
     let previous_hostnames = crate::ui_shared::dns::hostnames_before(&state, &owner).await;
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &s,
         &app,
         &updated,
@@ -704,6 +707,7 @@ pub async fn remove(
     };
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &s,
         &app,
         &updated,

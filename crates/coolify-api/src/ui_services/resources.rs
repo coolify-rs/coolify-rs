@@ -272,7 +272,7 @@ async fn submit_application(
     let force_domains = flag(body, "force_domains", false);
     if !force_domains && let Some(n) = &normalized {
         let list: Vec<String> = n.split(',').map(str::to_owned).collect();
-        let conflicts = super::domain_conflicts(state, s, &list).await?;
+        let conflicts = super::domain_conflicts(state, ctx, s, &list).await?;
         if !conflicts.is_empty() {
             return Ok(ok(json!({"domain_conflicts": conflicts})).into_response());
         }

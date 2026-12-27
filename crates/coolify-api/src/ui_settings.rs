@@ -14,6 +14,7 @@ use coolify_db::audit::Actor;
 use coolify_db::instance_settings as settings;
 use coolify_db::records::Record;
 use coolify_db::servers::{self, ColumnValue};
+use coolify_domain::grants::AccessLevel;
 use coolify_jobs::server_ops::proxy as proxy_ops;
 use coolify_jobs::server_ops::{Srv, versions_data};
 use coolify_jobs::updates::version_order;
@@ -431,61 +432,110 @@ fn conflict_key(domain: &str) -> String {
     )
 }
 
-/// `checkDomainUsage(domain: $fqdn)`: applications and service applications of every team.
-pub(crate) async fn domain_usage(state: &AppState, fqdn: &str) -> Result<Vec<Value>, ApiError> {
+/// Which resources `domain_usage` looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DomainScope {
+    /// `checkDomainUsage(resource: ...)`: the resources of the team of the actor.
+    Team,
+    /// `checkDomainUsage(domain: ...)` on the instance settings: every team.
+    Instance,
+}
+
+/// `hiddenDomainConflict($domain, $type)`.
+fn hidden_conflict(domain: &str, kind: &str) -> Value {
+    json!({
+        "domain": domain,
+        "resource_name": "another resource",
+        "resource_link": null,
+        "resource_uuid": null,
+        "resource_type": kind,
+        "message": format!("Domain {domain} is already in use by another resource in this team"),
+    })
+}
+
+/// `domainConflictResourceIsHidden()`: `Gate::denies('view', $resource)`. A resource of another
+/// team is hidden too, whatever the role of the actor in its own team.
+fn conflict_hidden(ctx: &AuthCtx, team_id: i64, environment_id: i64, uuid: &str) -> bool {
+    team_id != ctx.team_id || !ctx.can_resource(AccessLevel::Read, Some(environment_id), uuid)
+}
+
+/// `checkDomainUsage()`: the applications and service applications that use the domain. With
+/// `DomainScope::Team` only the team of the actor counts; resources the actor cannot read show as
+/// "another resource", without name or link.
+pub(crate) async fn domain_usage(
+    state: &AppState,
+    ctx: &AuthCtx,
+    scope: DomainScope,
+    fqdn: &str,
+) -> Result<Vec<Value>, ApiError> {
     let wanted = conflict_key(fqdn.trim_end_matches('/'));
+    let team_filter = (scope == DomainScope::Team).then_some(ctx.team_id);
     let mut conflicts = Vec::new();
     let pool = state.db.pool();
-    type AppRow = (String, Option<String>, String, String, String, String);
+    type AppRow = (String, Option<String>, String, String, String, i64, i64);
     let apps: Vec<AppRow> = sqlx::query_as(
-        "SELECT a.name, a.fqdn, a.uuid, p.uuid, e.uuid, COALESCE(a.build_pack, '') FROM applications a
+        "SELECT a.name, a.fqdn, a.uuid, p.uuid, e.uuid, e.id, p.team_id FROM applications a
          JOIN environments e ON e.id = a.environment_id JOIN projects p ON p.id = e.project_id
-         WHERE a.deleted_at IS NULL ORDER BY a.id",
+         WHERE a.deleted_at IS NULL AND ($1::bigint IS NULL OR p.team_id = $1) ORDER BY a.id",
     )
+    .bind(team_filter)
     .fetch_all(pool)
     .await
     .map_err(|_| ApiError::Internal)?;
-    for (name, list, uuid, project, env, _pack) in apps {
+    for (name, list, uuid, project, env, env_id, team_id) in apps {
         for d in list.as_deref().unwrap_or("").split(',') {
             if d.is_empty() {
                 continue;
             }
             let naked = d.trim_end_matches('/');
-            if conflict_key(naked) == wanted {
-                conflicts.push(json!({
-                    "domain": naked,
-                    "resource_name": name,
-                    "resource_link": format!("/project/{project}/environment/{env}/application/{uuid}"),
-                    "resource_type": "application",
-                    "message": format!("Domain {naked} is already in use by application '{name}'"),
-                }));
+            if conflict_key(naked) != wanted {
+                continue;
             }
+            if conflict_hidden(ctx, team_id, env_id, &uuid) {
+                conflicts.push(hidden_conflict(naked, "application"));
+                continue;
+            }
+            conflicts.push(json!({
+                "domain": naked,
+                "resource_name": name,
+                "resource_link": format!("/project/{project}/environment/{env}/application/{uuid}"),
+                "resource_type": "application",
+                "message": format!("Domain {naked} is already in use by application '{name}'"),
+            }));
         }
     }
-    type SvcRow = (Option<String>, String, String, String, String);
+    type SvcRow = (Option<String>, String, String, String, String, i64, i64);
     let services: Vec<SvcRow> = sqlx::query_as(
-        "SELECT sa.fqdn, s.name, s.uuid, p.uuid, e.uuid FROM service_applications sa
+        "SELECT sa.fqdn, s.name, s.uuid, p.uuid, e.uuid, e.id, p.team_id FROM service_applications sa
          JOIN services s ON s.id = sa.service_id JOIN environments e ON e.id = s.environment_id
-         JOIN projects p ON p.id = e.project_id WHERE sa.deleted_at IS NULL AND s.deleted_at IS NULL ORDER BY sa.id",
+         JOIN projects p ON p.id = e.project_id
+         WHERE sa.deleted_at IS NULL AND s.deleted_at IS NULL AND ($1::bigint IS NULL OR p.team_id = $1)
+         ORDER BY sa.id",
     )
+    .bind(team_filter)
     .fetch_all(pool)
     .await
     .map_err(|_| ApiError::Internal)?;
-    for (list, name, uuid, project, env) in services {
+    for (list, name, uuid, project, env, env_id, team_id) in services {
         for d in list.as_deref().unwrap_or("").split(',') {
             if d.is_empty() {
                 continue;
             }
             let naked = d.trim_end_matches('/');
-            if conflict_key(naked) == wanted {
-                conflicts.push(json!({
-                    "domain": naked,
-                    "resource_name": name,
-                    "resource_link": format!("/project/{project}/environment/{env}/service/{uuid}"),
-                    "resource_type": "service",
-                    "message": format!("Domain {naked} is already in use by service '{name}'"),
-                }));
+            if conflict_key(naked) != wanted {
+                continue;
             }
+            if conflict_hidden(ctx, team_id, env_id, &uuid) {
+                conflicts.push(hidden_conflict(naked, "service"));
+                continue;
+            }
+            conflicts.push(json!({
+                "domain": naked,
+                "resource_name": name,
+                "resource_link": format!("/project/{project}/environment/{env}/service/{uuid}"),
+                "resource_type": "service",
+                "message": format!("Domain {naked} is already in use by service '{name}'"),
+            }));
         }
     }
     Ok(conflicts)
@@ -731,7 +781,7 @@ async fn general_action(
         }
     }
     if !fqdn_text.is_empty() && !forced {
-        let conflicts = domain_usage(&state, &fqdn_text).await?;
+        let conflicts = domain_usage(&state, &ctx, DomainScope::Instance, &fqdn_text).await?;
         if !conflicts.is_empty() {
             return Ok(ok(json!({
                 "dns_error": dns_error,
@@ -2458,5 +2508,48 @@ mod tests {
         assert!(loose_eq(&json!(false), &Value::Null));
         assert!(loose_eq(&json!(587), &json!("587")));
         assert!(!loose_eq(&json!("a"), &json!("b")));
+    }
+
+    fn member_ctx(team_id: i64, layers: Vec<coolify_domain::grants::AccessGrants>) -> AuthCtx {
+        AuthCtx {
+            token_id: 0,
+            user_id: 2,
+            team_id,
+            team_id_raw: team_id.to_string(),
+            role: coolify_domain::Role::Member,
+            abilities: coolify_domain::Abilities::default(),
+            can_read_sensitive: false,
+            access: std::sync::Arc::new(coolify_domain::grants::Access {
+                layers,
+                environment_projects: [(70, 7), (80, 8)].into_iter().collect(),
+            }),
+        }
+    }
+
+    /// `domainConflictResourceIsHidden()`: a resource of another team, or one outside the
+    /// grants of the actor, is hidden; a readable resource of the team is not.
+    #[test]
+    fn conflicts_hide_other_teams_and_unreadable_resources() {
+        let mut layer = coolify_domain::grants::AccessGrants::default();
+        layer
+            .project_levels
+            .insert(7, coolify_domain::grants::expand(&[AccessLevel::Read]));
+        layer.project_environment_ids = vec![70];
+        let member = member_ctx(1, vec![layer]);
+        assert!(!conflict_hidden(&member, 1, 70, "app-in-granted-project"));
+        assert!(conflict_hidden(&member, 1, 80, "app-in-other-project"));
+        assert!(conflict_hidden(&member, 2, 70, "app-of-other-team"));
+        let owner = member_ctx(1, vec![]);
+        assert!(!conflict_hidden(&owner, 1, 80, "any-app-of-the-team"));
+        assert!(conflict_hidden(&owner, 2, 80, "app-of-other-team"));
+        let json = hidden_conflict("https://a.example.com", "service");
+        assert_eq!(json["resource_name"], json!("another resource"));
+        assert_eq!(json["resource_link"], Value::Null);
+        assert_eq!(
+            json["message"],
+            json!(
+                "Domain https://a.example.com is already in use by another resource in this team"
+            )
+        );
     }
 }

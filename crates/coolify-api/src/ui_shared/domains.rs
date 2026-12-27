@@ -20,6 +20,7 @@ use crate::auth::AuthCtx;
 use crate::response::{ApiError, ApiResult, ok};
 use crate::state::AppState;
 use crate::ui_applications::regenerate_labels;
+use crate::ui_settings::DomainScope;
 
 const SSLIP: &str = "Your configuration is saved, but sslip domain with https is <span class='dark:text-red-500 text-red-500 font-bold'>NOT</span> recommended, because Let's Encrypt servers with this public domain are rate limited (SSL certificate validation will fail). <br><br>Use your own domain instead.";
 
@@ -496,6 +497,7 @@ struct Save<'a> {
 /// `saveDomainList()`: `Ok(None)` when saved, else the answer for the page.
 async fn save_list(
     state: &AppState,
+    ctx: &AuthCtx,
     a: &ApplicationRow,
     list: &[String],
     options: Save<'_>,
@@ -526,7 +528,9 @@ async fn save_list(
         let own = format!("/application/{}", a.uuid);
         let mut conflicts = Vec::new();
         for d in &names {
-            for conflict in crate::ui_settings::domain_usage(state, d).await? {
+            for conflict in
+                crate::ui_settings::domain_usage(state, ctx, DomainScope::Team, d).await?
+            {
                 let mine = conflict
                     .get("resource_link")
                     .and_then(Value::as_str)
@@ -694,6 +698,7 @@ async fn add(
     merged.extend(paired);
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &a,
         &merged,
         Save {
@@ -864,6 +869,7 @@ async fn update(
     let previous_hostnames = dns::hostnames_before(&state, &owner).await;
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &a,
         &updated,
         Save {
@@ -931,6 +937,7 @@ async fn remove(
     };
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &a,
         &updated,
         Save {
@@ -1042,6 +1049,7 @@ async fn generate(
     }
     let (answer, warnings) = save_list(
         &state,
+        &ctx,
         &a,
         &merged,
         Save {

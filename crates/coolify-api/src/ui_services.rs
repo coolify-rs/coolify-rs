@@ -219,13 +219,17 @@ pub(crate) fn resource_logo(s: &ServiceRow) -> Value {
 /// compose applications of the same service are not listed.
 pub(crate) async fn domain_conflicts(
     state: &AppState,
+    ctx: &AuthCtx,
     s: &ServiceRow,
     domains: &[String],
 ) -> Result<Vec<Value>, ApiError> {
     let own = format!("/service/{}", s.uuid);
     let mut out = Vec::new();
     for d in domains {
-        for conflict in crate::ui_settings::domain_usage(state, d).await? {
+        for conflict in
+            crate::ui_settings::domain_usage(state, ctx, crate::ui_settings::DomainScope::Team, d)
+                .await?
+        {
             let mine = conflict
                 .get("resource_link")
                 .and_then(Value::as_str)

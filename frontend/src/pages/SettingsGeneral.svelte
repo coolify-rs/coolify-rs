@@ -180,7 +180,7 @@
                     <li class="flex items-start text-[12px] leading-5 text-red-600 dark:text-red-400">
                       <div>
                         <strong>{c.domain}</strong> is used by
-                        {#if c.resource_type === 'instance'}
+                        {#if c.resource_type === 'instance' || !c.resource_link}
                           <strong>{c.resource_name}</strong>
                         {:else}
                           <a href={c.resource_link} target="_blank" class="underline hover:text-red-400">{c.resource_name}</a>
