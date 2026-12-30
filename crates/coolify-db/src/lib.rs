@@ -54,6 +54,7 @@ pub mod services;
 pub mod shared_variables;
 pub mod ssh_host_keys;
 pub mod stars;
+pub mod startup;
 pub mod storages;
 pub mod tag_pages;
 pub mod tags;

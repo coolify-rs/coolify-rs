@@ -516,21 +516,55 @@ pub async fn fail_unfinished_execution(
 }
 
 /// A run that a stopped worker left behind. Upstream notices when Redis hands the job out again;
-/// here tasks live in the process, so startup does it. Returns how many.
+/// here tasks live in the process, so startup does it. Returns how many. When the schema stores
+/// `worker_host`, runs of another host are left running so instances sharing a database do not
+/// fail each other's work; rows without a host are recovered as upstream does.
 pub async fn fail_interrupted_executions(
     db: &Db,
     message: &str,
     now: NaiveDateTime,
 ) -> DbResult<u64> {
+    fail_interrupted_executions_for_host(db, crate::worker_host::worker_host(), message, now).await
+}
+
+/// Like [`fail_interrupted_executions`], but with an explicit worker identity.
+pub async fn fail_interrupted_executions_for_host(
+    db: &Db,
+    host: &str,
+    message: &str,
+    now: NaiveDateTime,
+) -> DbResult<u64> {
     db.ensure_writable()?;
-    let done = sqlx::query(
-        "UPDATE scheduled_task_executions SET status = 'failed', message = $1, finished_at = $2, updated_at = $2 \
-         WHERE status = 'running' AND finished_at IS NULL",
-    )
-    .bind(message)
-    .bind(now)
-    .execute(db.pool())
-    .await?;
+    let host = host.trim();
+    // An unknown worker must not trigger the unscoped update for legacy schemas.
+    if host.is_empty() {
+        return Ok(0);
+    }
+    let filter_by_host = db
+        .schema()
+        .has_column("scheduled_task_executions", crate::worker_host::COLUMN);
+    let done = if filter_by_host {
+        sqlx::query(
+            "UPDATE scheduled_task_executions SET status = 'failed', message = $1, \
+             finished_at = $2, updated_at = $2 \
+             WHERE status = 'running' AND finished_at IS NULL \
+               AND (worker_host IS NULL OR worker_host = $3)",
+        )
+        .bind(message)
+        .bind(now)
+        .bind(host)
+        .execute(db.pool())
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE scheduled_task_executions SET status = 'failed', message = $1, \
+             finished_at = $2, updated_at = $2 WHERE status = 'running' AND finished_at IS NULL",
+        )
+        .bind(message)
+        .bind(now)
+        .execute(db.pool())
+        .await?
+    };
     Ok(done.rows_affected())
 }
 
