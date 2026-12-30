@@ -672,6 +672,12 @@ async fn run() -> Result<()> {
                     jobs.fail_interrupted_deployments().await;
                     jobs.fail_interrupted_scheduled_tasks().await;
                 }
+                // Finish old-key removals a restart interrupted before their grace period ended.
+                // Read-only mode writes and runs nothing; resume_pending_removals checks this too
+                // and each removal checks again before acting.
+                if state.db.ensure_writable().is_ok() {
+                    coolify_jobs::server_ops::key_rotation::resume_pending_removals(jobs);
+                }
                 // `Kernel::schedule()`. Off in dev: the reference shares the database.
                 let scheduler_setting = env("COOLIFY_RS_SCHEDULER");
                 if coolify_jobs::scheduler::enabled_by_setting(scheduler_setting.as_deref()) {

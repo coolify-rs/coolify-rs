@@ -2,16 +2,23 @@
 //! `RemoveRotatedAuthorizedKeyJob` and the state `Livewire\Security\PrivateKey\Rotate` reads.
 //!
 //! Upstream keeps the result in the cache and the jobs in the queue. Here the result is in the
-//! process (`MARKS`), and the removal of the old key waits in a task: a restart of coolify-rs
-//! within the wait leaves the old key in `authorized_keys` (the page then keeps showing
-//! "moved_old_pending" until the result expires).
+//! process (`MARKS`), and the removal of the old key waits in a task. A small spool file in the
+//! data directory records a pending removal (server id, server uuid and team, old key ids and
+//! uuid, old public key body, due time and a marker token) before the server moves, so
+//! `resume_pending_removals` schedules it again after a restart without shortening the grace
+//! period or acting on a newer marker. If the old key still cannot be removed,
+//! it stays in `authorized_keys`.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coolify_compat::sshkey;
 use coolify_db::private_keys::{self, KeyRow, NewKey};
 use coolify_db::servers::{self, ColumnValue};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::authorized_keys::{self, KeyEditError, OLD_KEY_NOT_FOUND};
@@ -50,6 +57,292 @@ fn store_state(private_key_uuid: &str, state: &Map<String, Value>) {
         Value::Object(state.clone()).to_string(),
         Duration::from_secs(RESULT_TTL_SECONDS),
     );
+}
+
+/// A server moved to the new key; the old key is removed from `authorized_keys` at `due_at`.
+/// Only public data is stored: ids, the server identity (uuid and team), the old key uuid and
+/// the old public key body already in `authorized_keys` (never the private key). `marker_id`
+/// fences a recorded removal from older timers/retries after rotations such as A->B->A->C.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRemoval {
+    pub marker_id: String,
+    pub server_id: i64,
+    pub server_uuid: String,
+    pub team_id: i64,
+    pub old_key_id: i64,
+    pub old_key_uuid: String,
+    pub old_public_key_body: String,
+    /// Unix timestamp in seconds: the end of the grace period (`delaySeconds()`).
+    pub due_at: i64,
+}
+
+impl PendingRemoval {
+    fn is_valid(&self) -> bool {
+        !self.marker_id.trim().is_empty()
+            && self.server_id >= 0
+            && !self.server_uuid.trim().is_empty()
+            && self.team_id >= 0
+            && self.old_key_id >= 0
+            && !self.old_key_uuid.trim().is_empty()
+            && sshkey::public_key_fingerprint(&self.old_public_key_body).is_some()
+    }
+}
+
+/// A unique token for one spool entry. A new rotation of the same server/old key replaces the
+/// entry with a new token, so an older timer or retry cannot remove the new key or its marker.
+fn new_marker_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}-{}-{sequence}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    )
+}
+
+fn same_identity(
+    pending: &PendingRemoval,
+    server_id: i64,
+    server_uuid: &str,
+    team_id: i64,
+) -> bool {
+    pending.server_id == server_id
+        && pending.server_uuid == server_uuid
+        && pending.team_id == team_id
+}
+
+fn spool_dir_for(data_dir: &Path) -> PathBuf {
+    data_dir.join("private-key-removals")
+}
+
+fn spool_file_name(server_id: i64, old_key_id: i64) -> String {
+    format!("{server_id}-{old_key_id}.json")
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("could not protect {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Lock a stable sibling, not the JSON inode replaced by rename. Keep the empty lock file:
+/// unlinking it would let another process lock a different inode for the same server/key.
+async fn lock_pending_removal(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path.with_extension("lock"))?;
+    // Only wait on contention. Never block a Tokio worker waiting for another process.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Writes the pending removal atomically in `dir`. A crash after this returns leaves a file that
+/// `resume_pending_removals` picks up; it never removes a key the server uses again. A valid
+/// entry for another server identity or key is never overwritten, and a later rotation of the
+/// same old key keeps the later of the two due times.
+async fn record_pending_removal_in(
+    dir: &Path,
+    pending: &PendingRemoval,
+) -> Result<PendingRemoval, String> {
+    if !pending.is_valid() {
+        return Err("the pending removal has no valid old public key".to_owned());
+    }
+    ensure_private_dir(dir)?;
+    let name = spool_file_name(pending.server_id, pending.old_key_id);
+    let path = dir.join(&name);
+    let _guard = lock_pending_removal(&path)
+        .await
+        .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+    let mut stored = pending.clone();
+    if let Some(existing) = read_pending_removal(&path) {
+        let same_server = same_identity(
+            &existing,
+            pending.server_id,
+            &pending.server_uuid,
+            pending.team_id,
+        );
+        let same_key = existing.old_key_id == pending.old_key_id
+            && existing.old_key_uuid == pending.old_key_uuid
+            && existing.old_public_key_body == pending.old_public_key_body;
+        if !same_server || !same_key {
+            return Err(format!(
+                "{} belongs to another server identity or key; keeping it",
+                path.display()
+            ));
+        }
+        stored.due_at = stored.due_at.max(existing.due_at);
+    }
+    let bytes = serde_json::to_vec(&stored).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    if let Err(e) = write_private_file(&tmp, &bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not store {}: {e}", path.display()));
+    }
+    Ok(stored)
+}
+
+fn read_pending_removal(path: &Path) -> Option<PendingRemoval> {
+    let bytes = fs::read(path).ok()?;
+    let pending = serde_json::from_slice::<PendingRemoval>(&bytes).ok()?;
+    pending.is_valid().then_some(pending)
+}
+
+fn pending_removal_is_current(path: &Path, expected: &PendingRemoval) -> bool {
+    read_pending_removal(path).is_some_and(|current| current == *expected)
+}
+
+fn pending_removals_in(dir: &Path) -> Vec<(PathBuf, PendingRemoval)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(pending) = serde_json::from_slice::<PendingRemoval>(&bytes) else {
+            tracing::warn!(path = %path.display(), "ignoring an unreadable pending key removal");
+            continue;
+        };
+        if !pending.is_valid() {
+            tracing::warn!(path = %path.display(), "ignoring an invalid pending key removal");
+            continue;
+        }
+        out.push((path, pending));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+async fn clear_pending_removal_with(
+    path: &Path,
+    expected: &PendingRemoval,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) {
+    let _guard = match lock_pending_removal(path).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not lock pending key removal; keeping it");
+            return;
+        }
+    };
+    if !pending_removal_is_current(path, expected) {
+        return;
+    }
+    match remove(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not remove a finished pending key removal");
+        }
+    }
+}
+
+/// Removes the spool entry only when it still is the exact removal this task owns. An older
+/// timer or retry must not delete the entry a newer rotation recorded for the same server/key.
+async fn clear_pending_removal_if_current(path: &Path, expected: &PendingRemoval) {
+    clear_pending_removal_with(path, expected, |p| fs::remove_file(p)).await;
+}
+
+fn remaining_wait_seconds(due_at: i64, now: i64) -> u64 {
+    u64::try_from(due_at.saturating_sub(now)).unwrap_or(0)
+}
+
+async fn record_pending_removal(
+    jobs: &Jobs,
+    pending: &PendingRemoval,
+) -> Result<(PathBuf, PendingRemoval), String> {
+    let dir = spool_dir_for(jobs.remote().data_dir());
+    let path = dir.join(spool_file_name(pending.server_id, pending.old_key_id));
+    match record_pending_removal_in(&dir, pending).await {
+        Ok(stored) => Ok((path, stored)),
+        Err(e) => {
+            tracing::warn!(
+                server_id = pending.server_id,
+                old_key_id = pending.old_key_id,
+                error = %e,
+                "private key rotation: could not persist the removal of the old key"
+            );
+            Err(e)
+        }
+    }
+}
+
+fn removal_allowed(jobs: &Jobs) -> bool {
+    match jobs.0.db.ensure_writable() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "private key rotation: read-only mode, keeping the pending removal"
+            );
+            false
+        }
+    }
+}
+
+/// `RemoveRotatedAuthorizedKeyJob` entries a restart left in the data directory: schedules each
+/// one for the remaining part of its grace period. Never shortens the wait. Read-only mode does
+/// not resume any removal, and each task checks again before acting.
+pub fn resume_pending_removals(jobs: &Jobs) {
+    if !removal_allowed(jobs) {
+        return;
+    }
+    let dir = spool_dir_for(jobs.remote().data_dir());
+    for (path, pending) in pending_removals_in(&dir) {
+        let wait = remaining_wait_seconds(pending.due_at, chrono::Utc::now().timestamp());
+        spawn_remove_rotated_key(jobs, pending, path, Duration::from_secs(wait));
+    }
 }
 
 /// `config('app.id') ?: config('app.url')`: what the comment of an added key names.
@@ -451,6 +744,38 @@ async fn rotate_server(srv: &Srv, old_key: &KeyRow, new_key: &KeyRow) -> (String
             "The new key could not log in. Check the AuthorizedKeysFile setting of sshd.",
         );
     }
+    let delay = delay_seconds(srv.setting_int("dynamic_timeout"));
+    let pending = PendingRemoval {
+        marker_id: new_marker_id(),
+        server_id: srv.id(),
+        server_uuid: srv.row.uuid.clone(),
+        team_id: srv.info.team_id,
+        old_key_id: old_key.id,
+        old_key_uuid: old_key.uuid.clone(),
+        old_public_key_body: old_body,
+        due_at: chrono::Utc::now().timestamp().saturating_add(delay),
+    };
+    // Persist before moving the server: a crash after this point still removes the old key
+    // later, while a crash before the move leaves an entry that only sees the server still on
+    // the old key (and keeps it). Without a durable marker, do not move the server: keep the
+    // old key working and leave any existing valid marker untouched.
+    let (spool, pending) = match record_pending_removal(jobs, &pending).await {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            let _ = authorized_keys::undo_add(
+                srv,
+                &new_line,
+                &new_body,
+                new_key.id,
+                &pending.old_public_key_body,
+            )
+            .await;
+            return result(
+                "failed",
+                format!("Could not record the removal of the old key: {e}"),
+            );
+        }
+    };
     if let Err(e) = servers::update_columns(
         srv.db(),
         srv.id(),
@@ -459,17 +784,11 @@ async fn rotate_server(srv: &Srv, old_key: &KeyRow, new_key: &KeyRow) -> (String
     )
     .await
     {
+        clear_pending_removal_if_current(&spool, &pending).await;
         return result("failed", format!("Could not add the new key: {e}"));
     }
-    let delay = delay_seconds(srv.setting_int("dynamic_timeout"));
-    spawn_remove_rotated_key(
-        jobs,
-        srv.id(),
-        old_key.id,
-        old_key.uuid.clone(),
-        old_body,
-        Duration::from_secs(delay.unsigned_abs()),
-    );
+    let wait = remaining_wait_seconds(pending.due_at, chrono::Utc::now().timestamp());
+    spawn_remove_rotated_key(jobs, pending, spool, Duration::from_secs(wait));
     result(
         OLD_KEY_PENDING,
         format!(
@@ -480,118 +799,206 @@ async fn rotate_server(srv: &Srv, old_key: &KeyRow, new_key: &KeyRow) -> (String
 }
 
 /// `RemoveRotatedAuthorizedKeyJob::dispatch(...)->delay($delay)`: three tries with upstream's
-/// backoff.
-fn spawn_remove_rotated_key(
-    jobs: &Jobs,
-    server_id: i64,
-    old_key_id: i64,
-    old_key_uuid: String,
-    old_public_key_body: String,
-    delay: Duration,
-) {
+/// backoff. The spool file is removed when the removal ends successfully or definitively keeps
+/// the old key. A transient/deferred failure keeps the marker for a later resume.
+fn spawn_remove_rotated_key(jobs: &Jobs, pending: PendingRemoval, spool: PathBuf, delay: Duration) {
     let jobs = jobs.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(delay).await;
-        let mut last_error = None;
-        for attempt in 0..=REMOVE_BACKOFF_SECONDS.len() {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(REMOVE_BACKOFF_SECONDS[attempt - 1])).await;
-            }
-            match remove_rotated_key(
-                &jobs,
-                server_id,
-                old_key_id,
-                &old_key_uuid,
-                &old_public_key_body,
-            )
-            .await
-            {
-                Ok(()) => return,
-                Err(e) => last_error = Some(e),
-            }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
-        // `failed()`.
-        if let (Some(e), Ok(srv)) = (last_error, Srv::load(&jobs, server_id).await) {
-            report(
-                &srv,
-                &old_key_uuid,
-                "moved_old_not_removed",
-                &format!(
-                    "The old key was not removed: {}",
-                    error_without_host(&srv.info.ip, &e.message)
-                ),
-            )
-            .await;
+        // A newer rotation of the same server/old key may have replaced this marker while the
+        // timer slept: the old timer must neither remove the key early nor clear the new marker.
+        if !pending_removal_is_current(&spool, &pending) {
+            return;
         }
+        remove_pending_removal(&jobs, &pending, &spool).await;
     });
+}
+
+enum RemoveOutcome {
+    /// The old key was removed and reported.
+    Removed,
+    /// The old key stays for a definitive reason; the marker can be cleared.
+    Kept,
+    /// Could not verify or run safely now; keep the marker for a later retry/resume.
+    Deferred(KeyEditError),
+}
+
+fn deferred(message: impl Into<String>) -> RemoveOutcome {
+    RemoveOutcome::Deferred(KeyEditError {
+        message: message.into(),
+        code: None,
+    })
+}
+
+async fn remove_pending_removal(jobs: &Jobs, pending: &PendingRemoval, spool: &Path) {
+    let mut last_error = None;
+    for attempt in 0..=REMOVE_BACKOFF_SECONDS.len() {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(REMOVE_BACKOFF_SECONDS[attempt - 1])).await;
+        }
+        if !pending_removal_is_current(spool, pending) {
+            return;
+        }
+        if !removal_allowed(jobs) {
+            return;
+        }
+        match attempt_remove_rotated_key(jobs, pending).await {
+            RemoveOutcome::Removed | RemoveOutcome::Kept => {
+                clear_pending_removal_if_current(spool, pending).await;
+                return;
+            }
+            RemoveOutcome::Deferred(e) => last_error = Some(e),
+        }
+    }
+    // `failed()`. A transient load or verification error must not consume the pending removal:
+    // the marker stays so a later start can try again.
+    if let Some(e) = &last_error
+        && let Ok(Some(row)) = servers::find_by_id(&jobs.0.db, pending.server_id).await
+        && same_identity(pending, row.id, &row.uuid, row.team_id)
+    {
+        let srv = Srv::from_row(jobs, row);
+        report(
+            &srv,
+            &pending.old_key_uuid,
+            "moved_old_not_removed",
+            &format!(
+                "The old key was not removed: {}",
+                error_without_host(&srv.info.ip, &e.message)
+            ),
+        )
+        .await;
+    }
 }
 
 /// `RemoveRotatedAuthorizedKeyJob::handle()`: removes the old key from a server some time after
 /// a rotation moved the server to the new key. Safe to run again.
-pub async fn remove_rotated_key(
-    jobs: &Jobs,
-    server_id: i64,
-    old_key_id: i64,
-    old_key_uuid: &str,
-    old_public_key_body: &str,
-) -> Result<(), KeyEditError> {
-    let Ok(srv) = Srv::load(jobs, server_id).await else {
-        return Ok(());
+pub async fn remove_rotated_key(jobs: &Jobs, pending: &PendingRemoval) -> Result<(), KeyEditError> {
+    match attempt_remove_rotated_key(jobs, pending).await {
+        RemoveOutcome::Removed | RemoveOutcome::Kept => Ok(()),
+        RemoveOutcome::Deferred(e) => Err(e),
+    }
+}
+
+async fn attempt_remove_rotated_key(jobs: &Jobs, pending: &PendingRemoval) -> RemoveOutcome {
+    if jobs.0.db.ensure_writable().is_err() {
+        return deferred("read-only mode");
+    }
+    // A load failure is uncertain: never remove a key and keep the marker for a later resume.
+    let row = match servers::find_by_id(&jobs.0.db, pending.server_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            tracing::warn!(
+                server_id = pending.server_id,
+                "private key rotation: server no longer exists; keeping the old key"
+            );
+            return RemoveOutcome::Kept;
+        }
+        Err(e) => return deferred(format!("Could not load the server: {e}")),
     };
-    if server_uses_old_key(&srv, old_key_id, old_public_key_body).await {
+    // The marker stores the server uuid and team, not only its numeric id: an id reused by
+    // another server must never have this key removed from it.
+    if !same_identity(pending, row.id, &row.uuid, row.team_id) {
+        tracing::warn!(
+            server_id = pending.server_id,
+            expected_uuid = %pending.server_uuid,
+            found_uuid = %row.uuid,
+            "private key rotation: server identity changed; keeping the old key"
+        );
+        return RemoveOutcome::Kept;
+    }
+    let srv = Srv::from_row(jobs, row);
+    // An empty or invalid body would make `removeCommands()` match lines it must not remove.
+    if sshkey::public_key_fingerprint(&pending.old_public_key_body).is_none() {
         report(
             &srv,
-            old_key_uuid,
+            &pending.old_key_uuid,
             "moved_old_not_removed",
-            "The old key stays on the server, because the server uses it again.",
+            "The old key stays on the server, because its public key could not be read.",
         )
         .await;
-        return Ok(());
+        return RemoveOutcome::Kept;
+    }
+    match server_uses_old_key(&srv, pending.old_key_id, &pending.old_public_key_body).await {
+        UsesOldKey::Uses => {
+            report(
+                &srv,
+                &pending.old_key_uuid,
+                "moved_old_not_removed",
+                "The old key stays on the server, because the server uses it again.",
+            )
+            .await;
+            return RemoveOutcome::Kept;
+        }
+        UsesOldKey::Unknown => {
+            return deferred("the current private key of the server could not be verified");
+        }
+        UsesOldKey::DoesNotUse => {}
     }
     if !authorized_keys::can_run_on(&srv) {
         report(
             &srv,
-            old_key_uuid,
+            &pending.old_key_uuid,
             "moved_old_not_removed",
             "The old key stays on the server, because Coolify does not run commands on it.",
         )
         .await;
-        return Ok(());
+        return RemoveOutcome::Kept;
     }
-    if !authorized_keys::remove_public_key(&srv, old_public_key_body, Some(old_key_id)).await? {
-        report(
-            &srv,
-            old_key_uuid,
-            "moved_old_not_removed",
-            "The old key stays on the server, because another server for this host uses it.",
-        )
-        .await;
-        return Ok(());
-    }
-    report(
+    match authorized_keys::remove_public_key(
         &srv,
-        old_key_uuid,
-        "moved",
-        "Moved to the new key. The old key was removed.",
+        &pending.old_public_key_body,
+        Some(pending.old_key_id),
     )
-    .await;
-    Ok(())
+    .await
+    {
+        Ok(false) => {
+            report(
+                &srv,
+                &pending.old_key_uuid,
+                "moved_old_not_removed",
+                "The old key stays on the server, because another server for this host uses it.",
+            )
+            .await;
+            RemoveOutcome::Kept
+        }
+        Ok(true) => {
+            report(
+                &srv,
+                &pending.old_key_uuid,
+                "moved",
+                "Moved to the new key. The old key was removed.",
+            )
+            .await;
+            RemoveOutcome::Removed
+        }
+        Err(e) => RemoveOutcome::Deferred(e),
+    }
 }
 
-/// `serverUsesOldKey()`.
-async fn server_uses_old_key(srv: &Srv, old_key_id: i64, old_public_key_body: &str) -> bool {
+enum UsesOldKey {
+    Uses,
+    DoesNotUse,
+    /// The current key or its fingerprint cannot be determined; do not remove anything.
+    Unknown,
+}
+
+/// `serverUsesOldKey()`, conservative: an error or a missing current key is `Unknown`, never
+/// "does not use the old key".
+async fn server_uses_old_key(srv: &Srv, old_key_id: i64, old_public_key_body: &str) -> UsesOldKey {
     if srv.info.private_key_id == Some(old_key_id) {
-        return true;
+        return UsesOldKey::Uses;
     }
     let Some(old_fingerprint) = sshkey::public_key_fingerprint(old_public_key_body) else {
-        return false;
+        return UsesOldKey::Unknown;
     };
     let Some(current_id) = srv.info.private_key_id else {
-        return false;
+        return UsesOldKey::Unknown;
     };
-    let Ok(Some(current)) = private_keys::find_by_id(srv.db(), srv.info.team_id, current_id).await
-    else {
-        return false;
+    let current = match private_keys::find_by_id(srv.db(), srv.info.team_id, current_id).await {
+        Ok(Some(current)) => current,
+        Ok(None) | Err(_) => return UsesOldKey::Unknown,
     };
     let stored = current
         .record
@@ -599,13 +1006,21 @@ async fn server_uses_old_key(srv: &Srv, old_key_id: i64, old_public_key_body: &s
         .and_then(Value::as_str)
         .filter(|f| !f.is_empty())
         .map(str::to_owned);
-    let fingerprint = stored.or_else(|| {
-        decrypt(&srv.jobs, &current)
-            .ok()
-            .and_then(|plain| sshkey::inspect(&plain))
-            .map(|i| i.fingerprint)
-    });
-    fingerprint.as_deref() == Some(old_fingerprint.as_str())
+    let fingerprint = match stored {
+        Some(fingerprint) => fingerprint,
+        None => match decrypt(&srv.jobs, &current) {
+            Ok(plain) => match sshkey::inspect(&plain) {
+                Some(info) => info.fingerprint,
+                None => return UsesOldKey::Unknown,
+            },
+            Err(_) => return UsesOldKey::Unknown,
+        },
+    };
+    if fingerprint == old_fingerprint {
+        UsesOldKey::Uses
+    } else {
+        UsesOldKey::DoesNotUse
+    }
 }
 
 /// `report()`: updates the row of the server in the result of the rotation, while the rotation
@@ -735,5 +1150,265 @@ mod tests {
             Some(json!("running"))
         );
         assert_eq!(state("no-such-key"), None);
+    }
+
+    #[tokio::test]
+    async fn a_pending_removal_is_stored_privately_and_survives_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let pending = PendingRemoval {
+            marker_id: "marker-one".into(),
+            server_id: 900,
+            server_uuid: "server-uuid-900".into(),
+            team_id: 7,
+            old_key_id: 12,
+            old_key_uuid: "old-key".into(),
+            old_public_key_body: body,
+            due_at: 1_900_000_000,
+        };
+
+        let stored_pending = record_pending_removal_in(&dir, &pending).await.unwrap();
+        assert_eq!(stored_pending, pending);
+        let path = dir.join(spool_file_name(900, 12));
+        assert!(path.exists());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("PRIVATE KEY"), "{stored}");
+        assert!(!stored.contains(private.as_str()), "{stored}");
+        // The durable marker is tied to the server identity, not only its numeric id.
+        assert!(stored.contains("server-uuid-900"), "{stored}");
+        assert!(stored.contains("\"team_id\":7"), "{stored}");
+        // A new process only has the spool file: it recovers the same removal and due time.
+        assert_eq!(
+            pending_removals_in(&dir),
+            vec![(path.clone(), pending.clone())]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // A second run overwrites the entry for the same server and old key.
+        let mut again = pending.clone();
+        again.marker_id = "marker-two".into();
+        again.due_at = 1_900_000_500;
+        let stored_again = record_pending_removal_in(&dir, &again).await.unwrap();
+        assert_eq!(stored_again, again);
+        assert_eq!(pending_removals_in(&dir), vec![(path.clone(), again)]);
+        clear_pending_removal_if_current(&path, &stored_again).await;
+        assert!(pending_removals_in(&dir).is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn invalid_pending_removals_are_ignored_and_the_wait_is_never_shortened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        ensure_private_dir(&dir).unwrap();
+        let empty_body = PendingRemoval {
+            marker_id: "marker".into(),
+            server_id: 1,
+            server_uuid: "server-1".into(),
+            team_id: 1,
+            old_key_id: 2,
+            old_key_uuid: "old".into(),
+            old_public_key_body: String::new(),
+            due_at: 0,
+        };
+        assert!(!empty_body.is_valid());
+        assert!(
+            record_pending_removal_in(&dir, &empty_body).await.is_err(),
+            "an empty key body must never be written"
+        );
+        std::fs::write(
+            dir.join("1-2.json"),
+            serde_json::to_vec(&empty_body).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken.json"), b"not json").unwrap();
+        assert!(pending_removals_in(&dir).is_empty());
+
+        assert_eq!(remaining_wait_seconds(1000, 900), 100);
+        assert_eq!(remaining_wait_seconds(800, 900), 0);
+        assert_eq!(remaining_wait_seconds(900, 900), 0);
+    }
+
+    fn pending_with(body: &str, marker_id: &str, due_at: i64) -> PendingRemoval {
+        PendingRemoval {
+            marker_id: marker_id.into(),
+            server_id: 900,
+            server_uuid: "server-uuid-900".into(),
+            team_id: 7,
+            old_key_id: 12,
+            old_key_uuid: "old-key".into(),
+            old_public_key_body: body.to_owned(),
+            due_at,
+        }
+    }
+
+    #[test]
+    fn a_marker_without_the_server_identity_is_invalid() {
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let valid = pending_with(&body, "marker", 100);
+        assert!(valid.is_valid());
+        assert!(same_identity(&valid, 900, "server-uuid-900", 7));
+        assert!(!same_identity(&valid, 900, "other-server-uuid", 7));
+        assert!(!same_identity(&valid, 900, "server-uuid-900", 8));
+
+        let mut without_uuid = valid.clone();
+        without_uuid.server_uuid.clear();
+        assert!(!without_uuid.is_valid());
+        let mut without_marker = valid.clone();
+        without_marker.marker_id.clear();
+        assert!(!without_marker.is_valid());
+        let mut negative_team = valid.clone();
+        negative_team.team_id = -1;
+        assert!(!negative_team.is_valid());
+    }
+
+    #[tokio::test]
+    async fn an_old_timer_cannot_clear_or_shorten_a_newer_rotation_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+
+        // A->B recorded an old-key-A removal at t=1000.
+        let old = pending_with(&body, "rotation-a-to-b", 1000);
+        record_pending_removal_in(&dir, &old).await.unwrap();
+        // A->B->A->C records a newer removal for the same old key A (same file) at t=3000.
+        let new = pending_with(&body, "rotation-a-to-c", 3000);
+        let stored_new = record_pending_removal_in(&dir, &new).await.unwrap();
+        assert_eq!(stored_new, new);
+        assert!(pending_removal_is_current(&path, &new));
+        assert!(!pending_removal_is_current(&path, &old));
+
+        // The old timer wakes up: it must neither act nor delete the newer marker.
+        clear_pending_removal_if_current(&path, &old).await;
+        assert!(path.exists());
+        assert_eq!(pending_removals_in(&dir), vec![(path.clone(), new.clone())]);
+
+        // The newer marker can clear itself.
+        clear_pending_removal_if_current(&path, &new).await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_during_cleanup_survives_a_restart() {
+        use std::task::{Context, Waker};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "rotation-a-to-b", 1000);
+        let new = pending_with(&body, "rotation-a-to-c", 3000);
+        record_pending_removal_in(&dir, &old).await.unwrap();
+
+        let mut writer = std::pin::pin!(record_pending_removal_in(&dir, &new));
+        let mut first_poll = None;
+        clear_pending_removal_with(&path, &old, |p| {
+            // Run the writer exactly between the old timer's comparison and unlink.
+            let mut cx = Context::from_waker(Waker::noop());
+            first_poll = Some(writer.as_mut().poll(&mut cx));
+            fs::remove_file(p)
+        })
+        .await;
+        assert!(first_poll.unwrap().is_pending(), "writer bypassed cleanup");
+        assert_eq!(writer.await.unwrap(), new);
+        assert_eq!(pending_removals_in(&dir), vec![(path, new.clone())]);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_cleanup_rechecks_ownership_after_the_writer_releases_the_lock() {
+        use std::task::{Context, Waker};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "first", 1000);
+        let new = pending_with(&body, "next", 3000);
+        record_pending_removal_in(&dir, &old).await.unwrap();
+
+        // A separate writer holds the lock while the old marker is still visible.
+        let guard = lock_pending_removal(&path).await.unwrap();
+        let mut cleanup = std::pin::pin!(clear_pending_removal_if_current(&path, &old));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(cleanup.as_mut().poll(&mut cx).is_pending());
+        let tmp_path = dir.join("replacement.tmp");
+        write_private_file(&tmp_path, &serde_json::to_vec(&new).unwrap()).unwrap();
+        fs::rename(tmp_path, &path).unwrap();
+        drop(guard);
+
+        cleanup.await;
+        assert_eq!(read_pending_removal(&path), Some(new));
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_marker_lock_prevents_both_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+        let old = pending_with(&body, "first", 1000);
+        let new = pending_with(&body, "next", 3000);
+        ensure_private_dir(&dir).unwrap();
+        write_private_file(&path, &serde_json::to_vec(&old).unwrap()).unwrap();
+        fs::create_dir(path.with_extension("lock")).unwrap();
+
+        clear_pending_removal_if_current(&path, &old).await;
+        assert!(pending_removal_is_current(&path, &old));
+        assert!(record_pending_removal_in(&dir, &new).await.is_err());
+        assert_eq!(pending_removals_in(&dir), vec![(path, old)]);
+    }
+
+    #[tokio::test]
+    async fn a_later_rotation_does_not_shorten_the_grace_period_or_overwrite_another_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spool_dir_for(tmp.path());
+        let private = sshkey::generate(sshkey::KeyKind::Ed25519).unwrap();
+        let body = sshkey::public_key_body(&private).unwrap();
+        let path = dir.join(spool_file_name(900, 12));
+
+        let first = pending_with(&body, "rotation-one", 5000);
+        record_pending_removal_in(&dir, &first).await.unwrap();
+        // Same server/key but the new computed due time is earlier: keep 5000.
+        let earlier = pending_with(&body, "rotation-two", 3000);
+        let stored = record_pending_removal_in(&dir, &earlier).await.unwrap();
+        assert_eq!(stored.due_at, 5000);
+        assert_eq!(stored.marker_id, "rotation-two");
+        assert_eq!(pending_removals_in(&dir), vec![(path.clone(), stored)]);
+
+        // A different server identity reusing the same numeric id must not overwrite it.
+        let mut other = pending_with(&body, "other-identity", 9000);
+        other.server_uuid = "another-server-uuid".into();
+        assert!(record_pending_removal_in(&dir, &other).await.is_err());
+        let kept = read_pending_removal(&path).unwrap();
+        assert_eq!(kept.server_uuid, "server-uuid-900");
+        assert_eq!(kept.marker_id, "rotation-two");
+
+        // A failed/invalid write leaves the valid marker intact.
+        let mut invalid = pending_with(&body, "invalid", 10000);
+        invalid.old_public_key_body.clear();
+        assert!(record_pending_removal_in(&dir, &invalid).await.is_err());
+        assert_eq!(
+            read_pending_removal(&path).map(|p| p.marker_id),
+            Some("rotation-two".to_owned())
+        );
     }
 }
