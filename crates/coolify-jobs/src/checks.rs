@@ -151,8 +151,8 @@ pub fn html_escape(s: &str) -> String {
 }
 
 /// Which upstream entry point's wording to use. The API runs the
-/// `ValidateServer` action; the web UI runs Livewire `ValidateAndInstall`
-/// (without installing), whose messages differ slightly.
+/// `ValidateServer` action; the web UI runs Livewire `ValidateAndInstall`,
+/// whose messages differ slightly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wording {
     Api,
@@ -204,6 +204,38 @@ pub fn docker_missing_message(w: Wording) -> String {
     format!(
         "Docker Engine is not installed. Please install Docker manually before continuing: {}.",
         docs_link(w)
+    )
+}
+
+/// `ValidateAndInstall::validateDockerEngine` after the last installation attempt.
+pub fn docker_install_failed_message(w: Wording) -> String {
+    format!(
+        "Docker Engine could not be installed. Please install Docker manually before continuing: {}.",
+        docs_link(w)
+    )
+}
+
+/// Docker is installed (the binary is present) but its daemon does not answer. Installing the
+/// package again restarts the daemon instead of starting a stopped one, so validation never
+/// reinstalls in this case.
+pub fn docker_daemon_stopped_message() -> String {
+    "Docker Engine is installed, but the Docker daemon is not running or cannot be reached. Start the Docker daemon on the server and validate again.".to_owned()
+}
+
+/// The Docker probe could not run because of an SSH or transport error; the server was left
+/// untouched and Docker must not be reinstalled.
+pub fn docker_check_failed_message(error: &str) -> String {
+    format!(
+        "Could not check Docker Engine on the server: {}. Check the SSH connection and validate again; Docker was not reinstalled.",
+        html_escape(error)
+    )
+}
+
+/// `ValidateAndInstall::validatePrerequisites` after the last installation attempt.
+pub fn prerequisites_install_failed_message(missing: &[&str]) -> String {
+    format!(
+        "Prerequisites ({}) could not be installed. Please install them manually before continuing.",
+        missing.join(", ")
     )
 }
 

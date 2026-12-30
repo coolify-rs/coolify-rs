@@ -1,12 +1,15 @@
 //! `ConfigureTrafficAnalytics` with `applyTrafficAnalyticsToProxyConfiguration`.
 
+use base64::Engine as _;
 use coolify_compat::yaml::{self, PhpValue};
 use coolify_compat::yaml_parse;
-use coolify_db::servers::ColumnValue;
+use coolify_db::applications as apps;
+use coolify_db::servers::{self, ColumnValue};
 use serde_json::{Value, json};
 
 use super::{Srv, proxy_config, sentinel};
 use crate::Jobs;
+use crate::applications::labels::{self, LabelInput};
 
 const USER_COMMANDS: &str = "traffic_analytics_user_accesslog_commands";
 const STOPPED_PROXY_STATUSES: [&str; 4] = ["exited", "stopped", "stopping", "dead"];
@@ -165,10 +168,51 @@ pub fn unsupported_reason(srv: &Srv) -> Option<&'static str> {
     None
 }
 
+/// `ConfigureTrafficAnalytics::regenerateReadonlyApplicationLabels`: Caddy logs a site only when
+/// its labels contain the log directives, so read-only labels are regenerated after the setting.
+pub async fn regenerate_readonly_application_labels(
+    jobs: &Jobs,
+    server_id: i64,
+) -> Result<(), String> {
+    let server_row = servers::find_by_id(&jobs.0.db, server_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Server not found.")?;
+    let enc = jobs
+        .0
+        .encrypter
+        .as_ref()
+        .ok_or("No application encryption key has been specified.")?;
+    let applications = apps::list_for_server(&jobs.0.db, server_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    for application in applications {
+        if application.server_id() != Some(server_id)
+            || !application.setting_bool("is_container_label_readonly_enabled")
+        {
+            continue;
+        }
+        let input = LabelInput::new(&application, &server_row).with_basic_auth(
+            &application,
+            &server_row,
+            enc,
+        )?;
+        let text = labels::application(&input).join("\n");
+        let stored = base64::engine::general_purpose::STANDARD.encode(text);
+        if application.str("custom_labels") != Some(stored.as_str()) {
+            let _ = apps::update_if_changed(
+                &jobs.0.db,
+                application.id,
+                &[("custom_labels", ColumnValue::Text(Some(stored)))],
+                Jobs::now(),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 /// `ConfigureTrafficAnalytics::handle`: whether a proxy restart was queued.
-///
-/// Not ported: regenerating the read-only labels of applications on Caddy
-/// (`regenerateReadonlyApplicationLabels`); deployments generate them when labels are not stored.
 pub async fn configure(jobs: &Jobs, server_id: i64, enable: bool) -> Result<bool, String> {
     let mut srv = Srv::load(jobs, server_id).await?;
     if enable && let Some(reason) = unsupported_reason(&srv) {
@@ -198,6 +242,10 @@ pub async fn configure(jobs: &Jobs, server_id: i64, enable: bool) -> Result<bool
     }
     srv.settings_update(&[("is_traffic_analytics_enabled", ColumnValue::Bool(enable))])
         .await?;
+    srv.refresh().await?;
+    if srv.proxy_type() == Some("CADDY") {
+        regenerate_readonly_application_labels(jobs, server_id).await?;
+    }
     let force_stop = srv
         .proxy
         .get("force_stop")

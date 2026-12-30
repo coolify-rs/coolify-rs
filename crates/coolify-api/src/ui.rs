@@ -1005,15 +1005,21 @@ pub(crate) async fn password_confirmed(
     })
 }
 
-/// `Livewire\Server\Delete::delete($password, $selectedActions)`.
-/// `Livewire\Server\Show::validateServer` followed by `ValidateAndInstall`
-/// without installing: runs the validation job with the component's wording.
+/// Shown before revalidating a functional server: the UI installation may restart Docker.
+pub(crate) const REVALIDATION_CONFIRMATION: &str = "This will revalidate the server, install or update Docker Engine, Docker Compose, and related configuration. Docker Engine will restart, so running containers may be briefly unreachable.";
+
+/// `Livewire\Server\Show::validateServer` followed by `ValidateAndInstall`:
+/// runs the validation job with the component's wording, installing missing prerequisites and
+/// Docker as the component does. Revalidating a functional server requires `confirm: true` first,
+/// because installing or updating Docker restarts the daemon and can briefly interrupt containers.
 async fn start_validation(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,
     Path(uuid): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     use axum::http::StatusCode;
+    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let server = coolify_db::servers::find(&state.db, ctx.team_id, &uuid)
         .await?
         .ok_or(ApiError::Message(
@@ -1030,6 +1036,23 @@ async fn start_validation(
         ));
     }
     // `spawn_validation` refreshes a cloud provider's state first (`cloud::validation_block`).
+    if state
+        .jobs
+        .as_ref()
+        .is_some_and(|jobs| jobs.validation_running(server.id))
+    {
+        return Ok(ok(json!({"started": false})).into_response());
+    }
+    let confirmed = input.get("confirm").and_then(Value::as_bool) == Some(true);
+    if coolify_jobs::server::ServerInfo::from_row(&server).is_functional() && !confirmed {
+        return Err(ApiError::Status(
+            StatusCode::CONFLICT,
+            json!({
+                "message": REVALIDATION_CONFIRMATION,
+                "requires_confirmation": true,
+            }),
+        ));
+    }
     let Some(jobs) = state.jobs.as_ref() else {
         return Err(ApiError::NotPorted);
     };
@@ -1065,6 +1088,7 @@ async fn validation_state(
     .into_response())
 }
 
+/// `Livewire\Server\Delete::delete($password, $selectedActions)`.
 async fn delete_server_form(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthCtx>,

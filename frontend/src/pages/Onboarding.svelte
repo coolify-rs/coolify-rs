@@ -61,6 +61,7 @@
   let helpOpen = $state(false);
   let advancedOpen = $state(false);
   let validating = $state(false);
+  let ask = $state(false);
   let progress = $state<ValidationProgress | null>(null);
   let loaded = $state(false);
 
@@ -124,6 +125,11 @@
     if ('selected_project' in r) selectedProject = r.selected_project;
     if (r.created_project) createdProject = r.created_project;
     if (r.state) currentState = r.state;
+    if (r.requires_confirmation) {
+      progress = null;
+      ask = true;
+      validating = true;
+    }
     if (r.error) notify.failure(r.error);
   }
 
@@ -176,13 +182,18 @@
     run('setPrivateKey', { type });
   }
 
-  async function startValidation() {
+  async function startValidation(confirmed = false) {
     if (!createdServer) return;
+    ask = false;
     progress = null;
     validating = true;
     try {
-      await serversUi.validate(createdServer.uuid);
+      await serversUi.validate(createdServer.uuid, confirmed);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        ask = true;
+        return;
+      }
       validating = false;
       notify.failure(e instanceof ApiError ? e.message : String(e));
       return;
@@ -201,8 +212,8 @@
     }
     if (v.progress && !v.progress.error) {
       validating = false;
-      notify.success('Server validated, proxy is starting in a moment.');
-      run('validateServer', { serverId: createdServer.id });
+      const result = await run('validateServer', { serverId: createdServer.id });
+      if (result?.state === 'create-project') notify.success('Server validated, proxy is starting in a moment.');
     }
   }
 
@@ -600,7 +611,7 @@
                   <CheckpointItem icon="globe" title="Configure network" description="Set up Docker networks and proxy" status="idle" />
                 </div>
               </div>
-              <button type="button" class="button button-highlighted w-full justify-center" onclick={startValidation}>Start validation</button>
+              <button type="button" class="button button-highlighted w-full justify-center" onclick={() => startValidation()}>Start validation</button>
             </div>
           {/snippet}
           {#snippet validateDetails()}
@@ -697,7 +708,7 @@
 
 {#if validating}
   <ProcessDialog title="Server validation" closeWithX size="xl" onclose={() => (validating = false)}>
-    <ValidateServer {progress} canRetry onretry={startValidation} onclose={() => (validating = false)} />
+    <ValidateServer {progress} {ask} canRetry oncontinue={() => startValidation(true)} onretry={() => startValidation()} onclose={() => (validating = false)} />
   </ProcessDialog>
 {/if}
 

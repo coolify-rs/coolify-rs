@@ -7,7 +7,7 @@ use base64::Engine as _;
 use coolify_compat::php_json;
 use coolify_db::server_ops as ops;
 use coolify_db::servers::ColumnValue;
-use coolify_remote::RunOptions;
+use coolify_remote::{Remote, RemoteError, RunOptions, Target};
 use serde_json::{Map, Value, json};
 
 use super::{Srv, proxy, sentinel};
@@ -278,55 +278,113 @@ pub async fn install_docker(srv: &Srv, os: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// `validateDockerEngine()`, `validateDockerCompose()`.
-async fn docker_ready(srv: &Srv) -> Result<(bool, bool), String> {
-    let t = srv.target().await?;
-    let remote = srv.jobs.remote();
-    let mut docker = false;
-    let binary = remote
-        .run_quiet(
-            &t,
-            &["command -v docker"],
-            RunOptions::op("validate.docker").no_sudo(),
-        )
-        .await;
-    if binary.is_some()
-        && remote
-            .run(&t, &["docker version"], RunOptions::op("validate.docker"))
-            .await
-            .is_ok()
-    {
-        docker = true;
-        srv.settings_update(&[("is_usable", ColumnValue::Bool(true))])
-            .await?;
-        if !srv.info.is_build_server() {
-            remote
-                .run_quiet(
-                    &t,
-                    // v4.7.9 `validateCoolifyNetwork()`: `dockerProxyNetworkEnsureCommand('coolify')`.
-                    &[
-                        crate::server_ops::proxy::docker_proxy_network_ensure_command("coolify")
-                            .as_str(),
-                    ],
-                    RunOptions::op("validate.network"),
-                )
-                .await;
-        }
-    } else {
-        srv.settings_update(&[("is_usable", ColumnValue::Bool(false))])
-            .await?;
-    }
-    let compose = remote
-        .run_quiet(
-            &t,
+/// `validateDockerEngine()` distinguishes a missing package from a stopped daemon or a failed
+/// SSH probe. Only [`DockerEngineState::NotInstalled`] may trigger an installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerEngineState {
+    Ready,
+    NotInstalled,
+    DaemonStopped(String),
+    Unavailable(String),
+}
+
+pub(crate) fn docker_transport_error(error: &RemoteError) -> bool {
+    error.code.is_none()
+        || matches!(error.code, Some(255 | 124))
+        || coolify_remote::retry::is_retryable_error(&error.message)
+}
+
+/// `validateDockerCompose()` as a read-only probe: a command that fails is missing compose, while
+/// an SSH/transport error is reported separately so it can never trigger an installation.
+pub async fn probe_docker_compose(remote: &Remote, target: &Target) -> Result<bool, String> {
+    match remote
+        .run(
+            target,
             &["docker compose version"],
-            RunOptions::op("validate.compose"),
+            RunOptions::op("validate.compose").attempts(1),
         )
         .await
-        .is_some();
-    srv.settings_update(&[("is_usable", ColumnValue::Bool(compose))])
-        .await?;
-    Ok((docker, compose))
+    {
+        Ok(_) => Ok(true),
+        Err(error) if docker_transport_error(&error) => Err(error.message),
+        Err(_) => Ok(false),
+    }
+}
+
+/// `validateDockerEngine()` as a read-only probe: the binary check and `docker version`.
+pub async fn probe_docker_engine(remote: &Remote, target: &Target) -> DockerEngineState {
+    match remote
+        .run(
+            target,
+            &["command -v docker"],
+            RunOptions::op("validate.docker").no_sudo().attempts(1),
+        )
+        .await
+    {
+        Ok(output) if checks::php_truthy(output.as_deref()) => {}
+        Ok(_) => return DockerEngineState::NotInstalled,
+        Err(error) if !docker_transport_error(&error) && matches!(error.code, Some(1 | 127)) => {
+            return DockerEngineState::NotInstalled;
+        }
+        Err(error) => return DockerEngineState::Unavailable(error.message),
+    }
+    match remote
+        .run(
+            target,
+            &["docker version"],
+            RunOptions::op("validate.docker").attempts(1),
+        )
+        .await
+    {
+        Ok(_) => DockerEngineState::Ready,
+        Err(error) if docker_transport_error(&error) => {
+            DockerEngineState::Unavailable(error.message)
+        }
+        Err(error) => DockerEngineState::DaemonStopped(error.message),
+    }
+}
+
+/// Only a missing engine or a healthy engine without Compose warrants installation.
+pub fn docker_needs_install(engine: &DockerEngineState, compose: bool) -> bool {
+    matches!(engine, DockerEngineState::NotInstalled)
+        || (matches!(engine, DockerEngineState::Ready) && !compose)
+}
+
+/// The proxy network is ensured once Docker answers.
+async fn ensure_docker_network(srv: &Srv, target: &Target) {
+    if !srv.info.is_build_server() {
+        srv.jobs
+            .remote()
+            .run_quiet(
+                target,
+                &[proxy::docker_proxy_network_ensure_command("coolify").as_str()],
+                RunOptions::op("validate.network"),
+            )
+            .await;
+    }
+}
+
+/// `validateDockerEngine()`, `validateDockerCompose()`.
+async fn docker_ready(srv: &Srv) -> Result<(DockerEngineState, bool), String> {
+    let t = srv.target().await?;
+    let remote = srv.jobs.remote();
+    let mut engine = probe_docker_engine(remote, &t).await;
+    let compose = match probe_docker_compose(remote, &t).await {
+        Ok(compose) => compose,
+        Err(error) => {
+            engine = DockerEngineState::Unavailable(error);
+            false
+        }
+    };
+    if matches!(engine, DockerEngineState::Ready) {
+        ensure_docker_network(srv, &t).await;
+    }
+    srv.settings_update(&[(
+        "is_usable",
+        ColumnValue::Bool(matches!(engine, DockerEngineState::Ready) && compose),
+    )])
+    .await?;
+    Ok((engine, compose))
 }
 
 /// `validateDockerEngineVersion()`.
@@ -554,8 +612,8 @@ async fn steps(jobs: &Jobs, server_id: i64, tries: u32) -> Result<(), String> {
         retry(jobs, server_id, tries);
         return Ok(());
     }
-    let (docker, compose) = docker_ready(&srv).await?;
-    if !docker || !compose {
+    let (engine, compose) = docker_ready(&srv).await?;
+    if docker_needs_install(&engine, compose) {
         if tries >= MAX_TRIES {
             return set_logs(
                 &srv,
@@ -570,6 +628,24 @@ async fn steps(jobs: &Jobs, server_id: i64, tries: u32) -> Result<(), String> {
         }
         retry(jobs, server_id, tries);
         return Ok(());
+    }
+    if !matches!(engine, DockerEngineState::Ready) || !compose {
+        srv.settings_update(&[("is_usable", ColumnValue::Bool(false))])
+            .await?;
+        let message = match engine {
+            DockerEngineState::DaemonStopped(_) => checks::docker_daemon_stopped_message(),
+            DockerEngineState::Unavailable(error) => checks::docker_check_failed_message(&error),
+            DockerEngineState::NotInstalled | DockerEngineState::Ready => {
+                if !compose {
+                    format!(
+                        "Docker Engine could not be installed after {MAX_TRIES} attempts. Please install Docker manually before continuing: <a target=\"_blank\" class=\"underline\" href=\"https://docs.docker.com/engine/install/#server\">documentation</a>."
+                    )
+                } else {
+                    checks::docker_missing_message(crate::checks::Wording::Ui)
+                }
+            }
+        };
+        return set_logs(&srv, &message).await;
     }
     srv.refresh().await?;
     let (version_ok, stored) = docker_version(&srv).await?;

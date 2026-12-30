@@ -12,7 +12,7 @@ use chrono::{Duration, NaiveDateTime, Utc};
 use coolify_db::server_ops::{self as ops, NewCertificate};
 use p521::ecdsa::{Signature, SigningKey, signature::Signer};
 use p521::pkcs8::{EncodePrivateKey, LineEnding};
-use sha2::{Digest, Sha256};
+use sha1::Digest as _;
 
 use super::{BASE_CONFIG_DIR, Srv};
 use crate::Jobs;
@@ -358,7 +358,7 @@ pub fn new_ca_certificate(
         seq(&[oid(OID_EC_PUBLIC_KEY), oid(OID_SECP521R1)]),
         der(0x03, &[&[0u8][..], &point].concat()),
     ]);
-    let key_id = &Sha256::digest(&point)[..20];
+    let key_id = sha1::Sha1::digest(&point);
     let extensions = der(
         0xa3,
         &seq(&[
@@ -369,7 +369,7 @@ pub fn new_ca_certificate(
             ),
             // keyCertSign and cRLSign.
             extension(OID_KEY_USAGE, true, &der(0x03, &[0x01, 0x06])),
-            extension(OID_SUBJECT_KEY_ID, false, &der(0x04, key_id)),
+            extension(OID_SUBJECT_KEY_ID, false, &der(0x04, key_id.as_slice())),
         ]),
     );
     let tbs = seq(&[
@@ -481,5 +481,39 @@ mod tests {
         let (cert, key, _) = new_ca_certificate("Coolify CA Certificate", 3650).unwrap();
         assert!(cert.starts_with("-----BEGIN CERTIFICATE-----\n"));
         assert!(key.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+    }
+
+    #[test]
+    fn the_subject_key_identifier_is_the_openssl_sha1_hash() {
+        use p521::elliptic_curve::sec1::ToEncodedPoint;
+        use p521::pkcs8::DecodePrivateKey as _;
+
+        let (cert, key, _) = new_ca_certificate("Coolify CA Certificate", 3650).unwrap();
+        let secret = p521::SecretKey::from_pkcs8_pem(&key).unwrap();
+        let point = secret.public_key().to_encoded_point(false);
+        let expected: String = <sha1::Sha1 as sha1::Digest>::digest(point.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("coolify-ca-ski-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ca.pem");
+        std::fs::write(&path, &cert).unwrap();
+        let out = std::process::Command::new("openssl")
+            .args(["x509", "-in", path.to_str().unwrap(), "-noout", "-text"])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let actual = text
+            .lines()
+            .skip_while(|l| !l.contains("Subject Key Identifier"))
+            .nth(1)
+            .unwrap_or_default()
+            .replace(':', "")
+            .trim()
+            .to_ascii_lowercase();
+        assert_eq!(actual, expected);
     }
 }

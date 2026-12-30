@@ -436,6 +436,70 @@ async fn init_script_filenames_cannot_traverse_paths() {
 }
 
 #[tokio::test]
+async fn status_polling_follows_the_scheduler_and_sentinel_conditions() {
+    let f = fixture().await;
+    let h = &f.h;
+    let r = h
+        .call(
+            "POST",
+            "/api/v1/databases/postgresql",
+            W,
+            Some(json!({"server_uuid": f.server, "project_uuid": f.project, "environment_name": "production", "name": "orders db"})),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let server_id: i64 = sqlx::query_scalar("SELECT id FROM servers WHERE uuid = $1")
+        .bind(&f.server)
+        .fetch_one(h.tdb.db.pool())
+        .await
+        .unwrap();
+    let jobs = h.state.jobs.as_ref().unwrap();
+
+    // A live Sentinel already pushes container statuses: the poller does nothing.
+    sqlx::query(
+        "UPDATE servers SET sentinel_updated_at = now() + interval '1 minute' WHERE id = $1",
+    )
+    .bind(server_id)
+    .execute(h.tdb.db.pool())
+    .await
+    .unwrap();
+    let before = scripts(&f.dir).len();
+    jobs.poll_status_tick().await;
+    assert_eq!(scripts(&f.dir).len(), before, "sentinel live skips polling");
+
+    // A stale Sentinel no longer replaces polling.
+    sqlx::query("UPDATE servers SET sentinel_updated_at = now() - interval '1 day' WHERE id = $1")
+        .bind(server_id)
+        .execute(h.tdb.db.pool())
+        .await
+        .unwrap();
+    jobs.poll_status_tick().await;
+    let polled = scripts(&f.dir).len();
+    assert!(polled > before, "the server is polled");
+
+    // Swarm workers are handled by their manager, not polled individually.
+    sqlx::query("UPDATE server_settings SET is_swarm_worker = true WHERE server_id = $1")
+        .bind(server_id)
+        .execute(h.tdb.db.pool())
+        .await
+        .unwrap();
+    jobs.poll_status_tick().await;
+    assert_eq!(scripts(&f.dir).len(), polled, "swarm workers are skipped");
+
+    // Build servers have no containers to sync.
+    sqlx::query(
+        "UPDATE server_settings SET is_swarm_worker = false, server_role = 'build', is_build_server = true WHERE server_id = $1",
+    )
+    .bind(server_id)
+    .execute(h.tdb.db.pool())
+    .await
+    .unwrap();
+    jobs.poll_status_tick().await;
+    assert_eq!(scripts(&f.dir).len(), polled, "build servers are skipped");
+    f.h.finish().await;
+}
+
+#[tokio::test]
 async fn redis_create_and_start() {
     let f = fixture().await;
     let h = &f.h;

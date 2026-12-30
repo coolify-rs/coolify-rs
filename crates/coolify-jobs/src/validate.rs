@@ -11,6 +11,7 @@ use coolify_remote::{RunOptions, Target};
 use crate::checks::{self, Wording};
 use crate::server::ServerInfo as Server;
 use crate::server_ops::host_key;
+use crate::server_ops::install::DockerEngineState;
 use crate::{Jobs, Progress};
 
 /// `Server::setValidationLogsAttribute`: redacted, then purified.
@@ -72,6 +73,28 @@ struct Validation<'a> {
     wording: Wording,
     /// The server was disabled when the validation started (`$isReEnabling`).
     re_enabling: bool,
+}
+
+/// `validatePrerequisites()`: the commands missing on the server.
+async fn prerequisite_checks(
+    remote: &coolify_remote::Remote,
+    target: &Target,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    for cmd in ["git", "curl", "jq"] {
+        let script = format!("command -v {cmd}");
+        let found = remote
+            .run_quiet(
+                target,
+                &[script.as_str()],
+                RunOptions::op("validate.prerequisites"),
+            )
+            .await;
+        if !checks::php_truthy(found.as_deref()) {
+            missing.push(cmd);
+        }
+    }
+    missing
 }
 
 impl Validation<'_> {
@@ -172,25 +195,39 @@ impl Validation<'_> {
             .run(&t, &["cat /etc/os-release"], RunOptions::op("validate.os"))
             .await
             .map_err(|e| e.message)?;
-        let supported = checks::supported_os_from_os_release(os_release.as_deref()).is_some();
-        self.progress(|p| p.supported_os_type = Some(supported));
-        if !supported {
+        let os_group = checks::supported_os_from_os_release(os_release.as_deref());
+        self.progress(|p| p.supported_os_type = Some(os_group.is_some()));
+        let Some(os_group) = os_group else {
             return self.log_failure(checks::os_message(self.wording)).await;
-        }
+        };
 
-        // ValidatePrerequisites.
-        let mut missing = Vec::new();
-        for cmd in ["git", "curl", "jq"] {
-            let script = format!("command -v {cmd}");
-            let found = remote
-                .run_quiet(
-                    &t,
-                    &[script.as_str()],
-                    RunOptions::op("validate.prerequisites"),
-                )
-                .await;
-            if !checks::php_truthy(found.as_deref()) {
-                missing.push(cmd);
+        // ValidatePrerequisites. The UI (`ValidateAndInstall` with install=true) installs them.
+        let mut missing = prerequisite_checks(remote, &t).await;
+        if !missing.is_empty() && self.wording == Wording::Ui {
+            for _ in 0..3 {
+                if let Ok(commands) = crate::server_ops::install::prerequisite_commands(os_group) {
+                    let refs: Vec<&str> = commands.iter().map(String::as_str).collect();
+                    if let Err(e) = remote
+                        .run(&t, &refs, RunOptions::op("server.install_prerequisites"))
+                        .await
+                    {
+                        tracing::warn!(
+                            server_id = self.s.id,
+                            error = %e.message,
+                            "installing prerequisites failed"
+                        );
+                    }
+                }
+                missing = prerequisite_checks(remote, &t).await;
+                if missing.is_empty() {
+                    break;
+                }
+            }
+            self.progress(|p| p.prerequisites_installed = Some(missing.is_empty()));
+            if !missing.is_empty() {
+                return self
+                    .log_failure(checks::prerequisites_install_failed_message(&missing))
+                    .await;
             }
         }
         self.progress(|p| p.prerequisites_installed = Some(missing.is_empty()));
@@ -201,25 +238,81 @@ impl Validation<'_> {
         }
 
         // validateDockerEngine() and validateDockerCompose(), both always run.
-        let docker = self.docker_engine(&t).await?;
-        let compose = remote
-            .run_quiet(
-                &t,
-                &["docker compose version"],
-                RunOptions::op("validate.compose"),
-            )
-            .await
-            .is_some();
-        self.settings(&[("is_usable", ColumnValue::Bool(compose))])
-            .await?;
+        let mut engine = self.docker_engine(&t).await?;
+        let mut compose = match self.compose_ready(&t).await {
+            Ok(compose) => compose,
+            Err(error) => {
+                engine = DockerEngineState::Unavailable(error);
+                false
+            }
+        };
+        self.settings(&[(
+            "is_usable",
+            ColumnValue::Bool(matches!(engine, DockerEngineState::Ready) && compose),
+        )])
+        .await?;
+        if self.wording == Wording::Ui
+            && crate::server_ops::install::docker_needs_install(&engine, compose)
+        {
+            for _ in 0..3 {
+                match crate::server_ops::Srv::load(self.jobs, self.s.id).await {
+                    Ok(srv) => {
+                        if let Err(e) =
+                            crate::server_ops::install::install_docker(&srv, os_group).await
+                        {
+                            tracing::warn!(
+                                server_id = self.s.id,
+                                error = %e,
+                                "installing Docker failed"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(server_id = self.s.id, error = %e, "installing Docker failed");
+                    }
+                }
+                let probed_engine = self.docker_engine(&t).await?;
+                let probed_compose = self.compose_ready(&t).await;
+                match probed_compose {
+                    Ok(probed_compose) => {
+                        engine = probed_engine;
+                        compose = probed_compose;
+                    }
+                    Err(error) => {
+                        engine = DockerEngineState::Unavailable(error);
+                        compose = false;
+                    }
+                }
+                self.settings(&[(
+                    "is_usable",
+                    ColumnValue::Bool(matches!(engine, DockerEngineState::Ready) && compose),
+                )])
+                .await?;
+                if !crate::server_ops::install::docker_needs_install(&engine, compose) {
+                    break;
+                }
+            }
+        }
+        let docker = matches!(engine, DockerEngineState::Ready);
         self.progress(|p| {
             p.docker_installed = Some(docker);
             p.docker_compose_installed = Some(compose);
         });
         if !docker || !compose {
-            return self
-                .log_failure(checks::docker_missing_message(self.wording))
-                .await;
+            self.settings(&[("is_usable", ColumnValue::Bool(false))])
+                .await?;
+            let message = match &engine {
+                DockerEngineState::DaemonStopped(_) => checks::docker_daemon_stopped_message(),
+                DockerEngineState::Unavailable(error) => checks::docker_check_failed_message(error),
+                DockerEngineState::NotInstalled | DockerEngineState::Ready => {
+                    if self.wording == Wording::Ui {
+                        checks::docker_install_failed_message(self.wording)
+                    } else {
+                        checks::docker_missing_message(self.wording)
+                    }
+                }
+            };
+            return self.log_failure(message).await;
         }
 
         // validateDockerEngineVersion().
@@ -280,33 +373,15 @@ impl Validation<'_> {
         Ok(())
     }
 
+    async fn compose_ready(&self, t: &Target) -> Result<bool, String> {
+        crate::server_ops::install::probe_docker_compose(self.jobs.remote(), t).await
+    }
+
     /// `validateDockerEngine()`.
-    async fn docker_engine(&self, t: &Target) -> Result<bool, String> {
+    async fn docker_engine(&self, t: &Target) -> Result<DockerEngineState, String> {
         let remote = self.jobs.remote();
-        let binary = remote
-            .run_quiet(
-                t,
-                &["command -v docker"],
-                RunOptions::op("validate.docker").no_sudo(),
-            )
-            .await;
-        if binary.is_none() {
-            self.settings(&[("is_usable", ColumnValue::Bool(false))])
-                .await?;
-            return Ok(false);
-        }
-        if remote
-            .run(t, &["docker version"], RunOptions::op("validate.docker"))
-            .await
-            .is_err()
-        {
-            self.settings(&[("is_usable", ColumnValue::Bool(false))])
-                .await?;
-            return Ok(false);
-        }
-        self.settings(&[("is_usable", ColumnValue::Bool(true))])
-            .await?;
-        if !self.s.is_build_server() {
+        let engine = crate::server_ops::install::probe_docker_engine(remote, t).await;
+        if matches!(engine, DockerEngineState::Ready) && !self.s.is_build_server() {
             remote
                 .run_quiet(
                     t,
@@ -319,6 +394,6 @@ impl Validation<'_> {
                 )
                 .await;
         }
-        Ok(true)
+        Ok(engine)
     }
 }

@@ -570,11 +570,17 @@ pub async fn preview_suffix_volumes(db: &Db, id: i64) -> DbResult<Vec<(String, b
     .await?)
 }
 
-/// Servers with at least one application on a standalone Docker destination.
+/// Servers with at least one application on a destination of theirs or as an additional server.
 pub async fn servers_with_applications(db: &Db) -> DbResult<Vec<i64>> {
     Ok(sqlx::query_scalar(&format!(
-        "SELECT DISTINCT sd.server_id FROM applications a JOIN standalone_dockers sd ON sd.id = a.destination_id \
-         WHERE a.destination_type = '{STANDALONE_DOCKER_MORPH}' AND a.deleted_at IS NULL"
+        "SELECT DISTINCT server_id FROM ( \
+           SELECT sd.server_id FROM applications a JOIN standalone_dockers sd ON sd.id = a.destination_id \
+           WHERE a.destination_type = '{STANDALONE_DOCKER_MORPH}' AND a.deleted_at IS NULL \
+           UNION SELECT sd.server_id FROM applications a JOIN swarm_dockers sd ON sd.id = a.destination_id \
+           WHERE a.destination_type = '{SWARM_DOCKER_MORPH}' AND a.deleted_at IS NULL \
+           UNION SELECT ad.server_id FROM additional_destinations ad \
+           JOIN applications a ON a.id = ad.application_id WHERE a.deleted_at IS NULL \
+         ) s"
     ))
     .fetch_all(db.pool())
     .await?)
