@@ -235,40 +235,208 @@ pub async fn has_running_applications(db: &Db, team_id: TeamId) -> DbResult<bool
     .await?)
 }
 
-/// `Team::deleteOwnedRecords()` and the delete, inside the caller's transaction.
-async fn delete_team_row(tx: &mut Transaction<'_, Postgres>, team_id: TeamId) -> DbResult<()> {
+/// A resource whose row an `Auditable` model would report when a team or account is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletedResourceKind {
+    PrivateKey,
+    Tag,
+    SharedEnvironmentVariable,
+    S3Storage,
+    GithubApp,
+    GitlabApp,
+    GiteaApp,
+}
+
+impl DeletedResourceKind {
+    /// `Str::snake(class_basename($model))`.
+    pub fn resource(self) -> &'static str {
+        match self {
+            Self::PrivateKey => "private_key",
+            Self::Tag => "tag",
+            Self::SharedEnvironmentVariable => "shared_environment_variable",
+            Self::S3Storage => "s3_storage",
+            Self::GithubApp => "github_app",
+            Self::GitlabApp => "gitlab_app",
+            Self::GiteaApp => "gitea_app",
+        }
+    }
+
+    /// Deletes the rows of a team and returns exactly what was deleted, with only the columns
+    /// the `Auditable` `deleted` event may include. Secret columns are never selected.
+    fn delete_returning(self) -> &'static str {
+        match self {
+            Self::PrivateKey => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM private_keys
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name, description, is_git_related, fingerprint
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::Tag => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM tags
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::SharedEnvironmentVariable => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM shared_environment_variables
+                    WHERE team_id = $1
+                    RETURNING id, key, is_shown_once, type, is_multiline, version, is_literal, comment
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::S3Storage => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM s3_storages
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name, description, region, bucket, endpoint, is_usable,
+                              unusable_email_sent, use_path_style_endpoint, type, sftp_host_key,
+                              skip_tls_verification
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::GithubApp => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM github_apps
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name, organization, api_url, html_url, custom_user,
+                              custom_port, is_system_wide, is_public, contents, metadata,
+                              pull_requests, administration, organization_self_hosted_runners,
+                              actions, webhook_events, deployments, installation_account
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::GitlabApp => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM gitlab_apps
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name, organization, api_url, html_url, custom_port,
+                              custom_user, is_system_wide, is_public, group_name, public_key,
+                              redirect_uri
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+            Self::GiteaApp => {
+                r#"
+                WITH deleted AS (
+                    DELETE FROM gitea_apps
+                    WHERE team_id = $1
+                    RETURNING id, uuid, name, organization, api_url, html_url, custom_port,
+                              custom_user, is_system_wide, is_public, redirect_uri
+                )
+                SELECT row_to_json(deleted)::text FROM deleted ORDER BY deleted.id
+            "#
+            }
+        }
+    }
+
+    /// `Team::deleteOwnedRecords()`: instance-wide sources are moved to the root team, not deleted.
+    fn move_system_wide(self) -> Option<&'static str> {
+        match self {
+            Self::GithubApp => Some(
+                "UPDATE github_apps SET team_id = 0 WHERE team_id = $1 AND is_system_wide = true",
+            ),
+            Self::GitlabApp => Some(
+                "UPDATE gitlab_apps SET team_id = 0 WHERE team_id = $1 AND is_system_wide = true",
+            ),
+            Self::GiteaApp => Some(
+                "UPDATE gitea_apps SET team_id = 0 WHERE team_id = $1 AND is_system_wide = true",
+            ),
+            Self::PrivateKey | Self::Tag | Self::SharedEnvironmentVariable | Self::S3Storage => {
+                None
+            }
+        }
+    }
+}
+
+/// A deleted model row, for its `Auditable` `deleted` event.
+#[derive(Clone)]
+pub struct DeletedResource {
+    pub kind: DeletedResourceKind,
+    pub team_id: i64,
+    pub row: crate::records::Record,
+}
+
+impl std::fmt::Debug for DeletedResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeletedResource")
+            .field("kind", &self.kind)
+            .field("team_id", &self.team_id)
+            .finish_non_exhaustive()
+    }
+}
+
+async fn delete_and_collect(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: DeletedResourceKind,
+    team_id: TeamId,
+    out: &mut Vec<DeletedResource>,
+) -> DbResult<()> {
+    let rows: Vec<String> = sqlx::query_scalar(kind.delete_returning())
+        .bind(team_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    for text in rows {
+        let row = crate::records::parse_row(&text)
+            .map_err(|e| DbError::Schema(format!("decoding {} row: {e}", kind.resource())))?;
+        out.push(DeletedResource { kind, team_id, row });
+    }
+    Ok(())
+}
+
+/// `Team::deleteOwnedRecords()` and the delete, inside the caller's transaction. Each delete
+/// returns the rows it actually removed, in the order that upstream's model `deleted` hooks fire.
+async fn delete_team_row(
+    tx: &mut Transaction<'_, Postgres>,
+    team_id: TeamId,
+    deleted: &mut Vec<DeletedResource>,
+) -> DbResult<()> {
     let team = team_id.to_string();
     sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_type = $1 AND team_id = $2")
         .bind(USER_TOKENABLE)
         .bind(&team)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("DELETE FROM private_keys WHERE team_id = $1")
-        .bind(team_id)
-        .execute(&mut **tx)
-        .await?;
-    for table in ["github_apps", "gitlab_apps", "gitea_apps"] {
-        sqlx::query(&format!(
-            "UPDATE {table} SET team_id = 0 WHERE team_id = $1 AND is_system_wide = true"
-        ))
-        .bind(team_id)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(&format!("DELETE FROM {table} WHERE team_id = $1"))
-            .bind(team_id)
-            .execute(&mut **tx)
-            .await?;
+    delete_and_collect(tx, DeletedResourceKind::PrivateKey, team_id, deleted).await?;
+    for kind in [
+        DeletedResourceKind::GithubApp,
+        DeletedResourceKind::GitlabApp,
+        DeletedResourceKind::GiteaApp,
+    ] {
+        if let Some(sql) = kind.move_system_wide() {
+            sqlx::query(sql).bind(team_id).execute(&mut **tx).await?;
+        }
+        delete_and_collect(tx, kind, team_id, deleted).await?;
     }
     sqlx::query("DELETE FROM taggables WHERE tag_id IN (SELECT id FROM tags WHERE team_id = $1)")
         .bind(team_id)
         .execute(&mut **tx)
         .await?;
-    for table in ["tags", "shared_environment_variables", "s3_storages"] {
-        sqlx::query(&format!("DELETE FROM {table} WHERE team_id = $1"))
-            .bind(team_id)
-            .execute(&mut **tx)
-            .await?;
-    }
+    delete_and_collect(tx, DeletedResourceKind::Tag, team_id, deleted).await?;
+    delete_and_collect(
+        tx,
+        DeletedResourceKind::SharedEnvironmentVariable,
+        team_id,
+        deleted,
+    )
+    .await?;
+    delete_and_collect(tx, DeletedResourceKind::S3Storage, team_id, deleted).await?;
     sqlx::query("DELETE FROM teams WHERE id = $1")
         .bind(team_id)
         .execute(&mut **tx)
@@ -299,13 +467,14 @@ impl From<DbError> for DeleteTeamError {
 }
 
 /// `App\Actions\Team\DeleteTeam::handle`, up to resolving the next team. Returns the other
-/// members, whose sessions end. The owner keeps a dangling pivot row, as upstream: `team_user`
-/// has no foreign key and `DeleteTeam` only detaches the other members.
-pub async fn delete_team(
+/// members, whose sessions end, and the resources whose deletion is audited. The owner keeps a
+/// dangling pivot row, as upstream: `team_user` has no foreign key and `DeleteTeam` only detaches
+/// the other members.
+pub async fn delete_team_with_audit(
     db: &Db,
     team_id: TeamId,
     user_id: i64,
-) -> Result<Vec<i64>, DeleteTeamError> {
+) -> Result<(Vec<i64>, Vec<DeletedResource>), DeleteTeamError> {
     db.ensure_writable()?;
     let mut tx = db.pool().begin().await?;
     sqlx::query("SELECT id FROM teams WHERE id = $1 FOR UPDATE")
@@ -348,9 +517,21 @@ pub async fn delete_team(
         .bind(team_id)
         .execute(&mut *tx)
         .await?;
-    delete_team_row(&mut tx, team_id).await?;
+    let mut deleted = Vec::new();
+    delete_team_row(&mut tx, team_id, &mut deleted).await?;
     tx.commit().await?;
-    Ok(members)
+    Ok((members, deleted))
+}
+
+/// [`delete_team_with_audit`] without the deleted rows.
+pub async fn delete_team(
+    db: &Db,
+    team_id: TeamId,
+    user_id: i64,
+) -> Result<Vec<i64>, DeleteTeamError> {
+    delete_team_with_audit(db, team_id, user_id)
+        .await
+        .map(|(members, _)| members)
 }
 
 /// `$team->forceFill(['avatar_path' => ...])->save()`.
@@ -755,18 +936,50 @@ impl From<DbError> for DeleteUserError {
     }
 }
 
+/// The rows a deleted user took with them, and the identity `AuditEvent::anonymizeUser` replaces
+/// once the deletion's audit events have been written.
+pub struct DeletedUserAudit {
+    pub teams: Vec<crate::records::Record>,
+    pub resources: Vec<DeletedResource>,
+    user_id: i64,
+    identity: Option<(String, String)>,
+}
+
+impl DeletedUserAudit {
+    /// `static::deleted(fn (User $user) => AuditEvent::anonymizeUser($user))`. Deferred to the
+    /// caller so the events recorded for this deletion are anonymized too.
+    pub async fn anonymize(&self, db: &Db) -> DbResult<()> {
+        if let Some((name, email)) = &self.identity {
+            crate::audit::anonymize_user(db, self.user_id, name, email).await?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for DeletedUserAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeletedUserAudit")
+            .field("teams", &self.teams.len())
+            .field("resources", &self.resources.len())
+            .field("identity", &self.identity.is_some())
+            .finish()
+    }
+}
+
 /// `$user->delete()` with the deleting hook of `User` (`Team/AdminView`, and invitees removed by
 /// `deleteIfNotVerifiedAndForcePasswordReset`). Returns the rows of the teams that went with the
-/// user, for their audit events.
-pub async fn delete_user(
+/// user, for their audit events, the resources those teams deleted, and the identity to anonymize
+/// after those events are written.
+pub async fn delete_user_with_audit(
     db: &Db,
     user_id: i64,
-) -> Result<Vec<crate::records::Record>, DeleteUserError> {
+) -> Result<DeletedUserAudit, DeleteUserError> {
     db.ensure_writable()?;
     let teams = user_teams(db, user_id).await?;
     let identity = user_email(db, user_id).await?;
     let email = identity.as_ref().map(|u| u.1.clone());
     let mut deleted = Vec::new();
+    let mut deleted_resources = Vec::new();
     let mut tx = db.pool().begin().await?;
     revoke_user_tokens(&mut tx, user_id).await?;
     for team in &teams {
@@ -783,7 +996,7 @@ pub async fn delete_user(
                 deleted.push(row);
             }
             detach(&mut tx, team.id, user_id).await?;
-            delete_team_row(&mut tx, team.id).await?;
+            delete_team_row(&mut tx, team.id, &mut deleted_resources).await?;
             if let Some(email) = &email {
                 sqlx::query("DELETE FROM team_invitations WHERE email = $1")
                     .bind(email)
@@ -821,11 +1034,22 @@ pub async fn delete_user(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    // 4.7.5: `static::deleted(fn (User $user) => AuditEvent::anonymizeUser($user))`.
-    if let Some((name, email)) = &identity {
-        crate::audit::anonymize_user(db, user_id, name, email).await?;
-    }
-    Ok(deleted)
+    Ok(DeletedUserAudit {
+        teams: deleted,
+        resources: deleted_resources,
+        user_id,
+        identity,
+    })
+}
+
+/// [`delete_user_with_audit`] without the audit rows, anonymizing the user's events.
+pub async fn delete_user(
+    db: &Db,
+    user_id: i64,
+) -> Result<Vec<crate::records::Record>, DeleteUserError> {
+    let deleted = delete_user_with_audit(db, user_id).await?;
+    deleted.anonymize(db).await?;
+    Ok(deleted.teams)
 }
 
 async fn detach(tx: &mut Transaction<'_, Postgres>, team_id: TeamId, user_id: i64) -> DbResult<()> {
@@ -839,16 +1063,18 @@ async fn detach(tx: &mut Transaction<'_, Postgres>, team_id: TeamId, user_id: i6
 
 /// `DeleteUserAccount::handle` once the blockers are clear: `DeleteTeamData` for single-member
 /// teams (empty, so only their settings go), `DeleteUserTeams`, `DeleteTeamlessUser`. Returns the
-/// rows of the deleted teams, for their audit events.
-pub async fn delete_account(
+/// rows of the deleted teams, for their audit events, the resources those teams deleted, and the
+/// identity to anonymize after those events are written.
+pub async fn delete_account_with_audit(
     db: &Db,
     user_id: i64,
     email: &str,
-) -> DbResult<Vec<crate::records::Record>> {
+) -> DbResult<DeletedUserAudit> {
     db.ensure_writable()?;
     let teams = user_teams(db, user_id).await?;
     let identity = user_email(db, user_id).await?;
     let mut deleted = Vec::new();
+    let mut deleted_resources = Vec::new();
     let mut tx = db.pool().begin().await?;
     revoke_user_tokens(&mut tx, user_id).await?;
     for team in &teams {
@@ -874,7 +1100,7 @@ pub async fn delete_account(
                 .execute(&mut *tx)
                 .await?;
             detach(&mut tx, team.id, user_id).await?;
-            delete_team_row(&mut tx, team.id).await?;
+            delete_team_row(&mut tx, team.id, &mut deleted_resources).await?;
             continue;
         }
         if team.role == "owner" {
@@ -923,9 +1149,21 @@ pub async fn delete_account(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    // 4.7.5: `static::deleted(fn (User $user) => AuditEvent::anonymizeUser($user))`.
-    if let Some((name, email)) = &identity {
-        crate::audit::anonymize_user(db, user_id, name, email).await?;
-    }
-    Ok(deleted)
+    Ok(DeletedUserAudit {
+        teams: deleted,
+        resources: deleted_resources,
+        user_id,
+        identity,
+    })
+}
+
+/// [`delete_account_with_audit`] without the audit rows, anonymizing the user's events.
+pub async fn delete_account(
+    db: &Db,
+    user_id: i64,
+    email: &str,
+) -> DbResult<Vec<crate::records::Record>> {
+    let deleted = delete_account_with_audit(db, user_id, email).await?;
+    deleted.anonymize(db).await?;
+    Ok(deleted.teams)
 }

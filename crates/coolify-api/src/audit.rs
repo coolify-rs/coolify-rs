@@ -247,6 +247,122 @@ pub async fn mutation(
     }
 }
 
+/// The source `Auditable` and `auditLog()` record for a request: an API token or the web UI.
+pub fn source(ctx: &AuthCtx) -> &'static str {
+    if ctx.token_id != 0 { "api" } else { "ui" }
+}
+
+/// `Auditable` `deleted` events of the rows deleted with a team or account: keys, tags, shared
+/// variables, S3 storages and Git sources. The context, changed fields and changes follow the
+/// `Auditable` model trait, with fields hidden from the model or sensitive left out.
+pub async fn deleted_resources(
+    state: &AppState,
+    actor: &Actor,
+    source: &str,
+    deleted: &[coolify_db::team_pages::DeletedResource],
+) {
+    for deleted_row in deleted {
+        let resource = deleted_row.kind.resource();
+        let context = deleted_context(resource, &deleted_row.row, deleted_row.team_id);
+        let changes = deleted_changes(resource, &deleted_row.row);
+        let changes = if changes_are_empty(&changes) {
+            None
+        } else {
+            state
+                .encrypter
+                .as_ref()
+                .map(|e| e.encrypt_string(&coolify_compat::php_json::encode(&changes)))
+        };
+        let event = format!("{source}.{resource}.deleted");
+        if let Err(e) = audit::record(
+            &state.db,
+            Some(deleted_row.team_id),
+            &event,
+            &context,
+            "info",
+            actor,
+            changes.as_deref(),
+            state.now(),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, event, "audit event persistence failed");
+        }
+    }
+}
+
+/// The context `Auditable::recordAuditMutation` builds for a `deleted` model.
+pub fn deleted_context(
+    resource: &str,
+    row: &serde_json::Map<String, Value>,
+    team_id: i64,
+) -> Value {
+    let uuid = row.get("uuid").cloned().unwrap_or(Value::Null);
+    let name = row
+        .get("name")
+        .or_else(|| row.get("key"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut context = serde_json::Map::new();
+    context.insert("team_id".into(), Value::from(team_id));
+    context.insert(format!("{resource}_uuid"), uuid);
+    context.insert(format!("{resource}_name"), name);
+    context.insert("changed_fields".into(), json!([]));
+    Value::Object(context)
+}
+
+/// The model `$hidden` columns of each resource whose deletion is audited.
+fn hidden_audit_fields(resource: &str) -> &'static [&'static str] {
+    match resource {
+        "private_key" => &["private_key"],
+        "shared_environment_variable" => &["value"],
+        "s3_storage" => &["key", "secret"],
+        "github_app" => &["client_secret", "webhook_secret"],
+        "gitlab_app" => &[
+            "webhook_token",
+            "app_secret",
+            "client_secret",
+            "access_token",
+            "refresh_token",
+        ],
+        "gitea_app" => &[
+            "client_secret",
+            "access_token",
+            "refresh_token",
+            "webhook_secret",
+        ],
+        _ => &[],
+    }
+}
+
+/// `Auditable::auditChanges('deleted', array_keys($model->getAttributes()))`: every non-excluded
+/// column with its redacted old value and a null new value.
+pub fn deleted_changes(resource: &str, row: &serde_json::Map<String, Value>) -> Value {
+    let hidden = hidden_audit_fields(resource);
+    let mut changes = serde_json::Map::new();
+    for (field, value) in row {
+        let excluded = field == "id"
+            || field == "uuid"
+            || field == "created_at"
+            || field == "updated_at"
+            || field == "deleted_at"
+            || field == "order"
+            || field == "status"
+            || field.ends_with("_id")
+            || field.ends_with("_at")
+            || hidden.contains(&field.as_str())
+            || audit::is_sensitive_field(field);
+        if excluded {
+            continue;
+        }
+        changes.insert(
+            field.clone(),
+            json!({"old": audit::redact(value, Some(field)), "new": null}),
+        );
+    }
+    Value::Object(changes)
+}
+
 /// `Auditable` on `Team` (`ui.team.created`, `updated`, `deleted`): `$old` and `$new` are the raw
 /// rows; only `updated` compares them, and every other action lists the row's attributes.
 pub async fn team_mutation(

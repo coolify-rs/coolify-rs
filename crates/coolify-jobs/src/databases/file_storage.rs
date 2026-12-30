@@ -192,6 +192,7 @@ fn ftps_config(storage: &FileStorage, url: &str, options: &[String], transfer: b
     if transfer {
         lines.push("speed-limit = 1".to_owned());
         lines.push(format!("speed-time = {STALL_SECONDS}"));
+        lines.push(format!("ftp-response-timeout = {STALL_SECONDS}"));
     } else {
         lines.push(format!("max-time = {FTPS_REQUEST_TIMEOUT_SECONDS}"));
     }
@@ -1549,7 +1550,21 @@ mod tests {
         );
         let transfer = ftps_config(&s, "ftp://h/a", &[], true);
         assert!(transfer.contains("speed-limit = 1\nspeed-time = 60\n"));
+        // A server that stops answering during a transfer is bounded as upstream's
+        // `CURLOPT_FTP_RESPONSE_TIMEOUT`.
+        assert!(transfer.contains("ftp-response-timeout = 60\n"));
         assert!(!transfer.contains("max-time"));
+        assert!(!config.contains("ftp-response-timeout"));
+    }
+
+    #[test]
+    fn ftps_transfers_bound_a_stalled_server() {
+        let s = storage(BackupStorageType::Ftps, "/backups");
+        let upload = ftps_config(&s, "ftp://h/a", &["upload-file = x".to_owned()], true);
+        assert!(upload.contains("speed-limit = 1\nspeed-time = 60\nftp-response-timeout = 60\n"));
+        let request = ftps_config(&s, "ftp://h/a", &[], false);
+        assert!(request.contains("max-time = 30\n"));
+        assert!(!request.contains("ftp-response-timeout"));
     }
 
     #[test]

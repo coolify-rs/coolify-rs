@@ -328,9 +328,11 @@ async fn run_delete_team(state: &AppState, ctx: &AuthCtx, meta: &Meta) -> ApiRes
     let facts = tp::facts(&state.db, ctx.team_id).await?;
     let avatar = facts.and_then(|f| f.avatar_path);
     let row = tp::team_row(&state.db, ctx.team_id).await?;
-    match tp::delete_team(&state.db, ctx.team_id, ctx.user_id).await {
-        Ok(members) => {
-            let actor = crate::audit::actor(state, ctx, meta).await;
+    let actor = crate::audit::actor(state, ctx, meta).await;
+    match tp::delete_team_with_audit(&state.db, ctx.team_id, ctx.user_id).await {
+        Ok((members, deleted)) => {
+            crate::audit::deleted_resources(state, &actor, crate::audit::source(ctx), &deleted)
+                .await;
             crate::audit::team_mutation(state, &actor, ctx.team_id, "deleted", row.as_ref(), None)
                 .await;
             for m in members {
@@ -581,13 +583,19 @@ async fn delete_invitation_and_invitee(
     tp::delete_invitation(&state.db, invitation.id).await?;
     if let Some(user) = tp::is_disposable_invitee(&state.db, &invitation.email).await? {
         // `$this->delete()`: a failure here is the same exception upstream reports.
-        let teams = tp::delete_user(&state.db, user)
+        let deleted = tp::delete_user_with_audit(&state.db, user)
             .await
             .map_err(|_| ApiError::Internal)?;
-        for row in &teams {
+        crate::audit::deleted_resources(state, actor, "ui", &deleted.resources).await;
+        for row in &deleted.teams {
             let id = row.get("id").and_then(Value::as_i64).unwrap_or_default();
             crate::audit::team_mutation(state, actor, id, "deleted", Some(row), None).await;
         }
+        // `User::deleted` anonymizes the invitee after this deletion's events exist.
+        deleted
+            .anonymize(&state.db)
+            .await
+            .map_err(|_| ApiError::Internal)?;
         state.sessions.remove_user(user);
     }
     Ok(())
@@ -1361,14 +1369,8 @@ async fn admin_delete(
         ));
     }
     let actor = crate::audit::actor(&state, &ctx, &meta).await;
-    let result = tp::delete_user(&state.db, id).await;
-    match result {
-        Ok(teams) => {
-            for row in &teams {
-                let team = row.get("id").and_then(Value::as_i64).unwrap_or_default();
-                crate::audit::team_mutation(&state, &actor, team, "deleted", Some(row), None).await;
-            }
-        }
+    let deleted = match tp::delete_user_with_audit(&state.db, id).await {
+        Ok(deleted) => deleted,
         Err(tp::DeleteUserError::AloneInRootTeam) => {
             return Ok(err("User is alone in the root team, cannot delete"));
         }
@@ -1381,6 +1383,17 @@ async fn admin_delete(
             ));
         }
         Err(tp::DeleteUserError::Db(e)) => return Err(e.into()),
+    };
+    crate::audit::deleted_resources(
+        &state,
+        &actor,
+        crate::audit::source(&ctx),
+        &deleted.resources,
+    )
+    .await;
+    for row in &deleted.teams {
+        let team = row.get("id").and_then(Value::as_i64).unwrap_or_default();
+        crate::audit::team_mutation(&state, &actor, team, "deleted", Some(row), None).await;
     }
     state.sessions.remove_user(id);
     crate::audit::log(
@@ -1398,6 +1411,8 @@ async fn admin_delete(
         "info",
     )
     .await;
+    // `User::deleted` anonymizes the target after this deletion's events exist.
+    deleted.anonymize(&state.db).await?;
     Ok(ok(json!({"message": "ok"})).into_response())
 }
 

@@ -37,6 +37,8 @@ pub struct Inner {
     pub allow_unverified_plugins: bool,
     /// `ThrottleFailedApiRequests`: the failed API requests of each client.
     pub failed_api_requests: crate::throttle_failed_api::FailedApiRequests,
+    /// `OidcDiscoveryService`'s process cache of discovery documents and JWKS.
+    pub(crate) oidc_cache: crate::ui_auth::oauth::OidcCache,
     /// `ThrottleRequests:api`: per-minute API rate limits and `X-RateLimit-*` headers.
     pub api_rate_limiter: crate::throttle_api::ApiRateLimiter,
 }
@@ -113,6 +115,7 @@ impl AppState {
             failed_api_requests: crate::throttle_failed_api::FailedApiRequests::new(
                 o.failed_api_request_limit,
             ),
+            oidc_cache: crate::ui_auth::oauth::OidcCache::default(),
             api_rate_limiter: crate::throttle_api::ApiRateLimiter::new(o.api_rate_limit),
         }));
         crate::plugin_bridge::connect(&state);

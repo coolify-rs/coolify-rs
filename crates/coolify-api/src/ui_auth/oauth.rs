@@ -2,7 +2,9 @@
 //! `get_socialite_provider`, the Socialite providers' URLs and user mappings, and the OIDC
 //! provider (`OidcProvider`, `OidcDiscoveryService`, `OidcTokenValidator`).
 
-use std::time::Duration;
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use axum::Json;
@@ -14,6 +16,7 @@ use coolify_db::auth_pages::{self as db, OauthRow};
 use coolify_db::users;
 use coolify_jobs::notifications::Ctx;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use super::random_text;
@@ -591,26 +594,128 @@ struct Discovery {
 }
 
 const OIDC_FAILED: Fail = Fail::Other("App\\Auth\\Oidc\\Exceptions\\OidcException");
+const OIDC_SIGNING_KEY_NOT_FOUND: Fail =
+    Fail::Other("App\\Auth\\Oidc\\Exceptions\\OidcSigningKeyNotFoundException");
+
+/// `OidcDiscoveryService`'s cache (1 hour for a discovery document, 6 hours for a JWKS, 60
+/// seconds between forced JWKS refreshes), in this process. Entries are keyed by the SHA-256 of
+/// the issuer URL or JWKS URI, so two OIDC configurations never share a document or keys.
+#[derive(Debug, Default)]
+pub(crate) struct OidcCache {
+    discovery: Mutex<HashMap<String, (Instant, Discovery)>>,
+    jwks: Mutex<HashMap<String, (Instant, Value)>>,
+    jwks_refresh: Mutex<HashMap<String, Instant>>,
+}
+
+const OIDC_DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+const OIDC_JWKS_TTL: Duration = Duration::from_secs(6 * 3600);
+const OIDC_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn cache_key(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut key = String::with_capacity(64);
+    for byte in digest {
+        key.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        key.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    key
+}
+
+impl OidcCache {
+    fn cached_discovery(&self, issuer: &str, now: Instant) -> Option<Discovery> {
+        let key = cache_key(issuer);
+        let cache = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&key)
+            .filter(|(stored, _)| now.saturating_duration_since(*stored) < OIDC_DISCOVERY_TTL)
+            .map(|(_, document)| document.clone())
+    }
+
+    fn store_discovery(&self, issuer: &str, document: Discovery, now: Instant) {
+        let mut cache = self
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|_, (stored, _)| now.saturating_duration_since(*stored) < OIDC_DISCOVERY_TTL);
+        cache.insert(cache_key(issuer), (now, document));
+    }
+
+    fn cached_jwks(&self, jwks_uri: &str, now: Instant) -> Option<Value> {
+        let key = cache_key(jwks_uri);
+        let cache = self
+            .jwks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(&key)
+            .filter(|(stored, _)| now.saturating_duration_since(*stored) < OIDC_JWKS_TTL)
+            .map(|(_, document)| document.clone())
+    }
+
+    fn store_jwks(&self, jwks_uri: &str, document: Value, now: Instant) {
+        let mut cache = self
+            .jwks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.retain(|_, (stored, _)| now.saturating_duration_since(*stored) < OIDC_JWKS_TTL);
+        cache.insert(cache_key(jwks_uri), (now, document));
+    }
+
+    /// `Cache::add($cacheKey.':refresh', true, 60)` followed by `Cache::forget($cacheKey)`: a
+    /// forced refresh bypasses a cached JWKS, but only once per 60 seconds for each URI.
+    fn refresh_jwks(&self, jwks_uri: &str, now: Instant) {
+        let key = cache_key(jwks_uri);
+        let mut cooldown = self
+            .jwks_refresh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let allowed = cooldown.get(&key).is_none_or(|started| {
+            now.saturating_duration_since(*started) >= OIDC_JWKS_REFRESH_COOLDOWN
+        });
+        if allowed {
+            cooldown.retain(|_, started| {
+                now.saturating_duration_since(*started) < OIDC_JWKS_REFRESH_COOLDOWN
+            });
+            cooldown.insert(key.clone(), now);
+            drop(cooldown);
+            self.jwks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&key);
+        }
+    }
+}
 
 /// `assertHttpsUrl`.
 fn is_https(url: &str) -> bool {
     url.strip_prefix("https://")
-        .is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+        .is_some_and(|rest| !rest.starts_with(['/', '\\']))
+        && reqwest::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
 }
 
-/// `OidcDiscoveryService::discover`.
-async fn discover(client: &reqwest::Client, issuer: &str) -> Result<Discovery, Fail> {
+/// `OidcDiscoveryService::discover` with the document cache. Only a document that passed
+/// validation is cached.
+async fn discover_with_fetch<F, Fut>(
+    cache: &OidcCache,
+    issuer: &str,
+    now: Instant,
+    fetch_document: F,
+) -> Result<Discovery, Fail>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<Value, Fail>>,
+{
     if !is_https(issuer) {
         return Err(OIDC_FAILED);
     }
     let issuer = issuer.trim_end_matches('/');
-    let doc = json_of(
-        client
-            .get(format!("{issuer}/.well-known/openid-configuration"))
-            .header(header::ACCEPT, "application/json"),
-    )
-    .await
-    .map_err(|_| OIDC_FAILED)?;
+    if let Some(document) = cache.cached_discovery(issuer, now) {
+        return Ok(document);
+    }
+    let doc = fetch_document(format!("{issuer}/.well-known/openid-configuration")).await?;
     let field = |k: &str| {
         doc.get(k)
             .and_then(Value::as_str)
@@ -628,11 +733,104 @@ async fn discover(client: &reqwest::Client, issuer: &str) -> Result<Discovery, F
     if found.issuer.trim_end_matches('/') != issuer {
         return Err(OIDC_FAILED);
     }
+    cache.store_discovery(issuer, found.clone(), now);
     Ok(found)
 }
 
-/// `OidcTokenValidator::validate`. Upstream retries an unknown `kid` on a fresh JWKS; this port
-/// reads the JWKS on every sign-in, so it always has the fresh one.
+/// `OidcDiscoveryService::discover`.
+async fn discover(
+    state: &AppState,
+    client: &reqwest::Client,
+    issuer: &str,
+) -> Result<Discovery, Fail> {
+    discover_with_fetch(
+        &state.oidc_cache,
+        issuer,
+        Instant::now(),
+        |url| async move {
+            let response = client.get(url).header(header::ACCEPT, "application/json");
+            json_of(response).await.map_err(|_| OIDC_FAILED)
+        },
+    )
+    .await
+}
+
+/// Fetch a JWKS document (`OidcDiscoveryService::jwks`'s request and payload check).
+async fn fetch_jwks(client: &reqwest::Client, jwks_uri: &str) -> Result<Value, Fail> {
+    let jwks = json_of(
+        client
+            .get(jwks_uri)
+            .header(header::ACCEPT, "application/json"),
+    )
+    .await
+    .map_err(|_| OIDC_FAILED)?;
+    if !jwks.get("keys").is_some_and(Value::is_array) {
+        return Err(OIDC_FAILED);
+    }
+    Ok(jwks)
+}
+
+/// `OidcDiscoveryService::jwks` with the 6-hour JWKS cache and the forced-refresh cooldown.
+async fn jwks_with_fetch<F, Fut>(
+    cache: &OidcCache,
+    jwks_uri: &str,
+    now: Instant,
+    force_refresh: bool,
+    fetch: &F,
+) -> Result<Value, Fail>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Value, Fail>>,
+{
+    if !is_https(jwks_uri) {
+        return Err(OIDC_FAILED);
+    }
+    if force_refresh {
+        cache.refresh_jwks(jwks_uri, now);
+    }
+    if let Some(jwks) = cache.cached_jwks(jwks_uri, now) {
+        return Ok(jwks);
+    }
+    let jwks = fetch().await?;
+    if !jwks.get("keys").is_some_and(Value::is_array) {
+        return Err(OIDC_FAILED);
+    }
+    cache.store_jwks(jwks_uri, jwks.clone(), now);
+    Ok(jwks)
+}
+
+/// `OidcProvider::validateIdToken`: validate against the cached JWKS, retrying once with a
+/// forced refresh when the `kid` is not in it (key rotation). Other validation failures never
+/// refresh the JWKS.
+#[allow(clippy::too_many_arguments)]
+async fn validate_id_token_cached<F, Fut>(
+    cache: &OidcCache,
+    jwks_uri: &str,
+    now: Instant,
+    token: &str,
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    skew: i64,
+    clock_now: i64,
+    fetch: F,
+) -> Result<Value, Fail>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Value, Fail>>,
+{
+    let jwks = jwks_with_fetch(cache, jwks_uri, now, false, &fetch).await?;
+    match validate_id_token(token, &jwks, issuer, client_id, nonce, skew, clock_now) {
+        Ok(claims) => Ok(claims),
+        Err(e) if e == OIDC_SIGNING_KEY_NOT_FOUND => {
+            let jwks = jwks_with_fetch(cache, jwks_uri, now, true, &fetch).await?;
+            validate_id_token(token, &jwks, issuer, client_id, nonce, skew, clock_now)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `OidcTokenValidator::validate`.
 fn validate_id_token(
     token: &str,
     jwks: &Value,
@@ -669,7 +867,7 @@ fn validate_id_token(
                     && k.get("use").is_none_or(|u| u == "sig")
             })
         })
-        .ok_or(OIDC_FAILED)?;
+        .ok_or(OIDC_SIGNING_KEY_NOT_FOUND)?;
     let part = |k: &str| {
         key.get(k)
             .and_then(Value::as_str)
@@ -742,7 +940,7 @@ async fn oidc_user(
     code: &str,
     flow_state: &str,
 ) -> Result<OauthUser, Fail> {
-    let found = discover(client, r.base_url.as_deref().unwrap_or_default()).await?;
+    let found = discover(state, client, r.base_url.as_deref().unwrap_or_default()).await?;
     let now = state.now().and_utc().timestamp();
     let pull = |key: String| {
         state
@@ -779,25 +977,24 @@ async fn oidc_user(
         return Err(OIDC_FAILED);
     };
     let nonce = pull(format!("nonce.{flow_state}")).ok_or(OIDC_FAILED)?;
-    if !is_https(&found.jwks) {
-        return Err(OIDC_FAILED);
-    }
-    let jwks = json_of(
-        client
-            .get(&found.jwks)
-            .header(header::ACCEPT, "application/json"),
-    )
-    .await
-    .map_err(|_| OIDC_FAILED)?;
-    let claims = validate_id_token(
+    let jwks_uri = found.jwks.clone();
+    let fetch = move || {
+        let jwks_uri = jwks_uri.clone();
+        async move { fetch_jwks(client, &jwks_uri).await }
+    };
+    let claims = validate_id_token_cached(
+        &state.oidc_cache,
+        &found.jwks,
+        Instant::now(),
         id_token,
-        &jwks,
         &found.issuer,
         r.client_id.as_deref().unwrap_or_default(),
         &nonce,
         i64::from(r.clock_skew_seconds),
         now,
-    )?;
+        fetch,
+    )
+    .await?;
     let userinfo = json_of(
         client
             .get(&found.userinfo)
@@ -873,7 +1070,7 @@ pub(super) async fn redirect(
     let (guest, cookie) = session::guest_id(&state, req.headers());
     let url = if provider == "oidc" {
         let client = http().map_err(|_| ApiError::Internal)?;
-        let found = discover(&client, r.base_url.as_deref().unwrap_or_default())
+        let found = discover(&state, &client, r.base_url.as_deref().unwrap_or_default())
             .await
             .map_err(|_| ApiError::Internal)?;
         let nonce = random_text(40);
@@ -2153,5 +2350,450 @@ mod tests {
         );
         let e = validation_errors("oidc", &json!({"clock_skew_seconds": "601"}));
         assert_eq!(e.len(), 1);
+    }
+
+    async fn run_discovery(
+        cache: &OidcCache,
+        issuer: &str,
+        now: Instant,
+        calls: &std::sync::atomic::AtomicUsize,
+        document_issuer: &str,
+    ) -> Result<Discovery, Fail> {
+        let document = json!({
+            "issuer": document_issuer,
+            "authorization_endpoint": format!("{document_issuer}/authorize"),
+            "token_endpoint": format!("{document_issuer}/token"),
+            "userinfo_endpoint": format!("{document_issuer}/userinfo"),
+            "jwks_uri": format!("{document_issuer}/jwks"),
+        });
+        discover_with_fetch(cache, issuer, now, |_url| async move {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(document)
+        })
+        .await
+    }
+
+    async fn run_jwks(
+        cache: &OidcCache,
+        jwks_uri: &str,
+        now: Instant,
+        force_refresh: bool,
+        calls: &std::sync::atomic::AtomicUsize,
+        documents: &[Value],
+    ) -> Result<Value, Fail> {
+        let fetch = || {
+            let index = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let document = documents.get(index).cloned().unwrap_or(Value::Null);
+            async move { Ok(document) }
+        };
+        jwks_with_fetch(cache, jwks_uri, now, force_refresh, &fetch).await
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_cache_is_isolated_and_expires_after_one_hour() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = OidcCache::default();
+        let calls = AtomicUsize::new(0);
+        let start = Instant::now();
+        let first = run_discovery(
+            &cache,
+            "https://id.example/",
+            start,
+            &calls,
+            "https://id.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.jwks, "https://id.example/jwks");
+        // The trailing slash was normalized before the cache key, so this is a hit.
+        let second = run_discovery(
+            &cache,
+            "https://id.example",
+            start + Duration::from_secs(3599),
+            &calls,
+            "https://id.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.jwks, "https://id.example/jwks");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Another issuer has its own entry.
+        let other = run_discovery(
+            &cache,
+            "https://other.example",
+            start,
+            &calls,
+            "https://other.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.issuer, "https://other.example");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // One hour after it was stored, the document is fetched again.
+        run_discovery(
+            &cache,
+            "https://id.example",
+            start + Duration::from_secs(3600),
+            &calls,
+            "https://id.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A document for another issuer is rejected and not cached.
+        assert!(
+            run_discovery(
+                &cache,
+                "https://mismatch.example",
+                start,
+                &calls,
+                "https://elsewhere.example",
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        run_discovery(
+            &cache,
+            "https://mismatch.example",
+            start,
+            &calls,
+            "https://mismatch.example",
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // Plain HTTP issuers are refused before the cache or a fetch.
+        assert!(
+            run_discovery(
+                &cache,
+                "http://id.example",
+                start,
+                &calls,
+                "http://id.example"
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn oidc_jwks_cache_expires_after_six_hours_and_isolates_configurations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = OidcCache::default();
+        let calls = AtomicUsize::new(0);
+        let start = Instant::now();
+        let doc = json!({"keys": [{"kid": "one"}]});
+        let other = json!({"keys": [{"kid": "two"}]});
+        let renewed = json!({"keys": [{"kid": "renewed"}]});
+        let docs = [doc.clone(), other.clone(), renewed.clone()];
+        let fetched = run_jwks(
+            &cache,
+            "https://id.example/jwks",
+            start,
+            false,
+            &calls,
+            &docs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched, doc);
+        // Within the six hours this is a hit.
+        let cached = run_jwks(
+            &cache,
+            "https://id.example/jwks",
+            start + Duration::from_secs(21600 - 1),
+            false,
+            &calls,
+            &docs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached, doc);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Another JWKS URI never receives the first configuration's keys.
+        let isolated = run_jwks(
+            &cache,
+            "https://other.example/jwks",
+            start,
+            false,
+            &calls,
+            &docs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(isolated, other);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // After six hours the JWKS is fetched again.
+        let refreshed = run_jwks(
+            &cache,
+            "https://id.example/jwks",
+            start + Duration::from_secs(21600),
+            false,
+            &calls,
+            &docs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refreshed, renewed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn oidc_jwks_refresh_cooldowns_are_independent_per_uri() {
+        let cache = OidcCache::default();
+        let start = Instant::now();
+        let first = "https://id.example/jwks";
+        let other = "https://other.example/jwks";
+        let keys = json!({"keys": [{"kid": "rotated"}]});
+        cache.refresh_jwks(first, start);
+        cache.store_jwks(first, keys.clone(), start);
+        let second = start + Duration::from_secs(1);
+        cache.refresh_jwks(other, second);
+        cache.store_jwks(other, keys.clone(), second);
+
+        let before = start + Duration::from_secs(59);
+        cache.refresh_jwks(first, before);
+        assert_eq!(cache.cached_jwks(first, before), Some(keys.clone()));
+        let boundary = start + Duration::from_secs(60);
+        cache.refresh_jwks(first, boundary);
+        cache.refresh_jwks(other, boundary);
+        assert!(cache.cached_jwks(first, boundary).is_none());
+        assert_eq!(cache.cached_jwks(other, boundary), Some(keys));
+        let after = start + Duration::from_secs(61);
+        cache.refresh_jwks(other, after);
+        assert!(cache.cached_jwks(other, after).is_none());
+    }
+
+    #[test]
+    fn oidc_cache_requires_absolute_https_urls_with_a_host() {
+        for invalid in [
+            "https://?q=issuer",
+            "https://:443",
+            "https:///issuer",
+            "https://#keys",
+            "http://id.example",
+        ] {
+            assert!(!is_https(invalid), "{invalid}");
+        }
+        assert!(is_https("https://[::1]:8443/keys"));
+        assert!(is_https("https://id.example/realm/"));
+    }
+
+    #[tokio::test]
+    async fn oidc_jwks_forced_refresh_has_a_cooldown_and_skips_invalid_payloads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = OidcCache::default();
+        let calls = AtomicUsize::new(0);
+        let start = Instant::now();
+        let uri = "https://id.example/jwks";
+        let docs = [
+            json!({"keys": [{"kid": "one"}]}),
+            json!({"keys": [{"kid": "two"}]}),
+            json!({"keys": [{"kid": "three"}]}),
+        ];
+        assert_eq!(
+            run_jwks(&cache, uri, start, false, &calls, &docs)
+                .await
+                .unwrap(),
+            docs[0]
+        );
+        // Forced refresh bypasses the cached document.
+        assert_eq!(
+            run_jwks(
+                &cache,
+                uri,
+                start + Duration::from_secs(10),
+                true,
+                &calls,
+                &docs
+            )
+            .await
+            .unwrap(),
+            docs[1]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // A second forced refresh within 60 seconds keeps the cached document.
+        assert_eq!(
+            run_jwks(
+                &cache,
+                uri,
+                start + Duration::from_secs(69),
+                true,
+                &calls,
+                &docs
+            )
+            .await
+            .unwrap(),
+            docs[1]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // After the cooldown another forced refresh bypasses it again.
+        assert_eq!(
+            run_jwks(
+                &cache,
+                uri,
+                start + Duration::from_secs(70),
+                true,
+                &calls,
+                &docs
+            )
+            .await
+            .unwrap(),
+            docs[2]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // A payload without a keys array is refused and not cached.
+        let fresh = OidcCache::default();
+        let bad_calls = AtomicUsize::new(0);
+        let bad = [json!({"nope": true}), json!({"keys": []})];
+        assert!(
+            run_jwks(
+                &fresh,
+                "https://bad.example/jwks",
+                start,
+                false,
+                &bad_calls,
+                &bad,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            run_jwks(
+                &fresh,
+                "https://bad.example/jwks",
+                start,
+                false,
+                &bad_calls,
+                &bad,
+            )
+            .await
+            .unwrap(),
+            bad[1]
+        );
+        assert_eq!(bad_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn oidc_unknown_kid_refreshes_jwks_once_and_validation_is_unchanged() {
+        use rsa::traits::PublicKeyParts;
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PREFIX: [u8; 19] = [
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let jwks_with_kid = |kid: &str| {
+            json!({"keys": [{
+                "kid": kid, "use": "sig",
+                "n": webauthn::b64(&key.n().to_bytes_be()),
+                "e": webauthn::b64(&key.e().to_bytes_be()),
+            }]})
+        };
+        let sign = |kid: &str, claims: &Value| {
+            let head = json!({"alg": "RS256", "kid": kid});
+            let message = format!(
+                "{}.{}",
+                webauthn::b64(head.to_string().as_bytes()),
+                webauthn::b64(claims.to_string().as_bytes())
+            );
+            let scheme = rsa::Pkcs1v15Sign {
+                hash_len: Some(32),
+                prefix: PREFIX.to_vec().into_boxed_slice(),
+            };
+            let signature = key
+                .sign(scheme, &Sha256::digest(message.as_bytes()))
+                .unwrap();
+            format!("{message}.{}", webauthn::b64(&signature))
+        };
+        let claims = json!({
+            "iss": "https://i", "aud": "cid", "sub": "s", "nonce": "n",
+            "exp": 1000, "iat": 900
+        });
+        let uri = "https://i/jwks";
+        let cache = OidcCache::default();
+        let start = Instant::now();
+        // The cache still has the key before rotation.
+        cache.store_jwks(uri, jwks_with_kid("old-kid"), start);
+        let calls = AtomicUsize::new(0);
+        let fresh = jwks_with_kid("new-kid");
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let fresh = fresh.clone();
+            async move { Ok(fresh) }
+        };
+        let claims = validate_id_token_cached(
+            &cache,
+            uri,
+            start,
+            &sign("new-kid", &claims),
+            "https://i",
+            "cid",
+            "n",
+            60,
+            950,
+            fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(claims["sub"], "s");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A second unknown kid within the cooldown does not fetch again.
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let fresh = fresh.clone();
+            async move { Ok(fresh) }
+        };
+        let err = validate_id_token_cached(
+            &cache,
+            uri,
+            start,
+            &sign("unknown-kid", &claims),
+            "https://i",
+            "cid",
+            "n",
+            60,
+            950,
+            fetch,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, OIDC_SIGNING_KEY_NOT_FOUND);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A token that fails for another reason never refreshes the JWKS.
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let fresh = fresh.clone();
+            async move { Ok(fresh) }
+        };
+        let mut bad_nonce = claims.clone();
+        bad_nonce["nonce"] = json!("other");
+        let err = validate_id_token_cached(
+            &cache,
+            uri,
+            start,
+            &sign("new-kid", &bad_nonce),
+            "https://i",
+            "cid",
+            "n",
+            60,
+            950,
+            fetch,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, OIDC_FAILED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
