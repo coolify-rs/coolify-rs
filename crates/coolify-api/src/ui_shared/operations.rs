@@ -660,15 +660,7 @@ async fn clone_application(
 
 /// `str($value)->slug()`.
 fn slug(value: &str) -> String {
-    let replaced = value.replace('_', "-").replace('@', "-at-").to_lowercase();
-    let kept: String = replaced
-        .chars()
-        .filter(|c| *c == '-' || c.is_alphanumeric() || c.is_whitespace())
-        .collect();
-    kept.split(|c: char| c == '-' || c.is_whitespace())
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    coolify_jobs::slug::slug(value)
 }
 
 /// The rows of the page's table: `{name, description}`.

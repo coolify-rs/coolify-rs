@@ -30,6 +30,7 @@ mod server_delete;
 pub mod server_ops;
 pub mod server_transfer;
 pub mod services;
+pub mod slug;
 pub mod storages;
 pub mod updates;
 mod validate;

@@ -416,6 +416,32 @@ async fn the_task_source_deletes_orphans_and_skips() {
 }
 
 #[tokio::test]
+async fn a_starting_service_is_not_running_for_scheduled_tasks() {
+    let tdb = TestDb::new(SEED).await;
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = jobs_for(&tdb.db, &dir);
+    sqlx::raw_sql(
+        "INSERT INTO services (id, uuid, name, environment_id, destination_type, destination_id, server_id, docker_compose_raw) \
+           VALUES (1, 'svc-starting', 'svc', 1, 'App\\Models\\StandaloneDocker', 1, 1, ''); \
+         INSERT INTO service_applications (id, uuid, name, service_id, status) \
+           VALUES (1, 'sa-1', 'web', 1, 'running:healthy'); \
+         INSERT INTO scheduled_tasks (id, uuid, name, command, frequency, enabled, team_id, service_id, created_at, updated_at) \
+           VALUES (9, 'task-starting', 't', 'echo x', '* * * * *', true, 1, 1, now(), now()); \
+         INSERT INTO activity_log (log_name, description, properties, event, created_at, updated_at) \
+           VALUES ('default', '[]', '{\"type_uuid\":\"svc-starting\",\"status\":\"in_progress\"}'::jsonb, 'inline', \
+                   (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'));",
+    )
+    .execute(tdb.db.pool())
+    .await
+    .unwrap();
+    let source = ScheduledTaskSource;
+    let due = source.due(&jobs, at(2026, 10, 1, 12, 0, 1)).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].skip.as_deref(), Some("service_not_running"));
+    tdb.drop_db().await;
+}
+
+#[tokio::test]
 async fn the_task_source_uses_the_server_time_zone_and_records_a_failure() {
     let tdb = TestDb::new(SEED).await;
     let dir = tempfile::tempdir().unwrap();

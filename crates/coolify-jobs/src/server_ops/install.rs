@@ -389,6 +389,10 @@ pub async fn gather_server_metadata(jobs: &Jobs, server_id: i64) -> Result<bool,
     else {
         return Ok(false);
     };
+    // PHP `if (! $output) return null;` (`""` and `"0"` are falsy).
+    if output.trim().is_empty() || output.trim() == "0" {
+        return Ok(false);
+    }
     let mut sections: Map<String, Value> = Map::new();
     let mut lines: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut current: Option<String> = None;

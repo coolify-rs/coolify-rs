@@ -1,6 +1,7 @@
 //! `ScheduledTaskJob` and the scheduled tasks part of `ScheduledJobManager`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -247,24 +248,107 @@ async fn notify_task_failed(jobs: &Jobs, task: &TaskContext, message: &str) {
 /// `ScheduledTaskDone::dispatch($team_id)`: the UI polls instead of listening.
 fn scheduled_task_done(_team_id: i64) {}
 
+/// One waiting manual run per task and per [`Jobs`] instance. Dropping the guard releases
+/// the slot, including when the waiting tokio task is cancelled.
+struct ManualRunWait {
+    key: (usize, i64),
+}
+
+impl ManualRunWait {
+    fn acquire(jobs: &Jobs, task_id: i64) -> Option<Self> {
+        let key = (std::sync::Arc::as_ptr(&jobs.0) as usize, task_id);
+        let mut waiting = MANUAL_RUN_WAITS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Never construct a guard for a duplicate: its Drop would lock `waiting` again.
+        if !waiting.insert(key) {
+            return None;
+        }
+        Some(Self { key })
+    }
+}
+
+impl Drop for ManualRunWait {
+    fn drop(&mut self) {
+        let mut waiting = MANUAL_RUN_WAITS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waiting.remove(&self.key);
+    }
+}
+
+static MANUAL_RUN_WAITS: LazyLock<Mutex<HashSet<(usize, i64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// The first interval between two attempts, growing to [`MANUAL_WAIT_MAX_POLL`].
+const MANUAL_WAIT_MIN_POLL: Duration = Duration::from_millis(100);
+const MANUAL_WAIT_MAX_POLL: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+fn manual_run_pending(jobs: &Jobs, task_id: i64) -> bool {
+    let key = (std::sync::Arc::as_ptr(&jobs.0) as usize, task_id);
+    MANUAL_RUN_WAITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&key)
+}
+
+#[cfg(test)]
+static MANUAL_WAIT_CONFLICTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl Jobs {
     /// `ScheduledTaskJob::dispatch($task)`: runs now on a tokio task, without an occurrence. A run
-    /// that finds the task's overlap lock held does nothing, like the job's middleware.
+    /// that finds the task's overlap lock held waits for it, then runs: with a single queue worker
+    /// upstream runs the second job after the first finishes, and the lock is held until then.
     pub fn dispatch_scheduled_task(&self, task_id: i64) {
+        // Several clicks on the same task coalesce into one pending manual run.
+        let Some(wait) = ManualRunWait::acquire(self, task_id) else {
+            return;
+        };
         let jobs = self.clone();
         tokio::spawn(async move {
-            let task = match tasks::context(&jobs.0.db, task_id).await {
-                Ok(Some(task)) => task,
-                Ok(None) => return,
-                Err(e) => {
-                    tracing::error!(target: "scheduled-errors", task_id, error = %e, "Could not load the scheduled task");
+            let _wait = wait;
+            let started = Instant::now();
+            let mut backoff = MANUAL_WAIT_MIN_POLL;
+            loop {
+                let task = match tasks::context(&jobs.0.db, task_id).await {
+                    Ok(Some(task)) => task,
+                    Ok(None) => return,
+                    Err(e) => {
+                        tracing::error!(target: "scheduled-errors", task_id, error = %e, "Could not load the scheduled task");
+                        return;
+                    }
+                };
+                // A task edited while another run holds the lock gets its current timeout TTL.
+                let overlap = overlap_of(&task);
+                if let Some(guard) = jobs.try_overlap(&overlap) {
+                    // Re-read the task once the lock is ours: like SerializesModels, a manual run
+                    // that waited must not execute a task that was edited or deleted meanwhile.
+                    let fresh = match tasks::context(&jobs.0.db, task_id).await {
+                        Ok(Some(fresh)) => fresh,
+                        Ok(None) => return,
+                        Err(e) => {
+                            tracing::error!(target: "scheduled-errors", task_id, error = %e, "Could not load the scheduled task");
+                            return;
+                        }
+                    };
+                    if overlap_of(&fresh).ttl != overlap.ttl {
+                        drop(guard);
+                        continue;
+                    }
+                    let _ = jobs.run_scheduled_task(&fresh).await;
                     return;
                 }
-            };
-            let Some(_guard) = jobs.try_overlap(&overlap_of(&task)) else {
-                return;
-            };
-            let _ = jobs.run_scheduled_task(&task).await;
+                #[cfg(test)]
+                MANUAL_WAIT_CONFLICTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let remaining = overlap.ttl.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    tracing::warn!(target: "scheduled-errors", task_id, "Stopped waiting for the scheduled task's overlap lock");
+                    return;
+                }
+                tokio::time::sleep(backoff.min(remaining)).await;
+                backoff = (backoff * 2).min(MANUAL_WAIT_MAX_POLL);
+            }
         });
     }
 
@@ -572,8 +656,17 @@ fn skip_reason(
     None
 }
 
-/// `Service::containerStatus()`. `isStarting()` needs the start activities of services, which are
-/// not ported: a starting service whose containers already run counts as running here.
+/// `Service::getStatusAttribute()`: a starting service is `starting:unhealthy` even if its
+/// containers already report running.
+fn task_service_status(starting: bool, resources: &[(String, Option<String>, bool)]) -> String {
+    if starting {
+        "starting:unhealthy".to_owned()
+    } else {
+        service_status(resources)
+    }
+}
+
+/// `Service::containerStatus()`. Its aggregate status over the stored container statuses.
 fn service_status(resources: &[(String, Option<String>, bool)]) -> String {
     let collect = |excluded: bool| -> Vec<String> {
         resources
@@ -718,11 +811,18 @@ impl ScheduleSource for ScheduledTaskSource {
                     continue;
                 };
                 let status = match task.service_id {
-                    Some(id) => Some(service_status(
-                        &tasks::service_resources(db, id)
+                    Some(id) => {
+                        let resources = tasks::service_resources(db, id)
                             .await
-                            .map_err(|e| e.to_string())?,
-                    )),
+                            .map_err(|e| e.to_string())?;
+                        let starting = match task.service_uuid.as_deref() {
+                            Some(uuid) => coolify_db::services::has_running_start(db, uuid)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        Some(task_service_status(starting, &resources))
+                    }
                     None => None,
                 };
                 due.push(Due {
@@ -930,5 +1030,94 @@ mod tests {
         );
         assert!(service_status(&[r("running:healthy", true)]).ends_with(":excluded"));
         assert_eq!(service_status(&[]), "unknown:unknown:excluded");
+    }
+
+    #[test]
+    fn a_starting_service_does_not_count_as_running() {
+        let running = [("app".to_owned(), Some("running:healthy".to_owned()), false)];
+        assert_eq!(task_service_status(true, &running), "starting:unhealthy");
+        assert!(!task_service_status(true, &running).contains("running"));
+        assert!(task_service_status(false, &running).contains("running"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn a_manual_run_waits_for_the_running_one() {
+        use std::sync::atomic::Ordering;
+
+        use coolify_db::testing::TestDb;
+        const SEED: &str = r#"
+INSERT INTO instance_settings (id) VALUES (0);
+INSERT INTO teams (id, name) VALUES (1, 'team');
+INSERT INTO private_keys (id, uuid, team_id, name, private_key) VALUES (1, 'key', 1, 'k', 'x');
+INSERT INTO servers (id, uuid, name, ip, team_id, private_key_id) VALUES (1, 'srv', 'srv', '127.0.0.1', 1, 1);
+INSERT INTO server_settings (server_id, is_reachable, is_usable, force_disabled, server_timezone)
+  VALUES (1, true, true, false, 'UTC');
+INSERT INTO standalone_dockers (id, uuid, name, network, server_id) VALUES (1, 'd1', 'd', 'coolify', 1);
+INSERT INTO projects (id, uuid, name, team_id) VALUES (1, 'p', 'p', 1);
+INSERT INTO environments (id, uuid, name, project_id) VALUES (1, 'e', 'production', 1);
+INSERT INTO applications (id, uuid, name, environment_id, build_pack, git_branch, git_repository, status, destination_type, destination_id)
+  VALUES (1, 'app', 'a', 1, 'dockerimage', 'main', 'r', 'running:healthy', 'App\Models\StandaloneDocker', 1);
+INSERT INTO scheduled_tasks (id, uuid, name, command, frequency, enabled, team_id, application_id, created_at, updated_at)
+  VALUES (1, 'task', 't', 'echo x', '* * * * *', true, 1, 1, now(), now());
+"#;
+        let tdb = TestDb::new(SEED).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = coolify_remote::RemoteConfig::new(dir.path());
+        // A local failing binary: this test can never reach a real ssh or 10.0.0.1.
+        cfg.ssh_binary = std::path::PathBuf::from("/bin/false");
+        let remote = coolify_remote::Remote::new(cfg).unwrap();
+        let jobs = Jobs::new(tdb.db.clone(), remote, None);
+        let task = tasks::context(&tdb.db, 1).await.unwrap().unwrap();
+        let held = jobs.try_overlap(&overlap_of(&task)).unwrap();
+        let conflicts = MANUAL_WAIT_CONFLICTS.load(Ordering::SeqCst);
+        jobs.dispatch_scheduled_task(1);
+        // Clicking again while the run is pending must not queue another waiter.
+        jobs.dispatch_scheduled_task(1);
+        jobs.dispatch_scheduled_task(1);
+        assert!(manual_run_pending(&jobs, 1));
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scheduled_task_executions")
+                .fetch_one(tdb.db.pool())
+                .await
+                .unwrap()
+        };
+        let finished = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM scheduled_task_executions WHERE finished_at IS NOT NULL",
+            )
+            .fetch_one(tdb.db.pool())
+            .await
+            .unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while MANUAL_WAIT_CONFLICTS.load(Ordering::SeqCst) == conflicts {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            count().await,
+            0,
+            "the manual run waited while the lock is held"
+        );
+        drop(held);
+        // The pending slot is released only once the manual run returned, so the database is
+        // not dropped while the task still uses it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manual_run_pending(&jobs, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            count().await,
+            1,
+            "the coalesced manual run runs once after the first finishes"
+        );
+        assert_eq!(finished().await, 1, "the manual run finished");
+        tdb.drop_db().await;
     }
 }
